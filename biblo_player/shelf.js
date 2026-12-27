@@ -1,0 +1,578 @@
+"use strict";
+
+const $ = selector => document.querySelector(selector);
+const speakers = new Speakers();
+const errors = {
+  login: "Log ind i GO! for at se dine lån.",
+  search: "Søgningen mislykkedes. Prøv igen.",
+  library: "Kunne ikke hente lån. Tjek GO! eller opdatér listen.",
+  unmatched: "GO! viser lån, som ikke kunne genkendes. Prøv at opdatere listen.",
+  unavailable: "GO! kunne ikke åbne lånet. Opdatér dine lån, eller se bogen i GO!",
+  session: "GO! har brug for dit svar, før bogen kan åbnes.",
+  refresh: "Opdatér listen, og vælg bogen igen.",
+  preview: "GO! kunne ikke afspille lydprøven.",
+  player: "Tjek afspilleren i GO!, og prøv igen.",
+  speaker: "Højttaleren er ikke tilgængelig. Vælg en anden.",
+  volume: "Kunne ikke bekræfte lydstyrken. Tjek højttaleren, før du starter bogen.",
+  pause: "Bogen er sat på pause. Højttaleren bekræftede ikke pausen.",
+  resume: "Kunne ikke bekræfte afspilningen. Tjek højttaleren, før du prøver igen.",
+  group: "Højttaleren er i en gruppe. Tjek Music Assistant.",
+  other: "En anden højttaler bruger Biblo GO! Stop den, før du skifter.",
+  restore: "Kunne ikke finde det gemte sted. Tryk på bogen igen, eller åbn GO!",
+  position: "Kunne ikke flytte afspilningen. Prøv igen.",
+  changed: "Afspilleren har ændret sig. Prøv igen.",
+  save: "Kunne ikke gemme det nye sted. Afspilningen er sat på pause.",
+  offline: "Ingen forbindelse til Biblo GO! Prøv igen.",
+};
+let points = {}, books = [], results = [], nextPage = null, searchMode = false, query = "";
+let libraryError = "", fetching = false, searching = false, command = null;
+let poll, searchDelay, searchController, lastState, revision = 0, pending, notifyTimer;
+let fastUntil = 0;
+
+const volume = new Volume(speakers, () => (!command || command.action === "seek") &&
+  !lastState?.loading && !$("footer").hidden,
+  level => {
+    const row = $("#volume"), slider = $("#level"), output = $("#volume output");
+    const disabled = level === null;
+    // Keep a confirmed reading during transport commands without accepting input.
+    if (disabled && (command || lastState?.loading)) level = speakers.volumeTarget?.level ?? null;
+    const label = level === null ? "—" : level + " %";
+    const name = speakers.id ? "Lydstyrke · " + speakers.name : "Lydstyrke";
+    if (slider.disabled === disabled && output.value === label &&
+        slider.valueAsNumber === (level ?? 0) && row.getAttribute("aria-label") === name) return;
+    row.setAttribute("aria-label", name);
+    slider.disabled = disabled;
+    slider.value = level ?? 0;
+    slider.setAttribute("aria-valuetext", level === null ? "Ikke tilgængelig" : label);
+    output.value = label;
+    $("#quieter").disabled = disabled || level === 0;
+    $("#louder").disabled = disabled || level === 100;
+  }, () => notice("Kunne ikke ændre lydstyrken. Tjek højttaleren."));
+$("#quieter").onclick = () => volume.step(-1);
+$("#louder").onclick = () => volume.step(1);
+$("#level").oninput = event => volume.set(event.target.valueAsNumber);
+// Track external changes from the HA frontend's local state, without polling HA.
+setInterval(() => { if (!document.hidden) volume.refresh(); }, 400);
+window.addEventListener("pagehide", () => volume.close());
+window.addEventListener("blur", () => {
+  if (volume.android && !window.parent.document.hasFocus()) volume.close();
+});
+
+async function api(path, body, signal) {
+  const timeout = AbortSignal.timeout(path.startsWith("books") ? 50000 : 70000);
+  const options = {cache:"no-store", mode:"same-origin", redirect:"error",
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout};
+  if (body) {
+    options.method = "POST";
+    options.headers = {"Content-Type":"application/json","X-Biblo":"1"};
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (!response.ok || data.error) throw new Error(data.error || "offline");
+  return data;
+}
+
+function notice(message, link = false) {
+  clearTimeout(notifyTimer);
+  $("#notice span").textContent = message;
+  $("#notice a").hidden = !link;
+  $("#notice").hidden = false;
+  notifyTimer = setTimeout(() => { $("#notice").hidden = true; }, 7500);
+}
+function report(error) {
+  if (error.message !== "cancel") notice(errors[error.message] || errors.offline,
+    ["login","session","player","unavailable","library","restore"].includes(error.message));
+}
+$("#notice button").onclick = () => { $("#notice").hidden = true; };
+
+function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const use = document.createElementNS(svg.namespaceURI, "use");
+  use.setAttribute("href", "#i-" + name);
+  svg.append(use);
+  return svg;
+}
+
+function cover(book) {
+  if (!book?.cover) return icon("phones");
+  const image = new Image();
+  image.loading = "lazy";
+  image.alt = "";
+  image.referrerPolicy = "no-referrer";
+  image.onerror = () => image.replaceWith(icon("phones"));
+  image.src = book.cover;
+  return image;
+}
+
+function makeCard(book, preview) {
+  const card = $("#card").content.firstElementChild.cloneNode(true);
+  const listen = card.querySelector(".listen");
+  card.dataset.id = book.id;
+  card.dataset.kind = preview ? "preview" : "loan";
+  card.querySelector("strong").textContent = book.title;
+  card.querySelector(".author").textContent = book.author.replace(/\s*\(f\. [\d-]+\)/g, "");
+  card.querySelector(".cover").prepend(cover(book));
+  if (!preview) {
+    const saved = document.createElement("span");
+    saved.className = "saved";
+    const restart = card.querySelector(".restart");
+    restart.before(saved);
+    restart.hidden = false;
+    restart.setAttribute("aria-label", "Start forfra · " + book.title);
+    restart.onclick = () => restartBook(book);
+    showPoint(card);
+  }
+  card.querySelector(".options").hidden = !preview;
+  card.querySelector("a").href = book.url;
+  listen.onclick = card.querySelector(".options button").onclick = () => {
+    if (card.classList.contains("current") && lastState?.finished) play("restart", lastState.book);
+    else if (card.classList.contains("current") && lastState?.playing) run("pause");
+    else play(card.dataset.kind, book);
+  };
+  return card;
+}
+
+function showPoint(card) {
+  const saved = card.querySelector(".saved");
+  if (!saved) return;
+  const point = points[card.dataset.id];
+  saved.hidden = !point || point.position < 1;
+  saved.textContent = saved.hidden ? "" : "Fortsæt fra " + timeLabel(point.position);
+}
+
+function markPlaying() {
+  for (const card of $("#cards").children) {
+    const current = !!lastState?.loaded && lastState.book?.id === card.dataset.id &&
+      lastState.book.sample === (card.dataset.kind === "preview");
+    const pause = current && lastState.playing;
+    // The local checkpoint can be ahead of the sound coming from the Nest.
+    // Only offer it as a place to resume when the book isn't playing.
+    const saved = card.querySelector(".saved");
+    if (saved) {
+      showPoint(card);
+      if (pause) saved.hidden = true;
+    }
+    const replay = current && lastState.finished;
+    card.classList.toggle("current", current);
+    const action = replay ? "Afspil igen" : pause ? "Pause" : card.dataset.kind === "preview" ? "Prøvelyt" : "Afspil";
+    card.querySelector(".listen").setAttribute("aria-label", action + " · " + card.querySelector("strong").textContent);
+    card.querySelector(".options button").textContent = replay ? "Afspil igen" : pause ? "Pause" : "Prøvelyt";
+    card.querySelector(".badge use")
+      .setAttribute("href", replay ? "#i-replay" : pause ? "#i-pause" : "#i-play");
+  }
+}
+
+function render() {
+  const list = searchMode ? results : books;
+  const mine = new Set(books.map(b => b.id));
+  const cards = list.map(book => makeCard(book, searchMode && !mine.has(book.id)));
+  $("#cards").replaceChildren(...cards);
+  markPlaying();
+  $("#refresh").hidden = searchMode;
+  $("#refresh").disabled = fetching;
+  $("#refresh").classList.toggle("busy", fetching);
+  $("#more").hidden = !searchMode || nextPage === null || searching;
+  $("#empty").hidden = searchMode || books.length > 0 || fetching;
+  $("#empty h2").textContent = libraryError === "login" ? "Log ind på biblioteket" :
+    libraryError ? "Dine lån kunne ikke hentes" : "Ingen lånte lydbøger";
+  $("#empty p").textContent = libraryError ? (["login", "unmatched"].includes(libraryError) ? errors[libraryError] : errors.library) :
+    "Lån en lydbog på GO!, og opdatér din boghylde her.";
+  $("#empty a").textContent = libraryError === "login" ? "Log ind i GO!" : "Åbn GO!";
+  $("#feedback").textContent = searchMode ?
+    (searching ? "Søger…" : query && !cards.length ? "Ingen lydbøger fundet." : "") :
+    (fetching && !books.length ? "Henter dine lån…" : libraryError && books.length ? errors.library : "");
+}
+
+async function library(force = false) {
+  if (fetching) return;
+  fetching = true;
+  render();
+  try {
+    const data = await api(force ? "books?refresh=1" : "books");
+    // Cover taps already have an output picker if the initial GO! browser
+    // status read is still in flight.
+    speakers.configure(data.speakers);
+    if (data.source) speakers.source = data.source;
+    books = data.books;
+    points = data.points || {};
+    libraryError = "";
+    if (data.refresh) {
+      render();
+      const updated = await api("books?refresh=1");
+      books = updated.books;
+      points = updated.points || {};
+    }
+  } catch (error) {
+    if (error.message === "login") { books = []; points = {}; }
+    libraryError = error.message;
+  } finally {
+    fetching = false;
+    render();
+  }
+}
+
+function view(search) {
+  searchMode = search;
+  $("#mine").setAttribute("aria-pressed", String(!search));
+  $("#find").setAttribute("aria-pressed", String(search));
+  $("#search").hidden = !search;
+  if (search) $("#query").focus();
+  render();
+}
+$("#mine").onclick = () => view(false);
+$("#find").onclick = $("#discover").onclick = () => view(true);
+$("#refresh").onclick = () => library(true);
+
+async function search(offset) {
+  searchController?.abort();
+  const controller = new AbortController();
+  searchController = controller;
+  searching = true;
+  render();
+  try {
+    const data = await api("search", {query, offset}, controller.signal);
+    if (controller.signal.aborted) return;
+    results = offset ? results.concat(data.books) : data.books;
+    nextPage = data.next;
+  } catch {
+    if (!controller.signal.aborted) notice(errors.search);
+  } finally {
+    if (!controller.signal.aborted) {
+      searching = false;
+      render();
+    }
+  }
+}
+function queueSearch(immediate) {
+  clearTimeout(searchDelay);
+  searchController?.abort();
+  query = $("#query").value.trim();
+  $("#examples").hidden = !!query;
+  results = [];
+  nextPage = null;
+  searching = !!query;
+  render();
+  if (query) searchDelay = setTimeout(() => search(0), immediate ? 0 : 280);
+}
+$("#query").oninput = () => queueSearch(false);
+$("#search form").onsubmit = event => {
+  event.preventDefault();
+  $("#query").blur();
+  queueSearch(true);
+};
+$("#examples").onclick = event => {
+  if (event.target.tagName !== "BUTTON") return;
+  $("#query").value = event.target.textContent;
+  queueSearch(true);
+};
+$("#more").onclick = () => search(nextPage);
+
+function choose(after) {
+  pending = after;
+  const choices = $("#outputs");
+  choices.replaceChildren();
+  const items = speakers.available ? speakers.outputs : [["manual", {label:"Jeg har valgt Biblo GO! i Music Assistant"}]];
+  for (const [id, {label}] of items) {
+    const button = document.createElement("button");
+    button.append(icon("speaker"), label);
+    button.onclick = () => {
+      if (speakers.connected && speakers.connected !== id) {
+        $("#picker").close();
+        notice(errors.other);
+        return;
+      }
+      speakers.id = id;
+      showPlayer();
+      $("#picker").close();
+      pending?.();
+      pending = null;
+    };
+    choices.append(button);
+  }
+  $("#picker h2").textContent = after ? "Afspil på" : "Vælg højttaler";
+  $("#picker").showModal();
+}
+$("#output").onclick = () => choose(null);
+
+function timeLabel(value) {
+  const seconds = Math.max(0, Math.floor(value || 0));
+  const mm = n => String(n).padStart(2, "0");
+  const hours = Math.floor(seconds/3600);
+  return (hours ? hours + ":" + mm(Math.floor(seconds/60)%60) : Math.floor(seconds/60)) + ":" + mm(seconds%60);
+}
+
+function restartBook(book) {
+  if (!book || command) return;
+  const current = book.id === lastState?.book?.id && !!book.sample === lastState.book.sample;
+  const saved = current ? lastState.position : points[book.id]?.position;
+  if (book.sample || (current && lastState.finished) || !saved) return play("restart", book);
+  const dialog = $("#confirm-restart");
+  dialog.querySelector("p").textContent =
+    "Du er nået til " + timeLabel(saved) + " i »" + book.title + "«. Dit gemte sted bliver erstattet.";
+  dialog.returnValue = "";
+  dialog.onclose = () => {
+    if (dialog.returnValue === "restart") play("restart", book);
+  };
+  dialog.showModal();
+}
+$("#restart").onclick = () => restartBook(lastState?.book);
+
+const position = $("#position");
+let scrub = null;
+function previewTime(seconds) {
+  $("#clock time").textContent = timeLabel(seconds);
+  position.setAttribute("aria-valuetext", timeLabel(seconds) + " af " + timeLabel(lastState.duration));
+}
+function showTimeline(state, busy, phase) {
+  const pending = !state.duration || (command?.book &&
+    (command.book.id !== state.book?.id || (command.action === "preview") !== state.book.sample));
+  const disabled = !!busy || !state.timelineId || pending || state.restoreError;
+  $("#restart").hidden = !pending && !!state.finished;
+  $("#restart").disabled = disabled;
+  // Keep the thumb under the finger across status polls. A replacement
+  // recording must never receive the previous recording's pointer release.
+  position.disabled = disabled || !!scrub && scrub.id !== state.timelineId;
+  if (pending) {
+    position.max = 1;
+    position.value = 0;
+    position.setAttribute("aria-valuetext", "Ikke tilgængelig");
+    $("#clock time").textContent = $("#clock time:last-child").textContent = "–:––";
+    return;
+  }
+  if (scrub) return;
+  position.max = Math.ceil(state.duration);
+  // Keep the slider usable during buffering. Never advance it based on the
+  // upstream book while waiting for the selected receiver.
+  const heard = phase === "ready" ? state.listenPosition : state.position;
+  const waiting = phase && phase !== "ready" && command?.position == null;
+  if (waiting) {
+    if (position.dataset.timeline !== state.timelineId) position.value = state.startPosition ?? 0;
+    $("#clock time").textContent = "–:––";
+    position.setAttribute("aria-valuetext", "Afventer lyd");
+  } else {
+    position.value = command?.position ?? (state.finished ? position.max : heard);
+    previewTime(command?.position ?? (state.finished ? state.duration : heard));
+  }
+  position.dataset.timeline = state.timelineId;
+  $("#clock time:last-child").textContent = timeLabel(state.duration);
+}
+position.onpointerdown = () => { if (!position.disabled) scrub = {id:lastState.timelineId}; };
+position.oninput = () => previewTime(Math.min(position.valueAsNumber, lastState.duration));
+position.onchange = () => {
+  const timelineId = scrub?.id ?? lastState.timelineId;
+  const target = Math.min(position.valueAsNumber, lastState.duration);
+  scrub = null;
+  if (position.disabled || timelineId !== lastState.timelineId) return showPlayer();
+  run("seek", null, {timelineId, position:target});
+};
+function cancelScrub() {
+  if (scrub) {
+    scrub = null;
+    showPlayer();
+  }
+}
+// A tap on the existing position may not dispatch change.
+window.addEventListener("pointerup", () => {
+  const gesture = scrub;
+  if (gesture) setTimeout(() => { if (scrub === gesture) cancelScrub(); }, 0);
+});
+window.addEventListener("pointercancel", cancelScrub);
+
+function playbackPhase(state) {
+  if (!state.playing || state.finished) return null;
+  if (!state.output || state.output !== speakers.id) return "unknown";
+  const receiver = speakers.hass?.states?.[speakers.outputs.get(state.output)?.cast];
+  if (receiver?.attributes?.is_volume_muted || receiver?.attributes?.volume_level === 0) return "muted";
+  if (state.playout === "waiting" || receiver?.state === "buffering") return "waiting";
+  if (state.playout !== "ready" || !Number.isFinite(state.listenPosition) ||
+      receiver?.state !== "playing" || !speakers.target(4)) return "unknown";
+  return "ready";
+}
+
+function showPlayer() {
+  const state = lastState || {};
+  const busy = command || state.loading;
+  const book = command?.book || state.book;
+  const playing = state.playing && !["pause","stop"].includes(command?.action);
+  const connected = speakers.connected;
+  if (!busy && connected) speakers.id = connected;
+  const phase = playbackPhase(state);
+  document.body.classList.toggle("waiting", !busy && phase === "waiting");
+  $("#output").disabled = !!busy;
+  $("#output span").textContent = speakers.name;
+  $("#output").classList.toggle("live", !!connected);
+  const showTransport = !!(busy || state.loaded || connected || book);
+  $("footer").hidden = !showTransport && !speakers.outputs.has(speakers.id);
+  $("footer").classList.toggle("volume-only", !showTransport);
+  volume.refresh();
+  if (!showTransport) return;
+  const art = $("#art");
+  if (art.dataset.id !== (book?.id || "-")) {
+    art.dataset.id = book?.id || "-";
+    art.replaceChildren(cover(book));
+  }
+  $("#now strong").textContent = book?.title || "Biblo GO!";
+  const mode = command?.action === "seek" ? "Flytter…"
+    : command?.action === "restart" ? "Starter forfra…"
+    : busy ? (command?.action === "pause" ? "Pause…" : command?.action === "stop" ? "Stopper…" : "Åbner…")
+    : state.finished ? "Færdig"
+    : state.syncError ? "Tjek højttalerforbindelsen"
+    : phase === "waiting" ? "Venter på lyd…"
+    : phase === "muted" ? "Lyd slået fra"
+    : phase === "unknown" ? "Lyd ikke bekræftet"
+    : phase === "ready" ? "Afspiller" : state.loaded ? "På pause" : "Klar";
+  const label = state.restoreError ? "Kunne ikke gendanne position" :
+    state.saveError ? "Positionen blev ikke gemt" :
+    (book?.sample && (!phase || phase === "ready") ? "Lydprøve · " : "") + mode;
+  if ($("#playback").textContent !== label) $("#playback").textContent = label;
+  $("#toggle").disabled = !!busy || !state.loaded || state.restoreError;
+  $("#toggle").setAttribute("aria-label", state.finished ? "Afspil igen" : playing ? "Pause" : "Afspil");
+  $("#toggle use").setAttribute("href", state.finished ? "#i-replay" : playing ? "#i-pause" : "#i-play");
+  $("#stop").disabled = !!command && !["resume","loan","preview","restart","seek"].includes(command.action);
+  $("#timer").disabled = !!busy || !state.loaded;
+  $("#timer small").textContent = state.sleepUntil ?
+    Math.max(0, Math.ceil((state.sleepUntil - Date.now()/1000)/60)) + " min" : "";
+  showTimeline(state, busy, phase);
+}
+
+function update(data) {
+  const changed = !lastState || lastState.playing !== data.playing || lastState.loaded !== data.loaded ||
+    lastState.finished !== data.finished ||
+    lastState.book?.id !== data.book?.id || lastState.book?.sample !== data.book?.sample;
+  if (data.book && !data.book.sample && data.duration && !data.loading && !data.restoreError && !data.saveError) {
+    if (data.point) points[data.book.id] = data.point;
+    else if (!data.playing) delete points[data.book.id];
+    if (!data.playing) {
+      for (const card of $("#cards").children) if (card.dataset.id === data.book.id) showPoint(card);
+    }
+  }
+  lastState = data;
+  speakers.configure(data.speakers);
+  speakers.source = data.source;
+  showPlayer();
+  if (changed) markPlaying();
+}
+
+async function sync() {
+  clearTimeout(poll);
+  const seq = revision;
+  if (document.hidden || command) return;
+  try {
+    const state = await api("status");
+    if (seq === revision) update(state);
+    return state;
+  } catch {
+    if (seq === revision) $("#now span").textContent = "Forbinder…";
+  } finally {
+    if (seq === revision && !document.hidden) {
+      const starting = lastState?.playout === "waiting" && performance.now() < fastUntil;
+      poll = setTimeout(sync, starting ? 300 : lastState?.playing ? 1200 : 4000);
+    }
+  }
+}
+
+function play(action, book) {
+  if (command) return;
+  const start = () => run(action, book);
+  if (!speakers.id) choose(start);
+  else start();
+}
+
+async function run(action, book, options = {}) {
+  if (command && action !== "stop") return;
+  const seq = ++revision;
+  clearTimeout(poll);
+  $("#notice").hidden = true;
+  let connected = false, ticket;
+  const output = speakers.id;
+  const starting = ["loan","preview","resume","restart"].includes(action);
+  try {
+    if (starting && !await volume.settle()) throw new Error("volume");
+    if (seq !== revision || output !== speakers.id) return;
+    command = {action, book, ...options};
+    showPlayer();
+    if (starting) {
+      const current = () => seq === revision && speakers.id === output;
+      if (!lastState && speakers.connected === output) {
+        const opening = await initialStatus;
+        if (!current()) return;
+        if (!opening || speakers.connected !== output) throw new Error("changed");
+        update(opening);
+      }
+      const timeline = lastState?.timelineId;
+      const same = lastState?.loaded && !lastState.playing && !lastState.finished && timeline &&
+        (action === "resume" || (["loan","preview"].includes(action) &&
+          book?.id === lastState.book?.id && lastState.book?.sample === (action === "preview")));
+      const result = await speakers.connect(async (paused, stage) => {
+        const resumeId = paused && same ? timeline : undefined;
+        const standbyId = paused && !same && !lastState?.playing &&
+          ["loan","preview"].includes(action) ? timeline : undefined;
+        const reply = await api("play", {action:"prepare", output, intent:action, id:book?.id,
+          resumeId, standbyId, stage:stage || undefined, sleepUntil:lastState?.sleepUntil});
+        if (!current()) throw new Error("cancel");
+        if ((reply.native ? !resumeId : !reply.ticket) || (reply.reuse && !(standbyId || resumeId)))
+          throw new Error("changed");
+        ticket = reply.ticket;
+        return reply;
+      }, current);
+      if (!current()) return;
+      if (result === "native") {
+        // The HA relay owns the one GO! click, even if the phone leaves.
+        const until = Date.now() + 3000;
+        while (current() && Date.now() < until) {
+          const state = await api("status", null, AbortSignal.timeout(2000));
+          if (!current()) return;
+          if (state.timelineId !== timeline) throw new Error("changed");
+          if (state.playing) return update(state);
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        throw new Error("resume");
+      }
+      connected = result;
+    }
+    const audio = api("play", {action, id:book?.id, sample:!!book?.sample, ...options, output, ticket});
+    // Stop the live stream even if GO! is still loading a book.
+    const [result] = await Promise.all([audio, action === "stop" ? speakers.stop() : null]);
+    if (seq !== revision) return;
+    update(result);
+    if (action === "pause") await speakers.pause();
+    if (action === "timer") notice(options.minutes ? "Sovetimer · " + options.minutes + " minutter" : "Sovetimer slået fra");
+  } catch (error) {
+    if (seq !== revision) return;
+    if (connected && error.message !== "changed" && output === speakers.id) await speakers.stop().catch(() => {});
+    report(error);
+  } finally {
+    if (seq === revision) {
+      command = null;
+      showPlayer();
+      if (starting) fastUntil = performance.now() + 4000;
+      poll = setTimeout(sync, starting ? 300 : 500);
+    }
+  }
+}
+
+$("#toggle").onclick = () => {
+  if (lastState?.finished && lastState.book) play("restart", lastState.book);
+  else if (lastState?.playing) run("pause");
+  else play("resume");
+};
+$("#stop").onclick = () => run("stop");
+$("#timer").onclick = () => $("#sleep").showModal();
+$("#sleep").onclick = event => {
+  if (event.target.matches("button[value]")) {
+    $("#sleep").close();
+    run("timer", null, {minutes:Number(event.target.value)});
+  }
+};
+document.addEventListener("visibilitychange", () => {
+  cancelScrub();
+  clearTimeout(poll);
+  volume.refresh();
+  if (!document.hidden) sync();
+});
+window.addEventListener("pageshow", event => {
+  if (event.persisted) { sync(); library(true); }
+});
+const initialStatus = sync();
+library();

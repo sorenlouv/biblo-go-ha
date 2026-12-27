@@ -1,0 +1,240 @@
+"""Exercise the mobile shelf against simulated GO! and HA. No live speakers."""
+from datetime import datetime, timezone
+
+from playwright.sync_api import sync_playwright
+from volume_ui import AUDIO, BOOK, MA, SOURCE, speakers, start
+
+TICKET = "c" * 24
+NATIVE = {"native": True, "sleepUntil": None}
+PLAY = ["media_player", "media_play", {"entity_id": AUDIO}]
+STOP = ["media_player", "media_stop", {"entity_id": MA}]
+
+
+def paused(browser, *, native=True, reuse=False):
+    states = speakers()
+    for player in states.values():
+        player.update(state="paused", last_changed=datetime.now(timezone.utc).isoformat())
+    states[AUDIO]["attributes"]["supported_features"] |= 16384
+    playback = dict(loaded=True, playing=False, book=BOOK, source=SOURCE, timelineId="a" * 24,
+                    position=123, duration=3600, sleepUntil=None)
+    requests = []
+
+    def handle(body):
+        requests.append(body)
+        if body["action"] == "prepare":
+            if reuse:
+                return {"reuse": True, "ticket": TICKET, "sleepUntil": None}
+            return NATIVE if native else {"ticket": TICKET, "sleepUntil": None}
+        if body["action"] == "loan":
+            playback.update(book=BOOK, timelineId="b" * 24)
+        playback["playing"] = body["action"] != "stop"
+        return playback
+
+    page, frame, errors = start(browser, 412, states, SOURCE, playback=playback, on_play=handle)
+    frame.locator(".current .listen").wait_for()
+    assert not page.evaluate("calls.length")
+    return page, frame, errors, requests, playback
+
+
+def resume(browser, button, *, native=True):
+    page, frame, errors, requests, playback = paused(browser, native=native)
+    footer = frame.locator("footer").bounding_box()
+    frame.locator(button).tap()
+    page.wait_for_function("calls.length > 0")
+    assert frame.locator("footer").bounding_box() == footer
+    assert frame.locator("#level").is_disabled()
+    assert frame.locator("#volume output").inner_text() == "4 %"
+    assert frame.locator("#clock time").first.inner_text() == "2:03"
+    assert [r["action"] for r in requests] == ["prepare"]
+    assert requests[0]["output"] == MA
+    if native:
+        assert page.evaluate("calls") == [PLAY]
+        # The speaker relay advances the book independently of the phone.
+        playback["playing"] = True
+    else:
+        assert page.evaluate("calls") == [["media_player", "play_media", dict(
+            entity_id=MA, media_content_type="music", media_content_id=SOURCE)]]
+    page.evaluate("Object.values(hass.states).forEach(s => s.state = 'playing')")
+    frame.locator("#toggle[aria-label=Pause]:enabled").wait_for()
+    assert frame.locator("#level").is_enabled()
+    assert frame.locator("footer").bounding_box() == footer
+    if native:
+        assert len(requests) == 1  # GO! must not get a second Play.
+    else:
+        assert [r["action"] for r in requests] == ["prepare", "resume"]
+        assert requests[1]["ticket"] == TICKET
+    assert not errors and not frame.locator("#notice").is_visible()
+    assert page.evaluate("calls.length") == 1
+    page.close()
+
+
+def warm_start(browser, switch):
+    page, frame, errors, requests, playback = paused(browser, reuse=True)
+    if switch:
+        playback["book"] = dict(BOOK, id="2", title="Anden bog")
+        frame.evaluate("update", playback)
+    frame.locator(".listen" if switch else "#toggle").tap()
+    page.wait_for_function("calls.length === 1")
+    assert page.evaluate("calls") == [PLAY]
+    assert len(requests) == 1
+    assert requests[0]["standbyId" if switch else "resumeId"] == "a" * 24
+    page.evaluate("Object.values(hass.states).forEach(s => s.state = 'playing')")
+    frame.locator("#toggle[aria-label=Pause]:enabled").wait_for()
+    assert [r["action"] for r in requests] == ["prepare", "loan" if switch else "resume"]
+    assert requests[1]["ticket"] == TICKET and requests[1]["output"] == MA
+    if switch:
+        assert requests[1]["id"] == BOOK["id"]
+    assert page.evaluate("calls") == [PLAY]
+    assert not errors and not frame.locator("#notice").is_visible()
+    page.close()
+
+
+def waiting_for_audio(browser, width, theme):
+    states = speakers()
+    playback = dict(loaded=True, playing=True, book=BOOK, source=SOURCE, timelineId="a" * 24,
+                    position=301, duration=3600, sleepUntil=None, output=MA,
+                    playout="waiting", startPosition=300, point={"position": 301})
+    requests = []
+
+    def handle(body):
+        requests.append(body)
+        playback.update(playing=False)
+        return playback
+
+    page, frame, errors = start(browser, width, states, SOURCE, theme, playback=playback, on_play=handle)
+    label = frame.locator("#playback")
+    slider = frame.locator("#position")
+    clock = frame.locator("#clock time").first
+    pause = frame.get_by_role("button", name="Pause", exact=True)
+    assert label.inner_text() == "Venter på lyd…"
+    assert pause.is_enabled() and frame.locator("#stop").is_enabled()
+    assert frame.locator(".current .saved").is_hidden()
+    assert frame.locator("#level").is_enabled()
+    assert frame.locator("body.waiting").count()
+    assert label.evaluate("e => e.scrollWidth <= e.clientWidth")
+    footer = frame.locator("footer").bounding_box()
+    for tick in range(2, 25):
+        playback.update(position=300+tick, point={"position":300+tick})
+        frame.evaluate("update", playback)
+        assert clock.inner_text() == "–:––" and slider.input_value() == "300"
+        assert not frame.locator(".saved").is_visible()
+    playback.update(playout="ready", listenPosition=301)
+    frame.evaluate("update", playback)
+    assert label.inner_text() == "Afspiller"
+    assert clock.inner_text() == "5:01" and slider.input_value() == "301"
+    assert not frame.locator("body.waiting").count()
+    assert frame.locator("footer").bounding_box() == footer
+    for state, level, mode in (("buffering", .08, "Venter på lyd…"),
+                               ("playing", 0, "Lyd slået fra"), ("off", .08, "Lyd ikke bekræftet")):
+        page.evaluate("""([id,state,level]) => {
+            hass.states[id].state=state;
+            hass.states[id].attributes.volume_level=level;
+        }""", [AUDIO, state, level])
+        frame.evaluate("update", playback)
+        assert label.inner_text() == mode and clock.inner_text() == "–:––"
+        assert label.evaluate("e => e.scrollWidth <= e.clientWidth")
+    page.evaluate("id => hass.states[id].state='playing'", AUDIO)
+    playback.update(playout="unknown", listenPosition=None)
+    frame.evaluate("update", playback)
+    assert label.inner_text() == "Lyd ikke bekræftet"
+    playback.update(playout="waiting")
+    frame.evaluate("update", playback)
+    assert not page.evaluate("calls.length")
+    pause.tap()
+    page.wait_for_function("calls.length === 1")
+    page.evaluate("Object.values(hass.states).forEach(s => s.state = 'paused')")
+    frame.wait_for_function("!command")
+    assert label.inner_text() == "På pause" and frame.locator(".current .saved").is_visible()
+    assert page.evaluate("calls") == [["media_player", "media_pause", {"entity_id": AUDIO}]]
+    assert [r["action"] for r in requests] == ["pause"]
+    assert not errors
+    page.close()
+
+
+def interrupted(browser, *, stop):
+    page, frame, errors, requests, _ = paused(browser)
+    # Hold the reply until the user presses Stop or a different Cast stream
+    # takes over with exactly the same title, app and playback state.
+    frame.evaluate("""() => {
+        const request = api;
+        api = async (...args) => {
+            const result = await request(...args);
+            if (args[1]?.action === 'prepare')
+                await new Promise(resolve => window.release = resolve);
+            return result;
+        };
+        window.firstPlay = run('resume');
+    }""")
+    frame.wait_for_function("!!window.release")
+    if stop:
+        frame.locator("#stop").tap()
+        frame.wait_for_function("!command")
+    else:
+        page.evaluate("id => hass.states[id].attributes.media_content_id = 'replacement'", AUDIO)
+    frame.evaluate("() => { release(); return firstPlay; }")
+    assert page.evaluate("calls") == ([STOP] if stop else [])
+    assert [r["action"] for r in requests] == (["prepare", "stop"] if stop else ["prepare"])
+    assert not errors
+    page.close()
+
+
+def change_room(browser):
+    mini, native = "media_player.music_b", "media_player.cast_b"
+    states = speakers()
+    states[mini] = dict(state="idle", attributes={})
+    states[native] = dict(state="off", attributes={})
+    playback = dict(loaded=True, playing=True, book=BOOK, source=SOURCE, timelineId="a"*24,
+                    position=123, duration=3600, sleepUntil=None)
+    requests = []
+
+    def handle(body):
+        requests.append((body["action"], body["output"]))
+        if body["action"] == "prepare":
+            return {"ticket": TICKET, "sleepUntil": None}
+        playback["playing"] = body["action"] == "resume"
+        return playback
+
+    page, frame, errors = start(browser, 412, states, SOURCE, playback=playback, on_play=handle)
+    for old, new, pick in ((MA, mini, "Speaker B"), (mini, MA, "Speaker A")):
+        page.evaluate("calls.length=0")
+        requests.clear()
+        frame.locator("#output").tap()
+        frame.locator("#outputs button", has_text=pick).tap()
+        # A picker tap cannot redirect a live stream or create a group.
+        assert frame.locator("#notice").is_visible()
+        assert not requests and not page.evaluate("calls")
+        frame.locator("#stop").tap()
+        page.wait_for_function("calls.length === 1")
+        assert page.evaluate("calls[0]") == ["media_player", "media_stop", {"entity_id": old}]
+        page.evaluate("Object.values(hass.states).forEach(s => s.state='idle')")
+        frame.locator("#toggle[aria-label=Afspil]:enabled").wait_for()
+        frame.locator("#output").tap()
+        frame.locator("#outputs button", has_text=pick).tap()
+        frame.locator("#toggle").tap()
+        page.wait_for_function("calls.length === 2")
+        assert page.evaluate("calls[1]") == ["media_player", "play_media", dict(
+            entity_id=new, media_content_type="music", media_content_id=SOURCE)]
+        assert requests == [("stop", old), ("prepare", new)]
+        page.evaluate("v => Object.assign(hass.states, v)",
+                      {new:speakers()[MA], (native if new == mini else AUDIO):speakers()[AUDIO]})
+        frame.locator("#toggle[aria-label=Pause]:enabled").wait_for()
+        assert requests[-1] == ("resume", new)
+        assert not errors and page.evaluate("calls.length") == 2
+    page.close()
+
+
+if __name__ == "__main__":
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        resume(browser, "#toggle")
+        resume(browser, ".current .listen")
+        resume(browser, "#toggle", native=False)
+        warm_start(browser, switch=False)
+        warm_start(browser, switch=True)
+        waiting_for_audio(browser, 320, "light")
+        waiting_for_audio(browser, 412, "dark")
+        interrupted(browser, stop=True)
+        interrupted(browser, stop=False)
+        change_room(browser)
+        browser.close()
+        print("Mobile shelf passed native Play, cover tap, book switch, reconnect, Stop and stream replacement.")

@@ -1,0 +1,860 @@
+"""HA/Cast failures against an actual Firefox DOM, SQLite and private message pipe.
+
+No HA, Cast, login or audio. A new MA stream arrives only via the fake below.
+"""
+import asyncio
+import json
+from datetime import datetime, timezone
+import socket
+import time
+import unittest
+from unittest.mock import patch
+
+TEST_TIMER = "timer.example"
+
+from playback import PlayerFixture, BOOK, OTHER, MINI, NEST
+from channel import Channel
+from rescue import Rescue
+from test_cast_watch import source
+import recovery
+from recovery import Guard, NATIVE
+
+URI = "vban_receiver--Example://audio_source/main"
+
+
+def pair(player, url, state):
+    return {player: {"state": state, "attributes": {"source": "Biblo GO!", "media_content_id": URI,
+                                                     "group_members": []}},
+            NATIVE[player]: {"state": state, "attributes": {"app_name": "Music Assistant",
+                    "app_id": "C35B0678", "media_content_id": url, "media_title": "Biblo GO!",
+                    "is_volume_muted": False, "volume_level": .35}}}
+
+
+async def until(check, timeout=4):
+    async with asyncio.timeout(timeout):
+        while not check():
+            await asyncio.sleep(.01)
+
+
+class FakeLink:
+    def __init__(self, guard, player=MINI):
+        self.guard, self.player = guard, player
+        self.calls = []
+        self.answers = [True]
+        self.ready = True
+        self.url = source(player)
+        self.sid = (1, 1)
+        self.guard.online(self, {TEST_TIMER: {"state": "idle"}, **pair(player, self.url, "playing")})
+        self.guard.report(player, "playing", self.url, self.sid)
+
+    def state(self, name):
+        for entity, item in pair(self.player, self.url, name).items():
+            self.guard.update(entity, item, time.time())
+
+    def error(self):
+        self.guard.report(self.player, "error", self.url, self.sid)
+        self.state("idle")
+
+    async def identity(self, player, native, expected):
+        return player == self.player and native == NATIVE[player]
+
+    async def refresh(self):
+        return True
+
+    async def play(self, player):
+        self.calls.append((player, time.monotonic()))
+        self.guard.command("play_media", {player}, True, time.time())
+        answer = self.answers.pop(0)
+        if answer and self.ready:
+            self.replace()
+        return answer
+
+    def replace(self):
+        self.url = source(self.player, token=hex(len(self.calls)+10)[-1])
+        self.sid = (1, len(self.calls)+1)
+        self.guard.report(self.player, "buffering", self.url, self.sid)
+        self.state("playing")
+        self.guard.report(self.player, "playing", self.url, self.sid)
+
+    def cast_state(self, state):
+        # MA can still report playing throughout a Cast rebuffer.
+        native = NATIVE[self.player]
+        self.guard.report(self.player, state, self.url, self.sid)
+        self.guard.update(native, pair(self.player, self.url, state)[native], time.time())
+
+
+class Flow(PlayerFixture):
+    async def setup_player(self, player=MINI):
+        one, two = socket.socketpair(type=socket.SOCK_DGRAM)
+        browser, monitor = Channel(one.detach()), Channel(two.detach())
+        self.g = Guard(URI, monitor.send)
+        self.r = self.s.rescue = Rescue(self.s, browser.send)
+        self.link = FakeLink(self.g, player)
+        self.player = player
+        listeners = [asyncio.create_task(browser.read(self.r.message)),
+                     asyncio.create_task(monitor.read(self.g.message))]
+
+        async def shutdown():
+            self.r.cancel()
+            self.g.offline()
+            for t in listeners:
+                t.cancel()
+            await asyncio.gather(*listeners, return_exceptions=True)
+            browser.socket.close()
+            monitor.socket.close()
+        self.addAsyncCleanup(shutdown)
+        self.assertEqual((await self.start(output=player)).status, 200)
+        await self.move(610.25)
+        self.s.sleep_until = time.time() + 120
+        await until(lambda: self.g.session and self.g.session.original)
+        self.assertTrue(await self.playing())
+
+    async def failure(self, early=False):
+        if early:
+            await self.event("playing", "away", self.player)
+            await asyncio.sleep(.1)
+        self.failed = time.monotonic()
+        self.link.error()
+        if not early:
+            await asyncio.sleep(.04)
+            await self.event("playing", "away", self.player)
+        await until(lambda: self.s.paused_at)
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(), 610.25)
+
+    async def assert_held(self):
+        await until(lambda: self.g.session is None and not self.r.held)
+        await self.s.check_timer()
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(), 610.25)
+        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertFalse(self.s.sync_error)
+
+    def set_external_timer(self, deadline):
+        self.g.states[TEST_TIMER] = {"state": "active", "attributes": {
+            "finishes_at": datetime.fromtimestamp(deadline, timezone.utc).isoformat()}}
+
+    async def hold_speaker(self):
+        await self.s.play(dict(action="pause", output=self.player))
+        self.link.state("paused")
+        self.link.cast_state("paused")
+        await self.event("playing", "paused", self.player)
+        await until(lambda: not self.g.session)
+
+    async def prepare_resume(self, **fields):
+        request = dict(action="prepare", intent="resume", output=self.player,
+                       resumeId=self.s.timeline_id, sleepUntil=self.s.sleep_until)
+        return json.loads((await self.s.play({**request, **fields})).body)
+
+    async def test_physical_tap_keeps_queued_history_only_across_brief_unchanged_pause(self):
+        await self.setup_player(NEST)
+        deadline = self.s.sleep_until
+        view = self.r.playout
+        for long_pause in (False, True):
+            self.link.state("paused")
+            self.link.cast_state("paused")
+            await self.event("playing", "paused", NEST)
+            self.assertFalse(await self.playing())
+            self.assertEqual(self.saved(), 610.25)
+            if long_pause:
+                self.s.paused_at -= 65
+            self.link.cast_state("playing")
+            self.link.state("playing")
+            await self.event("paused", "playing", NEST)
+            self.assertTrue(await self.playing())
+            self.assertEqual(self.r.playout is view, not long_pause)
+            self.assertFalse(self.r.playout.confirmed)
+            self.assertEqual(self.s.sleep_until, deadline)
+            self.assertFalse(self.link.calls)
+        self.assertEqual(await self.page.evaluate("played"), [0, 610.25, 605.25])
+
+    async def test_native_play_reuses_exact_session_then_recovers_cast_error(self):
+        await self.setup_player(NEST)
+        deadline = self.s.sleep_until
+        for i in range(3):
+            await self.hold_speaker()
+            prepare = await self.prepare_resume(**(dict(intent="loan", id=BOOK["id"]) if i else {}))
+            self.assertEqual(prepare, {"native": True, "sleepUntil": deadline})
+            self.assertEqual((await self.prepare_resume())["error"], "changed")
+            await self.event("snapshot", "paused", self.player)
+            self.assertFalse(await self.playing())
+            if i:
+                await self.event("paused", "buffering", self.player)
+            # The queued MA relay can arrive before either independent view.
+            self.link.state("playing")
+            resume = asyncio.create_task(self.event("buffering" if i else "paused", "playing", NEST))
+            await asyncio.sleep(.075)
+            self.assertFalse(await self.playing())
+            self.link.cast_state("playing")
+            await resume
+            await self.event("paused", "playing", NEST)
+            await until(lambda: self.g.session and self.g.session.original)
+            self.assertEqual(self.g.session.original, (self.link.url, self.link.sid))
+            self.assertEqual(await self.page.evaluate("played"), [0] + [610.25]*(i+1))
+            self.assertEqual(self.saved(), 610.25)
+            self.assertEqual(self.s.sleep_until, deadline)
+            self.assertEqual(self.link.calls, [])
+        with patch.object(recovery, "BACKOFF", (.05,)), patch.object(recovery, "STABLE_PLAYBACK", .05):
+            await self.failure()
+            await until(lambda: self.link.calls and not self.r.held)
+            self.assertEqual(await self.page.evaluate("played.at(-1)"), 605.25)
+
+    async def test_newer_pause_invalidates_native_echo(self):
+        await self.setup_player()
+        await self.hold_speaker()
+        self.assertTrue((await self.prepare_resume())["native"])
+        await self.s.play(dict(action="pause", output=MINI))
+        self.link.state("playing")
+        self.link.cast_state("playing")
+        await self.event("paused", "playing", MINI)
+        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(self.saved(), 610.25)
+
+    async def test_stop_during_native_player_read_prevents_click(self):
+        import shelf
+        await self.setup_player(NEST)
+        await self.hold_speaker()
+        self.assertTrue((await self.prepare_resume())["native"])
+        self.link.state("playing")
+        self.link.cast_state("playing")
+        reading, release = asyncio.Event(), asyncio.Event()
+        real = shelf.player_state
+        async def blocked(page):
+            reading.set()
+            await release.wait()
+            return await real(page)
+        with patch.object(shelf, "player_state", blocked):
+            echo = asyncio.create_task(self.event("paused", "playing", NEST))
+            await asyncio.wait_for(reading.wait(), 1)
+            serial = self.s.serial
+            stop = asyncio.create_task(self.s.play(dict(action="stop", output=NEST)))
+            await until(lambda: self.s.serial != serial)
+            release.set()
+            await asyncio.gather(echo, stop)
+        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertFalse(await self.playing())
+
+    async def test_unconfirmed_play_only_reconnects_on_another_explicit_request(self):
+        await self.setup_player()
+        await self.hold_speaker()
+        self.assertTrue((await self.prepare_resume())["native"])
+        self.s.native = self.s.serial, time.monotonic()-1
+        self.assertFalse(await self.playing())
+        self.assertIn("ticket", await self.prepare_resume())
+        self.assertFalse(self.link.calls)
+
+    async def test_lost_monitor_during_native_play_keeps_relay_alive(self):
+        await self.setup_player()
+        await self.hold_speaker()
+        self.assertTrue((await self.prepare_resume())["native"])
+        self.s.intervene()
+        self.s.rescue = None
+        await self.event("paused", "playing", MINI)
+        self.assertFalse(await self.playing())
+
+    async def test_native_external_finish_during_dom_click_undoes_play(self):
+        import shelf
+        await self.setup_player()
+        await self.hold_speaker()
+        self.assertTrue((await self.prepare_resume())["native"])
+        self.link.state("playing")
+        self.link.cast_state("playing")
+        real = shelf.play_if_current
+        async def late(*args):
+            await real(*args)
+            self.g.timer_finished(TEST_TIMER)
+        with patch.object(shelf, "play_if_current", late):
+            await self.event("paused", "playing", MINI)
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(), 610.25)
+        self.assertFalse(self.link.calls)
+
+    async def test_native_ignores_replacement_after_prepare(self):
+        await self.setup_player()
+        await self.hold_speaker()
+        self.assertTrue((await self.prepare_resume())["native"])
+        self.link.sid = (2, 1)
+        self.link.state("playing")
+        self.link.cast_state("playing")
+        await self.event("paused", "playing", MINI)
+        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertFalse(self.link.calls)
+
+    async def test_native_after_quick_tap_waits_for_relay_and_guard(self):
+        await self.setup_player()
+        await self.s.play(dict(action="pause", output=MINI))
+        self.link.state("paused")
+        pending = asyncio.create_task(self.prepare_resume())
+        await asyncio.sleep(.05)
+        await self.event("playing", "paused", MINI)
+        await asyncio.sleep(.05)
+        self.link.cast_state("paused")
+        self.assertTrue((await pending)["native"])
+        self.s.sleep_until = time.time() - 1
+        self.link.state("playing")
+        self.link.cast_state("playing")
+        await self.event("paused", "playing", MINI)
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(), 610.25)
+
+    async def test_long_pause_uses_reconnect_then_rewinds_once(self):
+        await self.setup_player()
+        await self.hold_speaker()
+        self.s.paused_at -= 61
+        ticket = (await self.prepare_resume())["ticket"]
+        await self.event("paused", "away", MINI)
+        await self.event("away", "playing", MINI)
+        self.assertFalse(await self.playing())
+        play = dict(action="resume", output=MINI, ticket=ticket)
+        self.assertEqual((await self.s.play(play)).status, 200)
+        self.assertEqual((await self.s.play(play)).status, 409)
+        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+
+    async def test_native_rejects_stale_timeline_and_changed_position(self):
+        await self.setup_player()
+        await self.hold_speaker()
+        self.assertEqual((await self.prepare_resume(resumeId="stale"))["error"], "changed")
+        await self.move(800)
+        await self.s.checkpoint()
+        self.assertIn("ticket", await self.prepare_resume())
+        self.assertFalse(await self.playing())
+
+    async def test_external_expiry_while_idle_without_a_pause_command(self):
+        await self.setup_player()
+        self.set_external_timer(time.time() + .35)
+        original = self.s.sleep_until
+        await self.failure()
+        await self.assert_held()
+        self.assertEqual(self.s.sleep_until, original)
+        self.assertFalse(self.link.calls)
+
+    async def test_earlier_external_deadline_reaches_browser_without_changing_biblo_timer(self):
+        import rescue
+        await self.setup_player()
+        original = self.s.sleep_until
+        self.set_external_timer(time.time() + 30)
+        expected = recovery.timer_deadline(self.g.states[TEST_TIMER])
+        with (patch.object(recovery, "BACKOFF", (.12,)),
+              patch("rescue.play_if_current", wraps=rescue.play_if_current) as play):
+            await self.failure()
+            await until(lambda: not self.r.held and self.g.session and self.g.session.phase == "armed")
+            play.assert_awaited_once_with(self.page, expected)
+        self.assertEqual(self.s.sleep_until, original)
+        self.assertTrue(await self.playing())
+
+    def override_resume_deadline(self, seconds):
+        send = self.g.send
+        def inject(verb, key, value=""):
+            if verb == "resume":
+                value = time.time() + seconds
+            send(verb, key, value)
+        self.g.send = inject
+
+    async def test_monitor_cannot_extend_local_deadline(self):
+        import rescue
+        await self.setup_player()
+        original = self.s.sleep_until
+        self.override_resume_deadline(3600)
+        with (patch.object(recovery, "BACKOFF", (.12,)),
+              patch("rescue.play_if_current", wraps=rescue.play_if_current) as play):
+            await self.failure()
+            await until(lambda: not self.r.held and self.g.session and self.g.session.phase == "armed")
+            play.assert_awaited_once_with(self.page, original)
+        self.assertEqual(self.s.sleep_until, original)
+        self.assertTrue(await self.playing())
+
+    async def test_expired_permission_while_waiting_for_browser_never_clicks_or_undoes(self):
+        await self.setup_player()
+        self.override_resume_deadline(.12)
+        original = self.r.expect
+        async def late(key, verb, timeout):
+            result = await original(key, verb, timeout)
+            if verb == "resume":
+                await asyncio.sleep(.2)
+            return result
+        with (patch.object(recovery, "BACKOFF", (.12,)),
+              patch.object(self.r, "expect", late), patch("rescue.play_if_current") as play,
+              patch("rescue.undo_play") as undo):
+            await self.failure()
+            await self.assert_held()
+            self.assertEqual(len(self.link.calls), 1)
+            play.assert_not_awaited()
+            undo.assert_not_awaited()
+
+    async def test_browser_undoes_play_at_expiry_without_monitor_cancellation(self):
+        await self.setup_player()
+        self.override_resume_deadline(.35)
+        clicked = asyncio.Event()
+        async def stalled(page, deadline):
+            await page.evaluate("toggle.click()")
+            clicked.set()
+            await asyncio.sleep(10)
+        with (patch.object(recovery, "BACKOFF", (.12,)),
+              patch("rescue.play_if_current", stalled),
+              patch.object(self.r, "send", wraps=self.r.send) as sent):
+            await self.failure()
+            await asyncio.wait_for(clicked.wait(), 3)
+            await asyncio.wait_for(self.race_settled(), 1.8)
+            self.assertNotIn("done", [call.args[0] for call in sent.call_args_list])
+        self.assertIsNone(self.s.link.player)
+        self.assertEqual(self.saved(), 610.25)
+
+    async def test_external_timer_cancel_during_inflight_play(self):
+        await self.setup_player()
+        clicked = asyncio.Event()
+        async def late(page, deadline):
+            await page.evaluate("toggle.click()")
+            clicked.set()
+            await asyncio.sleep(10)
+        self.set_external_timer(time.time()+60)
+        with patch.object(recovery, "BACKOFF", (.12,)), patch("rescue.play_if_current", late):
+            await self.failure()
+            await asyncio.wait_for(clicked.wait(), 3)
+            self.g.update(TEST_TIMER, {"state": "idle"}, time.time())
+            await self.race_settled()
+        self.assertEqual(self.saved(), 610.25)
+        self.assertIsNone(self.s.link.player)
+
+    async def test_cancel_between_done_and_commit(self):
+        await self.setup_player()
+        done = asyncio.Event()
+        send = self.r.send
+        def delay_done(verb, *args):
+            if verb == "done":
+                done.set()
+            else:
+                send(verb, *args)
+        self.r.send = delay_done
+        with patch.object(recovery, "BACKOFF", (.12,)):
+            await self.failure()
+            await asyncio.wait_for(done.wait(), 3)
+            self.assertTrue(self.r.held)
+            self.g.command("media_stop", {MINI}, False, time.time())
+            await self.race_settled()
+        self.assertEqual(self.saved(), 610.25)
+        self.assertIsNone(self.s.link.player)
+        self.assertFalse(self.s.sync_error)
+
+    async def test_delayed_relay_tap_from_inside_play_is_not_stale(self):
+        import rescue
+        await self.setup_player()
+        original = rescue.play_if_current
+        stamp = None
+        async def watch_click(*args):
+            nonlocal stamp
+            stamp = time.time()
+            await original(*args)
+        with patch.object(recovery, "BACKOFF", (.12,)), patch("rescue.play_if_current", watch_click):
+            await self.failure()
+            await until(lambda: stamp and not self.r.held)
+            await self.s.speaker_event(dict(player=MINI, before="playing", state="paused", at=stamp))
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(), 610.25)
+
+    async def test_stop_before_delayed_dom_change(self):
+        await self.setup_player()
+        clicked = asyncio.Event()
+        async def delayed(page, deadline):
+            await page.evaluate("() => { setTimeout(() => toggle.click(), 180) }")
+            clicked.set()
+            await asyncio.sleep(10)
+        with patch.object(recovery, "BACKOFF", (.1,)), patch("rescue.play_if_current", delayed):
+            await self.failure()
+            await asyncio.wait_for(clicked.wait(), 3)
+            self.g.command("media_stop", {MINI}, False, time.time())
+            await self.race_settled()
+            await asyncio.sleep(.25)
+            self.assertFalse(await self.playing())
+            self.assertEqual(self.saved(), 610.25)
+            self.assertFalse(self.s.sync_error)
+
+    async def test_no_spurious_fault_after_ordinary_takeover(self):
+        await self.setup_player()
+        await self.event("playing", "away", MINI)
+        self.g.report(MINI,"away","",())
+        await self.race_settled()
+        self.assertFalse(self.s.sync_error)
+        self.assertFalse(self.s.cleanup_pause)
+        self.assertFalse(self.link.calls)
+
+    async def test_success_real_delay_duplicates_volume_and_deadline(self):
+        await self.setup_player()
+        self.g.command("volume_set", {MINI}, False, time.time())
+        deadline = self.s.sleep_until
+        await self.failure()
+        self.link.error()
+        await until(lambda: not self.r.held and self.g.session and self.g.session.original[1] == (1, 2), 8)
+        self.assertEqual(len(self.link.calls), 1)
+        player, stamp = self.link.calls[0]
+        self.assertEqual(player, MINI)
+        self.assertGreaterEqual(stamp-self.failed, 1.99)
+        self.assertTrue(await self.playing())
+        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+        self.assertEqual(self.saved(), 610.25)
+        self.assertEqual(self.s.link.player, MINI)
+        self.assertEqual(self.s.sleep_until, deadline)
+        await self.event("playing", "paused", MINI)
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(), 610.25)
+
+    async def test_fast_output_startup_burst_does_not_authorize_seek(self):
+        await self.setup_player(NEST)
+        deadline = self.s.sleep_until
+        self.link.ready = False
+        with patch.object(recovery, "BACKOFF", (.10,)):
+            await self.failure()
+            await until(lambda: self.link.calls)
+            await asyncio.sleep(1.8)
+            self.link.replace()
+            await until(lambda: self.g.session.phase == "settling")
+            # First PLAYING interval on a new WAV stream, followed
+            # by a longer buffer and an extra quarter second of HA lag.
+            await asyncio.sleep(.955)
+            self.link.cast_state("buffering")
+            await asyncio.sleep(8)
+            self.assertEqual(self.saved(), 610.25)
+            self.assertEqual(await self.page.evaluate("played"), [0])
+            self.assertIsNone(self.s.protect_until)
+            self.g.report(NEST, "playing", self.link.url, self.link.sid)
+            await asyncio.sleep(.25)
+            self.link.cast_state("playing")
+            await until(lambda: not self.r.held and self.g.session and self.g.session.phase == "armed")
+        self.assertEqual(len(self.link.calls), 1)
+        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+        self.assertEqual(self.s.sleep_until, deadline)
+
+    async def test_rebuffer_during_seek_waits_once_and_preserves_bookmark(self):
+        import timeline
+        await self.setup_player(NEST)
+        seek = timeline.seek
+        async def buffering(*args, **kwargs):
+            self.link.cast_state("buffering")
+            return await seek(*args, **kwargs)
+
+        with (patch.object(recovery, "BACKOFF", (.10,)),
+              patch("timeline.seek", side_effect=buffering) as seek_call):
+            await self.failure()
+            await until(lambda: self.s.protect_until and not self.s.restore_error)
+            self.assertFalse(await self.playing())
+            self.assertEqual(self.saved(), 610.25)
+            self.link.cast_state("playing")
+            await until(lambda: not self.r.held and self.g.session and self.g.session.phase == "armed")
+            seek_call.assert_awaited_once()
+        self.assertEqual(len(self.link.calls), 1)
+        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+        self.assertEqual(self.saved(), 610.25)
+
+    async def test_pause_while_rebuffering_wins_over_later_readiness(self):
+        await self.setup_player(NEST)
+        with patch.object(recovery, "BACKOFF", (.10,)):
+            await self.failure()
+            await until(lambda: self.g.session.phase == "settling")
+            self.link.cast_state("buffering")
+            await self.event("playing", "paused", NEST)
+            self.link.cast_state("playing")
+            await self.assert_held()
+
+    async def test_away_first_and_rejection_then_fresh_load(self):
+        await self.setup_player(NEST)
+        self.link.answers = [False, True]
+        with patch.object(recovery, "BACKOFF", (.12, .2)):
+            await self.failure(early=True)
+            await until(lambda: not self.r.held and self.g.session and self.g.session.original[1] == (1, 3))
+        self.assertEqual([x[0] for x in self.link.calls], [NEST, NEST])
+        self.assertGreaterEqual(self.link.calls[1][1] - self.link.calls[0][1], .2)
+        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+
+    async def test_ordinary_away_and_racing_cancellation_must_pause(self):
+        await self.setup_player()
+        await self.event("playing", "away", MINI)
+        self.g.report(MINI, "idle", self.link.url, self.link.sid)
+        await self.race_settled()
+        self.assertEqual(self.link.calls, [])
+        self.assertEqual(self.saved(), 610.25)
+
+    async def race_settled(self):
+        await until(lambda: self.r.key is None)
+        await self.s.check_timer()
+        self.assertFalse(await self.playing())
+
+    async def test_user_stop_during_backoff(self):
+        await self.setup_player()
+        await self.failure()
+        await self.s.play({"action":"stop"})
+        await self.assert_held()
+        self.assertEqual(self.link.calls, [])
+        self.assertIsNone(self.s.sleep_until)
+
+    async def test_intervention_during_seek(self):
+        await self.setup_player()
+        entered = asyncio.Event()
+        async def seek(*args, **kw):
+            entered.set()
+            await asyncio.sleep(10)
+        with patch.object(recovery, "BACKOFF", (.12,)), patch("timeline.seek", seek):
+            await self.failure()
+            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(self.s.play({"action":"pause"}), 1)
+            await self.assert_held()
+
+    async def test_timer_during_delay(self):
+        await self.setup_player()
+        self.s.sleep_until = time.time()+.25
+        await self.failure()
+        await asyncio.sleep(.3)
+        await self.s.check_timer()
+        await self.assert_held()
+        self.assertIsNone(self.s.sleep_until)
+        self.assertEqual(self.link.calls, [])
+
+    async def test_next_error_immediately_after_commit_without_away(self):
+        await self.setup_player(NEST)
+        self.link.answers = [True, True]
+        send = self.g.send
+        def consecutive(verb, key, value=""):
+            send(verb, key, value)
+            if verb == "committed" and len(self.link.calls) == 1:
+                self.link.error()
+        self.g.send = consecutive
+        with patch.object(recovery, "BACKOFF", (.10,)), patch.object(recovery, "STABLE_PLAYBACK", .025):
+            self.link.error()
+            await until(lambda: len(self.link.calls) == 2 and not self.r.held and self.g.session
+                        and self.g.session.phase == "armed")
+        self.assertEqual(self.saved(), 610.25)
+        self.assertEqual(await self.page.evaluate("played"), [0, 605.25, 605.25])
+
+    async def test_pause_after_seek_while_rebuffering(self):
+        await self.setup_player(NEST)
+        send = self.r.send
+        def buffering(verb, key, value=""):
+            if verb == "seeked":
+                self.link.cast_state("buffering")
+            send(verb, key, value)
+        with patch.object(recovery, "BACKOFF", (.10,)), patch.object(self.r, "send", buffering):
+            await self.failure()
+            await until(lambda: self.g.session.phase == "rechecking")
+            self.g.command("media_pause", {NATIVE[NEST]}, False, time.time())
+            self.link.cast_state("playing")
+            await self.assert_held()
+            await self.s.checkpoint()
+        self.assertFalse(self.s.restore_error)
+        self.assertEqual(self.saved(), 610.25)
+
+    async def test_rebuffer_during_play_undoes_click(self):
+        await self.setup_player(NEST)
+        async def late(page, deadline):
+            await page.evaluate("toggle.click()")
+            self.link.cast_state("buffering")
+            await asyncio.sleep(10)
+        with patch.object(recovery, "BACKOFF", (.10,)), patch("rescue.play_if_current", late):
+            await self.failure()
+            await self.race_settled()
+        self.assertEqual(self.saved(), 610.25)
+        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+
+    async def test_speaker_tap_during_startup(self):
+        await self.setup_player()
+        self.link.ready = False
+        with patch.object(recovery, "BACKOFF", (.15,)):
+            await self.failure()
+            await until(lambda: self.link.calls)
+            self.g.report(MINI, "paused", self.link.url, self.link.sid)
+            self.link.replace()
+            await self.assert_held()
+
+    async def test_complete_book_never_rewinds(self):
+        await self.setup_player()
+        await self.move(7200)
+        self.link.error()
+        await self.race_settled()
+        self.assertFalse(self.link.calls)
+
+    async def test_book_change(self):
+        await self.setup_player()
+        await self.failure()
+        await self.start(OTHER, MINI)
+        await asyncio.sleep(.1)
+        self.assertFalse(self.link.calls)
+        self.assertEqual(self.s.current["id"], OTHER["id"])
+        self.assertEqual(self.saved(), 610.25)
+        self.assertEqual(await self.page.evaluate("played"), [0])
+
+    async def test_seek_failure_retains_position(self):
+        await self.setup_player()
+        with patch.object(recovery, "BACKOFF", (.1,)), patch("timeline.seek", return_value=False):
+            await self.failure()
+            await self.assert_held()
+        self.assertTrue(self.s.restore_error)
+
+    async def test_browser_refuses_play_after_deadline(self):
+        from rescue import play_if_current
+        await self.setup_player()
+        await self.page.evaluate("toggle.click()")
+        with self.assertRaises(InterruptedError):
+            await play_if_current(self.page, time.time()-.1)
+        self.assertFalse(await self.playing())
+        self.assertEqual(await self.page.evaluate("played"), [0])
+
+    async def test_cancel_during_inflight_play_does_not_restart_the_book(self):
+        await self.setup_player()
+        started = asyncio.Event()
+        async def late(page, deadline):
+            await page.evaluate("toggle.click()")
+            started.set()
+            await asyncio.sleep(10)
+        with patch.object(recovery, "BACKOFF", (.12,)), patch("rescue.play_if_current", late):
+            await self.failure()
+            await asyncio.wait_for(started.wait(), 3)
+            self.g.command("media_stop", {MINI}, False, time.time())
+            await self.race_settled()
+        self.assertEqual(self.saved(), 610.25)
+        self.assertIsNone(self.s.link.player)
+
+    async def test_timeline_changes_while_waiting(self):
+        await self.setup_player()
+        with patch.object(recovery, "BACKOFF", (.35,)):
+            await self.failure()
+            await self.move(800)
+            await until(lambda: not self.r.held)
+        self.assertFalse(self.link.calls)
+        self.assertFalse(await self.playing())
+
+    async def test_failed_save_does_not_reconnect(self):
+        await self.setup_player()
+        await self.s.check_timer()
+        await self.move(615)
+        with patch.object(self.s.marks, "save", return_value=False):
+            self.link.error()
+            await self.race_settled()
+            self.assertTrue(self.s.save_error)
+            self.assertFalse(self.link.calls)
+            self.assertEqual(self.saved(), 610.25)
+
+    async def test_first_failure_during_recap_does_not_erode_bookmark(self):
+        await self.setup_player()
+        self.link.answers = [True, True]
+        with patch.object(recovery, "BACKOFF", (.1,)):
+            await self.failure()
+            await until(lambda: not self.r.held and self.g.session and self.g.session.original[1] == (1, 2))
+            await self.move(607.5)
+            await self.failure()
+            await until(lambda: not self.r.held and self.g.session and self.g.session.original[1] == (1, 3))
+        self.assertEqual(self.saved(), 610.25)
+        self.assertEqual(await self.page.evaluate("played"), [0, 605.25, 605.25])
+
+    async def test_timer_expiry_while_native_player_is_buffering(self):
+        await self.setup_player()
+        self.link.ready = False
+        with patch.object(recovery, "BACKOFF", (.1,)):
+            await self.failure()
+            await until(lambda: self.link.calls)
+            self.s.sleep_until = time.time() - .1
+            await self.s.check_timer()
+            self.link.replace()
+            await self.assert_held()
+        self.assertIsNone(self.s.sleep_until)
+
+    async def test_awake_speaker_and_manually_paused_go_never_restarts(self):
+        await self.setup_player()
+        await self.page.evaluate("toggle.click()")
+        self.link.error()
+        await self.assert_held()
+        self.assertFalse(self.link.calls)
+
+    async def test_real_cast_handler_and_ha_client_via_in_memory_protocol(self):
+        from types import SimpleNamespace
+        import cast_watch
+        import ha_link
+        from ha_link_test import Socket
+
+        await self.setup_player()
+        self.g.offline()
+        await until(lambda: self.r.key is None)
+        observer = cast_watch.Observer(MINI, self.g.report)
+        observer.new_connection_status(SimpleNamespace(status="CONNECTED"))
+        observer.new_cast_status(SimpleNamespace(app_id=cast_watch.MA_APP, session_id="app", transport_id="cast"))
+
+        def packet(mid, state, **kw):
+            observer.receive_message(SimpleNamespace(source_id="cast"), {"type":"MEDIA_STATUS",
+                "status":[dict(playerState=state,mediaSessionId=mid,**kw)]})
+
+        def stamp():
+            return datetime.now(timezone.utc).isoformat()
+
+        def view(token, state):
+            return {k:dict(v, entity_id=k, last_updated=stamp())
+                    for k,v in pair(MINI,source(token=token),state).items()}
+
+        def media(token):
+            return {"contentId":source(token=token), "metadata":{"title":"Biblo GO!"}}
+
+        sock = Socket()
+        sock.queue.get_nowait()  # the test begins just after WS auth
+        states = view("a","playing")
+        states[TEST_TIMER] = dict(entity_id=TEST_TIMER, state="idle", last_updated=stamp(), attributes={})
+        sent = []
+
+        def event(kind, data):
+            sock.incoming(dict(id=2 if kind == "state_changed" else 3,type="event",
+                event=dict(event_type=kind,time_fired=stamp(),data=data,context=dict(user_id="actor"))))
+
+        def transition(token, state):
+            states.update(view(token, state))
+            for entity, item in states.items():
+                event("state_changed",dict(entity_id=entity,new_state=item))
+
+        async def send(msg):
+            result = None
+            if msg["type"] == "get_states":
+                result = list(states.values())
+            elif msg["type"] == "auth/current_user":
+                result = {"id":"actor"}
+            elif msg["type"] == "config/entity_registry/get":
+                owner, uid = cast_watch.TARGETS[MINI]
+                ma = msg["entity_id"] == MINI
+                result = dict(entity_id=msg["entity_id"], unique_id=owner if ma else uid,
+                              platform="music_assistant" if ma else "cast")
+            elif msg["type"] == "call_service":
+                sent.append(msg)
+                event("call_service",msg)
+                packet(2,"BUFFERING", media=media("b"))
+                transition("b","playing")
+                packet(2,"PLAYING")
+            sock.reply(msg["id"], result)
+        sock.send_json = send
+        link = ha_link.Link(sock, URI, self.g)
+        reader = asyncio.create_task(link.read())
+        try:
+            await link.start()
+            packet(1,"PLAYING",media=media("a"))
+            await asyncio.sleep(.02)
+            self.r.arm()
+            await until(lambda: self.g.session and self.g.session.original)
+            with patch.object(recovery,"BACKOFF",(.15,)):
+                transition("a","idle")
+                await self.event("playing","away",MINI)
+                packet(1,"IDLE", idleReason="ERROR")
+                await until(lambda: self.g.session and self.g.session.original and
+                            self.g.session.original[0] == source(token="b"))
+                self.assertEqual(len(sent), 1)
+                self.assertEqual(sent[0]["service_data"]["media_content_id"], URI)
+                self.assertEqual(sent[0]["service_data"]["entity_id"], MINI)
+                self.assertEqual(await self.page.evaluate("played"), [0,605.25])
+        finally:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+
+    async def test_restart_after_failed_recovery(self):
+        await self.setup_player()
+        self.link.answers = [False, False]
+        with patch.object(recovery, "BACKOFF", (.1, .2)):
+            await self.failure()
+            await self.assert_held()
+        self.assertEqual(len(self.link.calls), 2)
+        await self.fresh()
+        await self.start()
+        self.assertEqual(await self.page.evaluate("played"), [605.25])
+
+
+if __name__ == "__main__":
+    unittest.main()

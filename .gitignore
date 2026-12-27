@@ -1,0 +1,12 @@
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+.env*
+*.log
+*.sqlite*
+data/
+profile/
+/options.*
+secrets.*

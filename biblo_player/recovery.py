@@ -1,0 +1,750 @@
+"""The only autonomous speaker action is a fenced reconnect to an observed failed stream.
+
+Runs separately from Firefox. Cast, HA and the private browser pipe are independent
+ordered inputs. A status from any one of them is never permission to start audio.
+"""
+import asyncio
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
+import math
+import re
+import secrets
+import time
+
+from settings import FAST, NATIVE, PLAYERS, TIMERS
+from cast_start import Startup
+from channel import READY_TIMEOUT, RECOVERY_TIMEOUT, STALL_SECONDS
+from cast_watch import LABELS, SUFFIX, TARGETS, biblo_title, valid_url
+
+ACTIVE = {"playing", "buffering", "paused"}
+MAX_SKEW = 1.5
+ARM_WINDOW = 15
+BACKOFF = (2, 4)
+# The fast output has reported PLAYING for up to 955 ms before buffering again for
+# seven seconds. Keep the book paused until that startup burst has passed.
+STABLE_PLAYBACK = 1.5
+BUDGET = 3
+WINDOW = 600
+SESSION_LIMIT = 5
+
+
+def timer_deadline(timer):
+    if timer.get("state") == "idle":
+        return 0
+    if timer.get("state") == "active":
+        try:
+            end = datetime.fromisoformat(timer["attributes"]["finishes_at"])
+            if end.tzinfo is not None and end.timestamp() > 0:
+                return end.timestamp()
+        except (KeyError, TypeError, ValueError, OSError, OverflowError):
+            pass
+    raise InterruptedError  # Missing, paused or unknown. Never assume plenty of time.
+
+
+@dataclass
+class Session:
+    key: str
+    player: str
+    started: float = field(default_factory=time.monotonic)
+    phase: str = "armed"
+    original: tuple = ()
+    idle_at: float = 0
+    volume: tuple = ()
+    deadline: float = 0
+    timer_changed: float = -math.inf
+    fresh: str = ""
+    fresh_cast: tuple = ()
+    playing_since: float | None = None
+    active_since: float | None = None
+    calls: int = 0
+    sent: bool = False
+    own: bool = False
+    stalled: bool = False
+    task: asyncio.Task | None = None
+    expiry: asyncio.TimerHandle | None = None
+    signals: asyncio.Queue = field(default_factory=asyncio.Queue)
+    title: tuple = field(default=(), repr=False)
+    title_task: asyncio.Task | None = None
+
+
+class Guard:
+    def __init__(self, source, send, *, pace=None):
+        self.source = source
+        self.send = send
+        self.pace = pace
+        self.start_binding = None
+        self.devices = {}
+        self.stage = None
+        self.feed = None
+        self.flow_since = None
+        self.rejoined = False
+        self.starts = {}
+        self.seen = deque(maxlen=32)
+        self.sparse = None
+        self.link = self.session = None
+        self.verified = None
+        self.states = {}
+        self.cast = {}
+        self.delays = {}
+        self.observed = {}
+        self.attempts = deque()
+        self.consumed = deque(maxlen=32)
+
+    def online(self, link, states):
+        self.offline()
+        self.link, self.states = link, dict(states)
+        for player in PLAYERS:
+            self.observe(player)
+        print("GO! recovery connected to HA.")
+
+    def offline(self):
+        if self.stage:
+            self.stage.abort("HA disconnected")
+        self.invalidate_start()
+        self.cancel("HA disconnected")
+        self.end_feed()
+        self.starts.clear()
+        self.verified = None
+        self.link = None
+        self.states.clear()
+
+    def cancel(self, reason):
+        s, self.session = self.session, None
+        if not s:
+            return
+        if s.expiry:
+            s.expiry.cancel()
+        if s.title_task:
+            s.title_task.cancel()
+        if s.task and s.task is not asyncio.current_task():
+            s.task.cancel()
+        if s.phase != "armed" or reason == "unverified start":
+            print("GO! recovery cancelled:", reason)
+        self.send("cancel", s.key)
+
+    def expire(self, s):
+        if self.session is s and not s.original:
+            self.cancel("unverified start")
+
+    def expire_recovery(self, s, task):
+        if self.session is s and s.task is task:
+            self.cancel("sleep deadline")
+
+    def matches(self, key, state, *, margin=0):
+        # A pause retires recovery permission. Keep only the identity of the
+        # last verified stream for read-only shelf checks. Never export its URL.
+        if not self.verified or self.verified[0] != key or not self.link:
+            return False
+        _, player, (url, sid) = self.verified
+        if player in TIMERS:
+            try:
+                end = timer_deadline(self.states.get(TIMERS[player], {}))
+            except InterruptedError:
+                return False
+            if end and time.time() + margin >= end:
+                return False
+        snap = self.snapshot(player)
+        return bool(snap and snap[:3] == (state, state, url) and
+                    self.cast.get(player) == (state, url, sid) and url not in self.consumed)
+
+    def message(self, verb, key, value=""):
+        if verb == "cancel" and self.start_binding == key:
+            self.invalidate_start()
+            return
+        if verb == "stage":
+            self.invalidate_start()
+            if self.stage:
+                self.stage.abort("superseded")
+            if Startup.eligible(self):
+                self.stage = Startup(self, key, value)
+                self.send("listening", key)
+            else:
+                self.send("skip", key)
+            return
+        if self.stage:
+            if verb == "arm":
+                self.stage.abort("new book")
+            elif self.stage.key == key:
+                if (verb == "proceed" and self.stage.phase == "holding" and self.stage.requested
+                        and not self.stage.permission.is_set()):
+                    self.stage.permission.set()
+                else:
+                    self.stage.abort("ticket cancelled")
+                return
+        if verb == "output":
+            # Read-only shelf query. Address the reply to its own nonce,
+            # never the session's control channel. Don't change native Play.
+            s = self.session
+            # The physical stream may already have settled while GO! was
+            # opening the book. This earlier evidence is display-only.
+            since = self.flow_since if (self.feed and s and s.original and
+                                        self.feed[:3] == (s.player, *s.original)) else None
+            if (not s or s.key != value or s.phase != "armed" or s.active_since is None
+                    or time.monotonic() - (since or s.active_since) < STABLE_PLAYBACK
+                    or not self.matches(value, "playing") or not self.original_playing(s)
+                    or not s.volume[0]):
+                self.send("waiting", key)
+            elif self.delays.get(s.player) is None or self.pace and (
+                    not self.feed or self.rejoined or self.feed[:3] != (s.player, *s.original)):
+                self.send("unmeasured", key)
+            else:
+                self.send("delay", key, self.delays[s.player])
+            return
+        if verb in ("paused", "playing"):
+            self.send("matched" if self.matches(value, verb) else "unmatched", key)
+            return
+        if verb == "arm":
+            if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{24}", key):
+                return
+            if value not in PLAYERS or not self.link:
+                self.send("cancel", key)
+                return
+            self.start_binding = None
+            self.cancel("new session")
+            self.verified = None
+            self.session = Session(key, value)
+            self.session.expiry = asyncio.get_running_loop().call_later(
+                ARM_WINDOW, self.expire, self.session)
+            self.check()
+            return
+        s = self.session
+        if not s or s.key != key:
+            return
+        if verb == "cancel":
+            self.cancel("player intervention")
+        elif verb == "title" and s.phase == "armed" and not s.title:
+            # Startup may still be buffering. A later LOAD cannot inherit
+            # the title even if the same player and source are selected.
+            state, url, sid = self.cast.get(s.player, ("", "", ()))
+            if state not in ("playing", "buffering") or not sid or sid[-1] is None:
+                return
+            section = value[2] if len(value) == 3 else None
+            s.title = (value[0] + SUFFIX, value[1], (url, sid), section)
+            if s.original:
+                self.start_title(s)
+        elif verb == "stall" and s.phase == "armed":
+            # A frozen book cannot authorize a speaker command. Only continue
+            # on the very same uninterrupted Cast session, with both HA views
+            # still playing. A concurrent Cast failure cannot switch branches.
+            if (not s.original or s.idle_at or s.active_since is None
+                    or time.monotonic() - s.active_since < STALL_SECONDS
+                    or time.monotonic() - s.timer_changed < MAX_SKEW
+                    or not self.original_playing(s)):
+                # The book clock and Cast can have different startup times.
+                # Keep observing both. Do not lose genuine Cast error coverage.
+                self.send("defer", key)
+                return
+            s.stalled = True
+            s.phase = "holding"
+            s.task = asyncio.create_task(self.recover(s))
+            self.send("stalled", s.key)
+        elif verb == "cleared" and s.stalled and s.phase == "holding":
+            # Firefox recovered unaided before Pause. Retain the original
+            # receiver identity, timer observations and session budget.
+            s.task.cancel()
+            s.task, s.stalled, s.phase = None, False, "armed"
+            self.check()
+        elif verb == "held" and s.phase == "holding":
+            if type(value) not in (int, float) or not 0 <= value < math.inf:
+                self.cancel("invalid timer")
+                return
+            # An external timer can expire without a speaker command
+            # while the failed stream is idle. Enforce both clocks ourselves.
+            try:
+                external = timer_deadline(self.states.get(TIMERS[s.player], {})) if s.player in TIMERS else 0
+            except InterruptedError:
+                self.cancel("uncertain speaker timer")
+                return
+            s.phase = "waiting"
+            s.deadline = min(filter(None, (value, external)), default=0)
+            if s.deadline:
+                remaining = s.deadline - time.time()
+                if remaining <= 0:
+                    self.cancel("sleep deadline")
+                    return
+                s.expiry = asyncio.get_running_loop().call_later(
+                    remaining, self.expire_recovery, s, s.task)
+            s.signals.put_nowait(verb)
+        elif (verb, s.phase) in (("checked", "checking"), ("seeked", "seeking"), ("done", "resuming")):
+            # Consume a reply exactly once, even if the coroutine waking up
+            # for it is still queued behind more socket traffic.
+            s.phase = {"checked": "verifying", "seeked": "rechecking", "done": "committing"}[verb]
+            s.signals.put_nowait(verb)
+
+    def start_title(self, s):
+        # One attempt per selection, reposition or committed replacement. Display
+        # failures must never interfere with playback or its recovery task.
+        title, deadline, original, section = s.title
+        player, link = s.player, self.link
+        device = self.devices.get(player)
+        if section and (self.rejoined or self.feed != (player, *original, section[3])):
+            section = None
+        if s.original != original or not device or not self.matches(s.key, "playing"):
+            return
+        if not section and self.states[NATIVE[player]]["attributes"].get("media_title") == title:
+            return
+        until = time.monotonic() + 1
+        timer, active = s.timer_changed, s.active_since
+
+        def current():
+            return (self.session is s and s.phase == "armed" and s.original == original
+                    and not s.idle_at and s.timer_changed == timer and not self.stage
+                    and active is not None and s.active_since == active
+                    and (not section or self.feed == (player, *original, section[3]))
+                    and self.devices.get(player) is device and self.link is link
+                    and time.monotonic() < until and (not deadline or time.time() + 1 < deadline)
+                    and self.matches(s.key, "playing", margin=1))
+
+        async def send():
+            try:
+                if (current() and await link.identity(player, NATIVE[player], TARGETS[player])
+                        and await link.refresh() and current()):
+                    await asyncio.to_thread(device.publish_title, *original, title, current, section)
+            except Exception:
+                # Cast errors may contain the title or the authenticated URL.
+                return
+
+        s.title_task = asyncio.create_task(send())
+
+    def timer_finished(self, timer):
+        # An early HA timer.finish goes idle just like a cancellation.
+        # The finished event distinguishes them even during buffering.
+        if self.verified and TIMERS.get(self.verified[1]) == timer:
+            self.verified = None
+        if self.session and TIMERS.get(self.session.player) == timer:
+            self.cancel("speaker timer finished")
+
+    def invalidate_start(self):
+        # Only the pending book may redeem this short-lived observation.
+        # A Pause followed by Play cannot make an old selection valid again.
+        if self.start_binding:
+            if self.verified and self.verified[0] == self.start_binding:
+                self.verified = None
+            self.start_binding = None
+
+    def command(self, service, targets, own, at, tag=None):
+        if service in ("get_queue", "browse_media", "search", "get_library"):
+            return
+        if self.start_binding and (not targets or targets.intersection((FAST, NATIVE[FAST]))
+                                   or service in ("join", "unjoin", "play_media", "transfer_queue")):
+            self.invalidate_start()
+        if self.stage:
+            self.stage.command(service, targets, at, tag)
+        s = self.session
+        if not s:
+            return
+        if service.startswith("volume_") and s.phase == "armed" and not s.idle_at:
+            return
+        if own and s.phase == "connecting" and not s.own and targets == {s.player}:
+            s.own = True
+            self.check()
+            return
+        if (not targets or targets.intersection((s.player, NATIVE[s.player])) or
+                service in ("join", "unjoin") or
+                (s.phase != "armed" and service in ("select_source", "play_media", "transfer_queue"))):
+            self.cancel("external command")
+
+    def update(self, entity, state, at):
+        previous = self.states.get(entity)
+        if state is None:
+            self.states.pop(entity, None)
+        else:
+            self.states[entity] = state
+        if self.stage:
+            self.stage.change(entity, state, at)
+        if self.start_binding and (not self.solo(FAST) or
+                entity in (FAST, NATIVE[FAST]) and (not state or state["state"] == "paused")):
+            self.invalidate_start()
+        if self.verified:
+            _, player, (url, _) = self.verified
+            if entity in (player, NATIVE[player]):
+                snap = self.snapshot(player)
+                if not snap or snap[2] != url or not all(st in ACTIVE for st in snap[:2]):
+                    self.verified = None
+        s = self.session
+        if s and entity == TIMERS.get(s.player):
+            # The expiry could precede either error signal. Fence simultaneous
+            # changes without disarming the rest of an ordinary listening session.
+            s.timer_changed = time.monotonic()
+            try:
+                old_deadline = timer_deadline(previous or {})
+            except InterruptedError:
+                old_deadline = None
+            # A natural expiry retires this session even if HA's Pause or
+            # the Cast error is late. Cancelling a still-future timer in
+            # normal playback does not retire the rest of the story.
+            expired = (old_deadline is None or
+                       old_deadline and old_deadline <= max(time.time(), at) + MAX_SKEW)
+            if s.phase != "armed" or s.idle_at or expired:
+                self.cancel("speaker timer changed")
+                return
+        if s and entity in (s.player, NATIVE[s.player]) and abs(time.time() - at) > 3:
+            self.cancel("stale HA event")
+        for player, native in NATIVE.items():
+            if entity in (player, native) or (self.feed and self.feed[0] == player
+                                              and entity.startswith("media_player.")):
+                self.observe(player)
+        self.check()
+
+    def observe(self, player):
+        # Report transport visibility even with no open book or permission to
+        # recover. This path can never create a session or send a command.
+        raw, url, sid = self.cast.get(player, ("", "", ()))
+        if self.pace:
+            self.observe_feed(player, raw, url, sid)
+        if raw == "playing" and self.observed.get(player) != sid:
+            snap = self.snapshot(player)
+            if snap and snap[:3] == ("playing", "playing", url):
+                self.observed[player] = sid
+                print("GO! matched Cast and HA on", LABELS[player] + ".")
+
+    def end_feed(self):
+        if self.feed:
+            self.pace("end_pcm", self.feed[3])
+            self.feed = None
+            self.flow_since = None
+            self.rejoined = False
+            self.sparse = None
+
+    def observe_feed(self, player, raw, url, sid):
+        # A pause retires recovery. Keep independent read-only evidence for
+        # the physical receiver, scoped to this exact live source session.
+        identity = player, url, sid
+        if self.feed and player == self.feed[0] and (
+                identity != self.feed[:3] or raw not in ACTIVE):
+            self.end_feed()
+        if not self.link or raw not in ACTIVE or not sid or sid[-1] is None:
+            return
+        snap = self.snapshot(player)
+        matches = snap and snap[:3] == (raw, raw, url)
+        if matches and raw == "playing" and (not self.feed or self.feed[:3] != identity):
+            self.end_feed()
+            key = secrets.token_hex(12)
+            self.feed = (*identity, key)
+            # A new offset cannot account for frames withheld before
+            # reconnecting to the same Cast clock.
+            self.rejoined = url in self.seen
+            start = self.starts.pop(player, None)
+            if (not self.stage and player == FAST and url.endswith(".wav") and not self.rejoined
+                    and start and start[:2] == (url, sid)):
+                self.pace("lead_pcm", key, start[2])
+            else:
+                self.pace("begin_pcm", key)
+            self.seen.append(url)
+        if self.feed and self.feed[:3] == identity:
+            if matches and raw == "playing":
+                self.flow_since = self.flow_since or time.monotonic()
+            else:
+                self.flow_since = None
+            # MP3 needs enough PCM to emit whole encoder frames. Don't
+            # change the feed for HLS or an untested receiver/codec pair.
+            hold = None
+            if matches and raw == "paused" and not (self.stage and player == FAST):
+                if player == FAST and url.endswith(".wav"):
+                    hold = "hold_pcm"
+                elif url.endswith(".mp3"):
+                    hold = "hold_mp3"
+            if hold != self.sparse:
+                self.sparse = hold
+                self.pace(hold or "flow_pcm", self.feed[3])
+
+    def renew_pause(self):
+        if self.feed and self.sparse:
+            self.observe(self.feed[0])
+            if self.sparse:
+                self.pace(self.sparse, self.feed[3])
+
+    def report(self, player, state, url, session, delay=None, start=None, request=None):
+        if player not in PLAYERS:
+            return
+        if self.stage and player == FAST:
+            self.stage.packet(state, url, session, start, request)
+        if start is not None:
+            self.starts[player] = url, session, start
+        elif state not in ("buffering", "playing"):
+            self.starts.pop(player, None)
+        if self.start_binding and player == FAST and state == "paused":
+            self.invalidate_start()
+        if self.verified and self.verified[1] == player and (
+                state not in ACTIVE or (url, session) != self.verified[2]):
+            self.verified = None
+        self.cast[player] = (state, url, session)
+        self.delays[player] = delay
+        self.observe(player)
+        s = self.session
+        if not s or player != s.player:
+            return
+        if state == "error" and s.phase == "armed":
+            if (time.monotonic() - s.timer_changed < MAX_SKEW
+                    or not s.original or (url, session) != s.original or url in self.consumed
+                    or s.idle_at and time.monotonic() - s.idle_at > MAX_SKEW):
+                self.cancel("unmatched error")
+                return
+            self.consumed.append(url)
+            s.phase = "holding"
+            s.task = asyncio.create_task(self.recover(s))
+            print("GO! confirmed Cast error on", LABELS[player] + ".")
+            self.send("error", s.key)
+        self.check()
+
+    def solo(self, player):
+        targets = {player, NATIVE[player]}
+        for entity, state in self.states.items():
+            a = state.get("attributes", {})
+            members = set(a.get("group_members") or [])
+            if members - {entity} and (entity in targets or members & targets):
+                return False
+            if entity not in targets and state["state"] in ACTIVE and (
+                    a.get("source") == "Biblo GO!" or a.get("media_content_id") == self.source or
+                    a.get("app_name") == "Music Assistant" and
+                    biblo_title(a.get("media_title"), a.get("media_album_name"))):
+                return False
+        return True
+
+    def snapshot(self, player, *, loading=False):
+        ma = self.states.get(player, {})
+        cast = self.states.get(NATIVE[player], {})
+        m, c = ma.get("attributes", {}), cast.get("attributes", {})
+        volume = (c.get("volume_level"), c.get("is_volume_muted"))
+        if (m.get("source") != "Biblo GO!" or not self.solo(player)
+                or c.get("app_name") != "Music Assistant" or c.get("app_id") != "C35B0678"
+                or volume[0] is None or volume[1] is not False):
+            return None
+        # During our own accepted load, HA can temporarily clear content
+        # metadata. Absence can only defer readiness, never establish it.
+        ma_loading = loading and ma.get("state") in ("idle", "buffering")
+        cast_loading = loading and cast.get("state") in ("idle", "buffering")
+        if m.get("media_content_id") != self.source and not (ma_loading and not m.get("media_content_id")):
+            return None
+        if (not biblo_title(c.get("media_title"), c.get("media_album_name"))
+                and not (cast_loading and not c.get("media_title"))):
+            return None
+        url = c.get("media_content_id")
+        if not valid_url(player, url) and not (cast_loading and not url):
+            return None
+        return ma.get("state"), cast.get("state"), url, volume
+
+    def check(self):
+        s = self.session
+        if not s:
+            return
+        snap = self.snapshot(s.player, loading=s.phase == "connecting" and s.own)
+        raw, url, sid = self.cast.get(s.player, ("", "", ()))
+        if not s.original:
+            if time.monotonic() - s.started > ARM_WINDOW:
+                self.cancel("unverified start")
+            elif (snap and snap[:3] == ("playing", "playing", url) and raw == "playing"
+                  and sid and url not in self.consumed):
+                s.expiry.cancel()
+                s.original = (url, sid)
+                self.verified = s.key, s.player, s.original
+                s.volume = snap[3]
+                s.active_since = time.monotonic()
+                print("GO! recovery armed.")
+                if s.title:
+                    self.start_title(s)
+            elif raw in ("error", "paused") or snap and "paused" in snap[:2]:
+                self.cancel("inactive player")
+            return
+        if not snap or raw in ("paused", "away", "idle") or not all(
+                st in ("idle", "playing", "buffering") for st in snap[:2]):
+            self.cancel("source or speaker changed")
+            return
+        if s.phase == "armed":
+            if "idle" in snap[:2]:
+                s.idle_at = s.idle_at or time.monotonic()
+            elif s.idle_at:
+                self.cancel("idle without error")
+                return
+            else:
+                s.volume = snap[3]
+            if not self.original_playing(s):
+                s.active_since = None
+            elif s.active_since is None:
+                s.active_since = time.monotonic()
+        if snap[3] != s.volume:
+            self.cancel("volume changed")
+            return
+        if not s.sent:
+            if (url, sid) != s.original or snap[2] != url:
+                self.cancel("session changed")
+            elif s.stalled and not self.original_playing(s):
+                self.cancel("speaker changed during source repair")
+            return
+        # HA publishes the command before its effects on this same socket.
+        # Only the independent direct Cast observation can arrive earlier.
+        if not s.own and snap[:3] != ("idle", "idle", s.original[0]):
+            self.cancel("speaker changed before command")
+            return
+        # Both views must converge on one *new* stream. An old receiver
+        # finishing, a second load or a late pause cancels the transaction.
+        for candidate in (url, snap[2]):
+            if candidate and candidate != s.original[0]:
+                if candidate in self.consumed or (s.fresh and candidate != s.fresh):
+                    self.cancel("conflicting stream")
+                    return
+                s.fresh = candidate
+        if url == s.original[0]:
+            if raw != "error" or sid != s.original[1] or s.fresh_cast:
+                self.cancel("stale receiver")
+                return
+        elif raw not in ("playing", "buffering") or not sid or sid == s.original[1] or (
+                s.fresh_cast and sid != s.fresh_cast):
+            self.cancel("replacement failed")
+            return
+        elif raw == "playing":
+            s.fresh_cast = sid
+        if s.phase == "connecting" and s.own and self.ready(s):
+            s.phase = "settling"
+        if s.phase in ("settling", "seeking", "rechecking"):
+            # Track every event, including a rebuffer between two polls.
+            # After the first agreement even a temporary loss of identity or
+            # an idle transition is a veto. Only same-stream buffering waits.
+            if self.ready(s):
+                if s.playing_since is None:
+                    s.playing_since = time.monotonic()
+            elif (snap[2] == url == s.fresh and sid == s.fresh_cast
+                  and "idle" not in snap[:2] and "buffering" in (*snap[:2], raw)):
+                s.playing_since = None
+            else:
+                self.cancel("lost readiness")
+        elif s.phase in ("resuming", "committing") and not self.ready(s):
+            self.cancel("lost readiness")
+
+    def ready(self, s):
+        if s.stalled:
+            return self.original_playing(s)
+        return bool(s.fresh and s.fresh_cast and self.snapshot(s.player) ==
+                    ("playing", "playing", s.fresh, s.volume) and
+                    self.cast.get(s.player) == ("playing", s.fresh, s.fresh_cast))
+
+    def original_playing(self, s):
+        return (self.snapshot(s.player) == ("playing", "playing", s.original[0], s.volume)
+                and self.cast.get(s.player) == ("playing", *s.original))
+
+    def stable(self, s, deadline=math.inf):
+        if s.stalled:
+            return self.original_playing(s)
+        return (s.playing_since is not None and
+                s.playing_since + STABLE_PLAYBACK <= deadline and
+                time.monotonic() - s.playing_since >= STABLE_PLAYBACK and self.ready(s))
+
+    async def wait_ready(self, s, deadline):
+        self.verify(s)
+        while not self.stable(s, deadline):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            await asyncio.sleep(min(.05, remaining))
+            self.verify(s)
+
+    def idle(self, s):
+        return (self.snapshot(s.player) == ("idle", "idle", s.original[0], s.volume)
+                and self.cast.get(s.player) == ("error", *s.original))
+
+    def verify(self, s):
+        if (self.session is not s or not self.link or (s.deadline and time.time() >= s.deadline)
+                or s.stalled and not self.original_playing(s)):
+            raise InterruptedError
+
+    async def ack(self, s, verb, timeout):
+        if await asyncio.wait_for(s.signals.get(), timeout) != verb:
+            raise InterruptedError
+        self.verify(s)
+
+    async def authorize(self, s):
+        self.verify(s)
+        if not s.stalled and not self.idle(s):
+            raise InterruptedError
+        s.phase = "checking"
+        self.send("check", s.key)
+        await self.ack(s, "checked", 1.5)
+        if not await self.link.identity(s.player, NATIVE[s.player], TARGETS[s.player]):
+            self.cancel("target identity changed")
+            return False
+        if not await self.link.refresh():
+            raise InterruptedError
+        self.verify(s)
+        if not s.stalled and not self.idle(s):
+            raise InterruptedError
+        now = time.monotonic()
+        while self.attempts and self.attempts[0] <= now - WINDOW:
+            self.attempts.popleft()
+        if len(self.attempts) >= BUDGET or s.calls >= SESSION_LIMIT:
+            self.cancel("retry budget exhausted")
+            return False
+        self.attempts.append(now)
+        s.calls += 1
+        return True
+
+    async def reconnect(self, s, started):
+        for attempt, delay in enumerate(BACKOFF, 1):
+            await asyncio.sleep(max(0, delay - (time.monotonic()-started)) if attempt == 1 else delay)
+            if not await self.authorize(s):
+                return False
+            print("GO! recovery attempt", attempt)
+            s.phase, s.sent, s.own = "connecting", True, False
+            accepted = await self.link.play(s.player)
+            self.verify(s)
+            if accepted is True and s.own:
+                return True
+            # Never repeat a possibly accepted command. Only retry
+            # explicit rejection with the original receiver still idle.
+            if accepted is not False or s.fresh or not self.idle(s):
+                raise InterruptedError
+            s.phase, s.sent, s.own = "waiting", False, False
+        self.cancel("reconnect rejected")
+        return False
+
+    async def recover(self, s):
+        try:
+            async with asyncio.timeout(RECOVERY_TIMEOUT):
+                started = time.monotonic()
+                await self.ack(s, "held", 3)
+                if s.stalled:
+                    if not await self.authorize(s):
+                        return
+                    print("GO! repairing source on the existing stream.")
+                elif not await self.reconnect(s, started):
+                    return
+                ready_by = time.monotonic() + READY_TIMEOUT
+                await self.wait_ready(s, ready_by)
+                s.phase = "seeking"
+                self.send("seek", s.key)
+                await self.ack(s, "seeked", 6)
+                # Buffering during the seek or the last HA round trip can
+                # settle within the original window. Never seek or cast twice.
+                while True:
+                    await self.wait_ready(s, ready_by)
+                    if not await self.link.refresh():
+                        raise InterruptedError
+                    self.verify(s)
+                    if self.stable(s, ready_by):
+                        break
+                s.phase = "resuming"
+                self.send("resume", s.key, s.deadline)
+                await self.ack(s, "done", 14 if s.stalled else 4)
+                if not self.ready(s):
+                    raise InterruptedError
+                # Re-arm only the verified stream. Keep the sliding retry budget.
+                if s.expiry:
+                    s.expiry.cancel()
+                s.deadline = 0
+                if not s.stalled:
+                    s.original = (s.fresh, s.fresh_cast)
+                    s.title = ()
+                self.verified = s.key, s.player, s.original
+                s.stalled = False
+                s.playing_since = None
+                s.active_since = time.monotonic()
+                s.phase, s.sent, s.fresh, s.fresh_cast, s.idle_at = "armed", False, "", (), 0
+                s.own, s.signals = False, asyncio.Queue()
+                s.task = None
+                self.send("committed", s.key)
+                print("GO! recovery complete.")
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if self.session is s:
+                self.cancel("timeout" if isinstance(error, TimeoutError) else "verification failed")

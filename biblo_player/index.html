@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="da">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>Biblo GO! · Lydbøger</title>
+  <link rel="stylesheet" href="shelf.css">
+  <script defer src="speakers.js"></script>
+  <script defer src="volume.js"></script>
+  <script defer src="shelf.js"></script>
+</head>
+<body>
+  <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-phones" viewBox="0 0 24 24"><path d="M3 16v-4a9 9 0 0 1 18 0v4M3 13h3q2 0 2 2v4q0 2-2 2H5q-2 0-2-2zM21 13h-3q-2 0-2 2v4q0 2 2 2h1q2 0 2-2z"/></symbol>
+    <symbol id="i-speaker" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="4"/><circle cx="12" cy="14" r="4"/><path d="M11.5 6h1"/></symbol>
+    <symbol id="i-login" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 6v5h-5m5-1a8 8 0 1 0-1.6 7"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M7 4 20 12 7 20z"/></symbol>
+    <symbol id="i-replay" viewBox="0 0 24 24"><path d="M4 4v6h6M4 10a8.5 8.5 0 1 1 1 7"/><path fill="currentColor" stroke="none" d="M10 8.5 16 12l-6 3.5Z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path stroke-width="4" d="M8 5v14M16 5v14"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect fill="currentColor" x="5" y="5" width="14" height="14" rx="2"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.7 14a9 9 0 0 1-10.8-11A9 9 0 1 0 20.7 14Z"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+  </svg>
+  <header>
+    <div class="brand"><svg aria-hidden="true"><use href="#i-phones"/></svg>Biblo GO!</div>
+    <button id="output" aria-haspopup="dialog"><svg><use href="#i-speaker"/></svg><span>Vælg højttaler</span></button>
+    <a class="account" href="browser" aria-label="Åbn GO! og bibliotekslogin" title="Bibliotekslogin"><svg><use href="#i-login"/></svg></a>
+  </header>
+  <main>
+    <nav aria-label="Lydbøger">
+      <button id="mine" aria-pressed="true">Mine lån</button>
+      <button id="find" aria-pressed="false"><svg><use href="#i-search"/></svg>Søg</button>
+      <button id="refresh" title="Opdatér lån" aria-label="Opdatér lån"><svg><use href="#i-refresh"/></svg></button>
+    </nav>
+    <section id="search" hidden>
+      <form role="search">
+        <svg><use href="#i-search"/></svg>
+        <input id="query" type="search" autocomplete="off" maxlength="120" placeholder="Titel, serie eller forfatter" aria-label="Søg efter lydbøger">
+      </form>
+      <div id="examples" class="choices">
+        <button>Villads fra Valby</button><button>Sallys far</button><button>Vitello</button><button>Gummi-Tarzan</button>
+      </div>
+    </section>
+    <p id="feedback" role="status"></p>
+    <div id="cards"></div>
+    <button id="more" class="pill" hidden>Vis flere</button>
+    <div id="empty" hidden>
+      <svg><use href="#i-phones"/></svg>
+      <h2></h2><p></p>
+      <a href="browser" class="pill">Åbn GO!</a>
+      <button id="discover" class="pill">Find lydbøger</button>
+    </div>
+  </main>
+  <div id="notice" role="alert" hidden><span></span><a href="browser">Åbn GO!</a><button aria-label="Luk besked">×</button></div>
+  <footer hidden>
+    <div id="player">
+      <div id="now"><div id="art"></div><div class="meta"><strong></strong><span id="playback" role="status"></span></div></div>
+      <div class="controls">
+        <button id="timer" aria-label="Sovetimer" title="Sovetimer" aria-haspopup="dialog"><svg><use href="#i-moon"/></svg><small></small></button>
+        <button id="toggle" aria-label="Afspil" aria-describedby="playback"><svg><use href="#i-play"/></svg></button>
+        <button id="stop" aria-label="Stop" title="Stop"><svg><use href="#i-stop"/></svg></button>
+      </div>
+      <div id="clock">
+        <button id="restart" title="Start forfra" aria-label="Start forfra"><svg><use href="#i-replay"/></svg></button>
+        <time>0:00</time>
+        <input id="position" type="range" min="0" max="1" value="0" step="1" aria-label="Tid i bogen">
+        <time>0:00</time>
+      </div>
+      <div id="volume" role="group" aria-label="Lydstyrke">
+        <button id="quieter" aria-label="Skru ned">−</button>
+        <input id="level" type="range" min="0" max="100" step="1" aria-label="Lydstyrke">
+        <button id="louder" aria-label="Skru op">+</button>
+        <output for="level"></output>
+      </div>
+    </div>
+  </footer>
+  <dialog id="confirm-restart" aria-labelledby="restart-heading">
+    <h2 id="restart-heading">Start forfra?</h2>
+    <p></p>
+    <form method="dialog">
+      <button value="cancel" autofocus>Annuller</button>
+      <button value="restart"><svg><use href="#i-replay"/></svg>Start forfra</button>
+    </form>
+  </dialog>
+  <dialog id="picker">
+    <form method="dialog"><button aria-label="Luk">×</button></form>
+    <h2>Vælg højttaler</h2>
+    <div id="outputs"></div>
+    <a href="/app/d5369777_music_assistant" target="_top">Åbn Music Assistant <svg><use href="#i-up"/></svg></a>
+  </dialog>
+  <dialog id="sleep">
+    <form method="dialog"><button aria-label="Luk">×</button></form>
+    <h2>Sovetimer</h2>
+    <p>Sæt bogen på pause efter</p>
+    <div class="choices"><button value="15">15 min</button><button value="30">30 min</button><button value="45">45 min</button><button value="60">60 min</button></div>
+    <button value="0">Slå timer fra</button>
+  </dialog>
+  <template id="card">
+    <article>
+      <button class="listen">
+        <span class="cover"><span class="badge"><svg><use href="#i-play"/></svg></span></span>
+        <strong></strong><span class="author"></span>
+      </button>
+      <div class="options"><button>Prøvelyt</button><a target="_blank" rel="noopener noreferrer">Se på GO! <svg><use href="#i-up"/></svg></a></div>
+      <button class="restart" hidden><svg><use href="#i-replay"/></svg>Start forfra</button>
+    </article>
+  </template>
+</body>
+</html>

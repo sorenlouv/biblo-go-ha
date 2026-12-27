@@ -1,0 +1,24 @@
+{
+  "users": ["demo"],
+  "go_host": "www.go.example.dk",
+  "ma_origin": "http://192.0.2.10:8097",
+  "source": "vban_receiver--Example://audio_source/main",
+  "speakers": [
+    {
+      "label": "Speaker A",
+      "player": "media_player.music_a",
+      "cast": "media_player.cast_a",
+      "ma_id": "pl000000000001",
+      "cast_uuid": "00000000-0000-4000-8000-000000000001",
+      "fast": true
+    },
+    {
+      "label": "Speaker B",
+      "player": "media_player.music_b",
+      "cast": "media_player.cast_b",
+      "ma_id": "pl000000000002",
+      "cast_uuid": "00000000-0000-4000-8000-000000000002",
+      "timer": "timer.example"
+    }
+  ]
+}

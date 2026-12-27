@@ -1,0 +1,476 @@
+"""Private, offline end-to-end handoff: stdin, app, Firefox player DOM, SQLite.
+
+A fresh browser and Shelf instance stand in for app restart. No HA, library
+account, speaker, network or audio. The fixture mimics GO!'s visible controls.
+"""
+import asyncio
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "biblo_player"))
+from aiohttp import web
+from playwright.async_api import async_playwright
+
+from bookmarks import Bookmarks
+from bridge import PLAYERS, listen
+from shelf import Shelf, player_state
+import timeline
+
+NEST, MINI = PLAYERS
+BOOK = {"id": "work-of:870970-basis:1001", "title": "En bog", "author": "", "cover": ""}
+OTHER = {**BOOK, "id": "work-of:870970-basis:1002"}
+EDITION = "870970-basis:1003"
+PLAYER = """
+<div id="player"></div>
+<script>
+    const host = document.getElementById("player").attachShadow({mode: "open"});
+    host.innerHTML = `
+      <button aria-label="Afspil">Afspil</button>
+      <input type="range" min="0" max="7200" step="7.2" value="0"
+             aria-label="Tidsskyder" aria-valuenow="0">`;
+    const slider = host.querySelector("input");
+    const toggle = host.querySelector("button");
+    const played = [];
+    toggle.onclick = () => {
+      const wasPaused = toggle.ariaLabel === "Afspil";
+      if (wasPaused) played.push(+slider.getAttribute("aria-valuenow"));
+      toggle.ariaLabel = wasPaused ? "Pause" : "Afspil";
+    };
+    slider.onchange = () => slider.setAttribute("aria-valuenow", slider.value);
+</script>"""
+
+
+class PlayerFixture(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "points.db"
+        self.pw = await async_playwright().start()
+        self.addAsyncCleanup(self.pw.stop)
+        self.browser = await self.pw.firefox.launch(headless=True, firefox_user_prefs={"media.volume_scale":"0.0"})
+        self.addAsyncCleanup(self.browser.close)
+        await self.fresh()
+
+    async def fresh(self):
+        self.page = await self.browser.new_page()
+        self.remote = Mock(page=self.page, lock=asyncio.Lock(), input_data=AsyncMock(side_effect=lambda body: body),
+                           status=AsyncMock(return_value=web.json_response({})))
+        self.s = Shelf(self.remote, Bookmarks(self.path))
+        self.s.cache = [BOOK, OTHER]
+        self.s.editions = {BOOK["id"]: EDITION}
+        self.marks = self.s.marks
+
+    async def start(self, book=BOOK, output=NEST, duration=7200, *, restart=False):
+        async def open_book(page, *args):
+            await page.goto("about:blank")
+            await page.set_content(PLAYER.replace("7200", str(duration)))
+        with patch("loans.open_loan", side_effect=open_book):
+            return await self.s.play({"action":"restart" if restart else "loan",
+                                      "sample":False, "id":book["id"], "output":output})
+
+    async def move(self, position):
+        await self.page.evaluate('p => slider.setAttribute("aria-valuenow", p)', str(position))
+
+    def saved(self):
+        return self.marks.load(BOOK["id"], EDITION)["position"]
+
+    async def event(self, before, state, speaker=NEST, age=0):
+        await self.s.speaker_event(dict(player=speaker, before=before, state=state, at=time.time()-age))
+
+    async def playing(self):
+        return (await player_state(self.page))["playing"]
+
+
+class Playback(PlayerFixture):
+    async def seek(self, position, **override):
+        return await self.s.play({"action":"seek", "timelineId":self.s.timeline_id,
+                                  "output":NEST, "position":position, **override})
+
+    async def test_restart_explicit_zero_survives_reopen(self):
+        self.marks.save(BOOK["id"], EDITION, {"position": 3642, "duration": 7200})
+        self.assertEqual((await self.start(restart=True)).status, 200)
+        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(self.saved(), 0)
+        await self.s.play({"action":"stop"})
+        await self.fresh()
+        await self.start()
+        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(self.saved(), 0)
+
+    async def test_restart_and_replay_both_end_behaviours(self):
+        await self.start()
+        await self.move(122)
+        await self.s.checkpoint()
+        await self.s.play({"action":"timer","minutes":15})
+        deadline = self.s.sleep_until
+        self.assertEqual((await self.start(restart=True)).status, 200)
+        self.assertEqual(self.saved(), 0)
+        self.assertEqual(self.s.sleep_until, deadline)
+        for end in (7200, 0):
+            await self.move(7199)
+            await self.s.checkpoint()
+            await self.move(end)
+            await self.s.play({"action":"pause"})
+            self.assertTrue(self.s.completed)
+            self.assertIsNone(self.s.sleep_until)
+            self.assertEqual((await self.start(restart=True)).status, 200)
+            self.assertFalse(self.s.completed)
+            self.assertTrue(await self.playing())
+            self.assertEqual(self.s.link.player, NEST)
+            self.assertEqual(self.saved(), 0)
+        self.assertEqual(await self.page.evaluate("played"), [0,0,0,0])
+
+    async def test_seek_preserves_transport_and_timer(self):
+        await self.start()
+        await self.s.play({"action":"timer","minutes":15})
+        deadline = self.s.sleep_until
+        self.assertEqual((await self.seek(4123)).status, 200)
+        self.assertEqual(self.saved(), 4123)
+        self.assertEqual(await self.page.evaluate("played"), [0,4123])
+        await self.event("playing","paused")
+        self.assertEqual((await self.seek(222)).status, 200)
+        self.assertEqual(self.saved(), 222)
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.s.sleep_until, deadline)
+        await self.event("paused","playing")
+        self.assertEqual(await self.page.evaluate("played"), [0,4123,222])
+        await self.s.play({"action":"stop"})
+        self.assertEqual((await self.seek(0)).status, 200)
+        self.assertFalse(await self.playing())
+        self.assertIsNone(self.s.link.player)
+        self.assertEqual(self.saved(), 0)
+
+    async def test_seek_on_preview_never_changes_loan(self):
+        await self.start()
+        await self.move(601)
+        await self.s.checkpoint()
+        self.s.current = {**BOOK,"sample":True}
+        self.s.suggestions[BOOK["id"]] = BOOK
+        self.s.edition = self.s.last_point = None
+        self.assertEqual((await self.seek(15)).status, 200)
+        self.assertEqual((await self.s.play({"action":"restart","id":BOOK["id"],
+                                            "sample":True,"output":NEST})).status, 200)
+        self.assertEqual(await self.page.evaluate("played"), [0,15,0])
+        self.assertEqual(self.saved(), 601)
+
+    async def test_seek_rejects_stale_or_invalid_requests(self):
+        await self.start()
+        old = self.s.timeline_id
+        for bad in (None, -1, True, "32", 7201, float("inf"), float("nan")):
+            self.assertEqual((await self.seek(bad)).status, 400)
+        self.assertEqual((await self.seek(10, output=MINI)).status, 409)
+        self.assertEqual((await self.seek(800)).status, 200)
+        self.assertEqual((await self.seek(4, timelineId=old)).status, 409)
+        self.assertEqual(self.saved(), 800)
+        old = self.s.timeline_id
+        await self.start(OTHER)
+        self.assertEqual((await self.seek(32, timelineId=old)).status, 409)
+        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertTrue(await self.playing())
+
+    async def test_failed_seek_or_storage_does_not_replace_checkpoint(self):
+        await self.start()
+        await self.move(900)
+        await self.s.checkpoint()
+        async def unconfirmed(*args, **kwargs):
+            await self.move(12)
+            return False
+        with patch("timeline.seek", side_effect=unconfirmed):
+            self.assertEqual((await self.seek(50)).status, 409)
+        await self.s.check_timer()
+        await self.s.checkpoint()
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(), 900)
+        await self.start()
+        with patch.object(self.marks, "save", return_value=False):
+            self.assertEqual((await self.start(restart=True)).status, 409)
+        self.assertFalse(await self.playing())
+        await self.s.check_timer()
+        self.assertEqual(self.saved(), 900)
+
+    async def test_intervention_during_seek_never_restarts(self):
+        seek = timeline.seek
+        for event in ("paused", "away", "stop", "timer"):
+            await self.start()
+            count = await self.page.evaluate("played.length")
+            entered = asyncio.Event()
+            async def delay(*args, **kwargs):
+                entered.set()
+                return await seek(*args, **kwargs)
+            with patch("timeline.seek", side_effect=delay):
+                operation = asyncio.create_task(self.seek(64))
+                await asyncio.wait_for(entered.wait(), 3)
+                if event == "timer":
+                    self.s.sleep_until = time.time() + .05
+                elif event == "stop":
+                    await self.s.play({"action":"stop"})
+                else:
+                    await self.event("playing",event)
+                self.assertEqual((await operation).status, 200)
+            self.assertFalse(await self.playing(), event)
+            self.assertEqual(await self.page.evaluate("played.length"), count)
+            await self.s.check_timer()
+            self.assertEqual(self.saved(),64)
+
+    async def test_offline_phone_physical_pause_resume_and_stop(self):
+        self.assertEqual((await self.start()).status, 200)
+        await self.move(3610.25)
+        await self.s.check_timer()
+        self.assertEqual(self.saved(), 3610.25)
+        await self.move(3611.25)
+        await self.s.check_timer()
+        self.assertEqual(self.saved(), 3610.25)
+        self.s.last_write -= 5
+        await self.s.check_timer()
+        self.assertEqual(self.saved(), 3611.25)
+        await self.event("playing", "paused", MINI)
+        await self.event("playing", "paused", age=500)
+        self.assertTrue(await self.playing())
+        await self.move(3612.5)
+        await self.event("playing", "paused")
+        self.assertEqual(self.saved(), 3612.5)
+        self.assertFalse(await self.playing())
+        await self.event("snapshot", "playing")
+        await self.event("paused", "playing", MINI)
+        self.assertFalse(await self.playing())
+        await self.event("paused", "playing")
+        self.assertEqual(await self.page.evaluate("played"), [0,3612.5])
+        await self.s.play({"action":"pause"})
+        await self.event("playing", "paused")
+        self.s.paused_at -= 4 * 86400
+        await self.event("paused", "buffering")
+        await self.event("buffering", "playing")
+        self.assertEqual(await self.page.evaluate("played"), [0,3612.5,3607.5])
+        await self.s.play({"action":"stop"})
+        await self.event("playing", "paused")
+        await self.event("paused", "playing")
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(), 3612.5)
+
+    async def test_restart_days_later_multiple_editions_and_failed_restore(self):
+        await self.start()
+        await self.move(503.625)
+        with patch("bookmarks.time.time", return_value=time.time()-6*86400):
+            await self.s.play({"action":"stop"})
+        await self.browser.close()
+        self.browser = await self.pw.firefox.launch(headless=True, firefox_user_prefs={"media.volume_scale":"0.0"})
+        self.addAsyncCleanup(self.browser.close)
+        await self.fresh()
+        self.assertEqual(self.s.points([BOOK])[BOOK["id"]]["position"],503.625)
+        await self.event("paused", "playing")
+        self.assertFalse(self.s.current)
+        self.assertEqual((await self.start()).status, 200)
+        self.assertEqual(await self.page.evaluate("played"), [498.625])
+        await self.s.play({"action":"stop"})
+        self.assertEqual(self.saved(),503.625)
+        await self.start(OTHER)
+        self.assertEqual(await self.page.evaluate("played"), [0])
+        await self.move(262.333)
+        self.s.editions[BOOK["id"]] = "870970-basis:1111"
+        await self.start()
+        self.assertEqual(self.marks.load(OTHER["id"],None)["position"],262.333)
+        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.s.editions[BOOK["id"]] = EDITION
+        response = await self.start(duration=2500)
+        self.assertEqual(json.loads(response.body)["error"], "restore")
+        self.assertFalse(await self.playing())
+        await self.s.check_timer()
+        await self.s.checkpoint()
+        self.assertEqual(self.saved(),503.625)
+
+    async def test_timer_disconnect_and_late_resume(self):
+        await self.start()
+        await self.move(104.25)
+        await self.s.play({"action":"timer","minutes":15})
+        await self.event("playing", "paused")
+        self.s.sleep_until = time.time() - 3
+        await self.event("paused", "playing")
+        self.assertFalse(await self.playing())
+        self.assertIsNone(self.s.sleep_until)
+        await self.start()
+        await self.event("playing", "away")
+        await self.event("away", "playing")
+        self.assertFalse(await self.playing())
+        await self.start()
+        self.s.link.confirmed -= 60
+        await self.s.check_timer()
+        await self.event("paused", "playing")
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(),104.25)
+
+    async def test_actual_stdin_pipe_and_malformed_messages(self):
+        await self.start()
+        await self.move(987)
+        read, write = os.pipe()
+        with os.fdopen(read,"rb") as pipe, os.fdopen(write,"wb",buffering=0) as writer:
+            task = asyncio.create_task(listen(self.s, pipe))
+            writer.write(b'bad\n{}\n' + b'x'*5000 + b'\n')
+            def send(old,new):
+                msg = dict(player=NEST, before=old, state=new, at=time.time())
+                writer.write(json.dumps(msg).encode()+b'\n')
+            send("playing","paused")
+            async with asyncio.timeout(4):
+                while not self.s.link.held:
+                    await asyncio.sleep(.025)
+            self.assertFalse(await self.playing())
+            self.assertEqual(self.saved(),987)
+            send("paused","playing")
+            writer.close()
+            await asyncio.wait_for(task,4)
+        self.assertTrue(await self.playing())
+
+    async def test_delayed_reconnect_cannot_outlive_a_newer_command_or_expiry(self):
+        await self.start()
+        await self.move(55)
+        for reason in ("stop", "pause", "expiry", "away", "replaced", "superseded"):
+            with self.subTest(reason=reason):
+                request = dict(action="prepare", intent="resume", output=NEST)
+                self.s.sleep_until = time.time() + 60
+                ticket = json.loads((await self.s.play(request)).body)["ticket"]
+                if reason == "expiry":
+                    self.s.sleep_until = time.time()-1
+                    await self.s.check_timer()
+                elif reason in ("stop", "pause"):
+                    await self.s.play({"action":reason})
+                elif reason == "superseded":
+                    await self.s.play(request)
+                else:
+                    if reason == "replaced":
+                        await self.event("away","playing")
+                    await self.event("playing","away")
+                response = await self.s.play(dict(action="resume", ticket=ticket, output=NEST))
+                self.assertEqual(response.status, 409)
+                self.assertEqual(await self.page.evaluate("played"), [0])
+                self.assertEqual(self.saved(), 55)
+
+    async def test_prepare_and_tap_while_waiting_for_new_loan(self):
+        await self.start()
+        await self.move(55)
+        await self.event("playing", "paused")
+        await self.s.play({"action":"prepare","output":NEST})
+        await self.event("paused", "playing")
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(),55)
+        opened = asyncio.Event()
+        release = asyncio.Event()
+        async def open_book(page, *args):
+            opened.set()
+            await release.wait()
+            await page.goto("about:blank")
+            await page.set_content(PLAYER)
+        with patch("loans.open_loan", side_effect=open_book):
+            start = asyncio.create_task(self.s.play({"action":"loan","id":OTHER["id"],"output":NEST}))
+            await asyncio.wait_for(opened.wait(), 2)
+            await asyncio.wait_for(self.event("playing", "paused"), 1)
+            release.set()
+            self.assertEqual((await start).status, 200)
+        self.assertFalse(await self.playing())
+        self.assertEqual(await self.page.evaluate("played"), [])
+        await self.event("paused","playing")
+        self.assertTrue(await self.playing())
+        self.assertEqual(self.saved(),55)
+
+    async def test_long_pause_reopens_loan_and_uses_updated_position(self):
+        await self.start()
+        await self.move(89)
+        await self.s.play({"action":"pause"})
+        await self.move(212.25)
+        await self.s.check_timer()
+        self.assertEqual(self.saved(),212.25)
+        self.s.paused_at -= 3 * 86400
+        self.s.need_pause = True
+        self.assertEqual((await self.start()).status,200)
+        self.assertEqual(await self.page.evaluate("played"), [207.25])
+        await self.s.check_timer()
+        self.assertTrue(await self.playing())
+
+    async def test_failed_read_cannot_clobber_good_bookmark(self):
+        self.marks.save(BOOK["id"], EDITION, {"position": 137, "duration": 7200})
+        connection = sqlite3.connect(self.path)
+        try:
+            connection.execute("BEGIN EXCLUSIVE")
+            response = await self.start()
+            self.assertEqual(json.loads(response.body)["error"], "restore")
+            self.assertFalse(await self.playing())
+        finally:
+            connection.close()
+        await self.s.check_timer()
+        self.assertEqual(self.saved(), 137)
+        self.assertEqual((await self.start()).status, 200)
+        self.assertEqual(await self.page.evaluate("played"), [132])
+
+    async def test_pausing_during_replayed_context_keeps_original_point(self):
+        self.marks.save(BOOK["id"], EDITION, {"position": 27.52, "duration": 7200})
+        await self.start()
+        await self.move(25.32)
+        await self.event("playing", "paused")
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(), 27.52)
+        await self.s.checkpoint()
+        self.assertEqual(self.saved(), 27.52)
+        await self.event("paused", "playing")
+        await self.move(28.1)
+        await self.s.play({"action":"stop"})
+        self.assertEqual(self.saved(), 28.1)
+
+    async def test_transient_zero_and_finished_recording(self):
+        await self.start()
+        await self.move(300)
+        await self.s.check_timer()
+        await self.move(0)
+        await self.s.checkpoint()
+        self.assertEqual(self.saved(), 300)
+        await self.move(7199)
+        await self.s.checkpoint()
+        self.assertEqual(self.saved(), 7199)
+        await self.move(0)
+        await self.s.play({"action":"pause"})
+        self.assertIsNone(self.marks.load(BOOK["id"], EDITION))
+
+    async def test_account_navigation_and_tab_closure_do_not_change_saved_book(self):
+        await self.start()
+        await self.move(109)
+        await self.s.play({"action":"pause"})
+        await self.page.goto("about:blank#other")
+        await self.page.set_content(PLAYER)
+        await self.move(222)
+        response = await self.s.play({"action":"resume", "output":NEST})
+        self.assertEqual(json.loads(response.body)["error"], "refresh")
+        await self.s.checkpoint()
+        await self.page.close()
+        await self.event("playing", "paused")
+        await self.s.checkpoint()
+        self.assertEqual(self.saved(), 109)
+
+    async def test_new_buffering_stream_cannot_resume_paused_book(self):
+        await self.start()
+        await self.event("playing", "paused")
+        await self.event("away", "buffering")
+        await self.event("buffering", "playing")
+        self.assertFalse(await self.playing())
+        await self.event("away", "playing")
+        self.assertIsNone(self.s.link.player)
+
+    async def test_preview_not_saved_or_restored(self):
+        self.marks.save(BOOK["id"], EDITION, {"position":105, "duration":7200})
+        await self.page.set_content(PLAYER)
+        self.s.bound_page = self.page
+        self.s.bound_url = self.page.url
+        self.s.current = {**BOOK,"sample": True}
+        await self.s.play({"action":"resume", "output":MINI})
+        await self.move(20)
+        await self.s.check_timer()
+        await self.s.play({"action":"pause"})
+        self.assertEqual(self.saved(),105)
+        self.assertIsNone(self.marks.load(BOOK["id"],None))
+
+
+if __name__ == "__main__":
+    unittest.main()

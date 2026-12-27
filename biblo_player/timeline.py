@@ -1,0 +1,94 @@
+"""Read and move GO!'s visible playback control in seconds.
+
+The loan player's chapter buttons seek by offset in this same timeline.
+Neither Cast elapsed time nor a chapter number is needed for restore.
+"""
+
+import asyncio
+import sys
+
+_SLIDER = 'input[type="range"][aria-label="Tidsskyder"]:visible'
+
+
+def same_duration(a, b):
+    # Allow small manifest corrections while protecting against a different recording.
+    return abs(a - b) <= min(5, max(1, b * .001))
+
+
+async def read(page):
+    # The browser rounds .value to 1/1000 of the duration on this slider.
+    # aria-valuenow reports the actual playback time, even on a long book.
+    # A loan can already have a duration before GO! loads its own position.
+    # Wait until the player enables its transport before accepting that time.
+    values = await page.locator(_SLIDER).evaluate_all("""sliders => {
+        if (sliders.length !== 1) return null;
+        const el = sliders[0];
+        const transport = el.getRootNode().querySelector(
+            'button[aria-label="Afspil"], button[aria-label="Pause"]');
+        if (transport?.matches(':disabled, [aria-disabled="true"]')) return null;
+        const now = Number(el.getAttribute("aria-valuenow")?.trim() || NaN);
+        const duration = Number(el.max);
+        return Number.isFinite(duration) && duration > 0 && now >= 0 && now <= duration
+            ? {position: now, duration} : null;
+    }""")
+    return values or {"position": 0.0, "duration": 0.0}
+
+
+# A native setter lets the controlled input observe the change. Remove step
+# rounding just for the events, then restore it. Read back the player-reported
+# time, not the value just assigned. No audio URLs or SDK internals are used.
+_SEEK = """async (sliders, {duration, target}) => {
+    if (sliders.length !== 1) return false;
+    const el = sliders[0];
+    if (Number(el.min) !== 0 || el.disabled || el.getAttribute("aria-disabled") === "true" ||
+        !(Number(el.max) > 0) || Math.abs(Number(el.max) - duration) > Math.min(5, Math.max(1, duration * .001)) ||
+        target > Number(el.max)) return false;
+    const step = el.getAttribute("step");
+    try {
+        el.step = "any";
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, target);
+        for (const name of ["input", "change"]) {
+            el.dispatchEvent(new Event(name, {bubbles: true, composed: true}));
+        }
+        // The player may read value in a deferred handler. Avoid snapping
+        // long books to the nearest 1/1000 before that handler runs.
+        await new Promise(resolve => setTimeout(resolve, 300));
+    } finally {
+        if (step === null) el.removeAttribute("step");
+        else el.setAttribute("step", step);
+    }
+    return true;
+}"""
+
+
+async def seek(page, saved, rewind=5):
+    """Restore a checkpoint with context. Never click Play or confirm a dialog."""
+    from playwright.async_api import Error as BrowserError
+    if not isinstance(saved, dict):
+        return False
+    position, duration = saved.get("position"), saved.get("duration")
+    if (not all(type(x) in (float, int) and 0 <= x <= sys.float_info.max
+                for x in (position, duration, rewind))
+            or duration == 0 or position > duration):
+        return False
+    target = max(0, position - rewind)
+    try:
+        # A freshly mounted player can show its transport before the time bar.
+        async with asyncio.timeout(12):
+            while not (await read(page))["duration"]:
+                await asyncio.sleep(.1)
+            pause = page.locator('button[aria-label="Pause"]:visible')
+            if await pause.count():
+                await pause.first.click(timeout=2000)
+                await pause.first.wait_for(state="hidden", timeout=2500)
+            if not await page.locator(_SLIDER).evaluate_all(
+                    _SEEK, {"duration": duration, "target": target}):
+                return False
+            while True:
+                await asyncio.sleep(.15)
+                observed = await read(page)
+                if (observed["duration"] and same_duration(observed["duration"], duration)
+                        and abs(observed["position"] - target) < 1 and not await pause.count()):
+                    return True
+    except (BrowserError, TimeoutError):
+        return False

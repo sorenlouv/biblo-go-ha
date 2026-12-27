@@ -1,0 +1,32 @@
+name: Check player
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  image:
+    name: Validate app and build amd64 image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+      - name: Validate Supervisor configuration
+        run: uvx --from git+https://github.com/frenck/action-app-linter@37159a318f70bf883696bcff110cb0804ee39632 app-linter ./biblo_player
+      - run: docker build --pull --tag biblo-player:test ./biblo_player
+  test:
+    name: Isolated playback and phone controls
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: astral-sh/setup-uv@v7
+      - run: uv run --no-project --python 3.13 --with-requirements requirements-test.txt playwright install --with-deps chromium firefox
+      - run: uv run --no-project --python 3.13 --with-requirements requirements-test.txt sh tests/check.sh

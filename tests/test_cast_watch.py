@@ -1,0 +1,468 @@
+"""Replay raw Cast packets, including deltas. No LAN, Cast or HA access."""
+import asyncio
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "biblo_player"))
+try:
+    import cast_watch as cast
+except ModuleNotFoundError as error:
+    if error.name != "pychromecast":
+        raise
+    raise unittest.SkipTest("Requires PyChromecast 14.1.1") from None
+
+
+AUDIO, MINI = cast.TARGETS
+RECEIVER = dict(app_id=cast.MA_APP, session_id="app", transport_id="transport")
+MSG = SimpleNamespace(source_id="transport")
+
+
+def source(player=MINI, fmt="mp3", token="a"):
+    owner, consumer = cast.TARGETS[player]
+    return f"http://192.0.2.10:8097/source/{token * 32}/{owner}/{consumer}.{fmt}"
+
+
+def item(url=source(), title="Biblo GO!"):
+    return {"contentId": url, "metadata": {"title": title}}
+
+
+class PresentationClock(unittest.TestCase):
+    def setUp(self):
+        self.clock = cast.ReceiverClock()
+
+    def measure(self, tick, pos, *, state="PLAYING", session=1, rate=1):
+        row = dict(playerState=state, currentTime=pos, playbackRate=rate)
+        return self.clock.measure(session, row, tick)
+
+    def test_fast_output_buffer_then_pauses_on_a_continuously_fed_stream(self):
+        self.assertEqual(self.measure(0, 0), 0)
+        self.assertIsNone(self.measure(.49, .49, state="BUFFERING"))
+        self.assertAlmostEqual(self.measure(8.05, .49), 7.56)
+        self.assertIsNone(self.measure(12.12, 4.56, state="PAUSED"))
+        self.assertAlmostEqual(self.measure(13.19, 4.56), 8.63)
+        self.assertAlmostEqual(self.measure(308.30, 285.19), 23.11)
+        # A receiver jumping forward to the live edge removes the backlog.
+        self.assertAlmostEqual(self.measure(310, 309.7), .30)
+        self.assertEqual(self.measure(311, 0, session=2), 0)
+
+    def test_incomplete_packets_and_late_join_do_not_invent_zero(self):
+        self.assertIsNone(self.clock.measure(1, dict(playerState="BUFFERING"), 100))
+        self.assertEqual(self.measure(109, 0), 9)
+        self.assertIsNone(self.measure(111, 2, rate=0))
+        self.assertIsNone(self.measure(112, 90, session=2))
+        self.assertIsNone(self.measure(113, 91, session=2))
+        for i, bad in enumerate((True, -1, "1", float("inf"), float("nan")), 3):
+            self.assertIsNone(self.measure(115, bad, session=i))
+
+    def test_book_section_uses_transmitted_audio_despite_withheld_pause_silence(self):
+        self.measure(100, 0)
+        self.measure(110, 7, state="PAUSED")
+        # A long wall-clock pause added only one second of audio to the wire.
+        self.measure(405, 8)
+        sample = [5, 5510, 111, "a"*24]
+        self.assertEqual(self.clock.section(1, 8, sample),
+                         dict(sectionStartTimeInMedia=6, sectionDuration=5510))
+        self.assertEqual(self.clock.section(1, 8, [5, 5510, 405, "a"*24]), {})
+        self.assertEqual(self.clock.section(2, 8, sample), {})
+        self.measure(406, 9, state="BUFFERING")
+        self.assertEqual(self.clock.section(1, 9, sample), {})
+
+    def test_regression_and_impossible_forward_jump(self):
+        self.assertEqual(self.measure(5, 0), 0)
+        self.assertEqual(self.measure(16, 10), 1)
+        self.assertIsNone(self.measure(17, 1))
+        self.assertEqual(self.measure(18, 0, session=2), 0)
+        self.assertIsNone(self.measure(19, 12, session=2))
+
+
+class Packets(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.events = []
+        self.watch = cast.Observer(MINI, lambda *args: self.events.append(args))
+        self.start()
+        await asyncio.sleep(0)
+        self.events.clear()
+
+    def start(self):
+        with patch("builtins.print"):
+            self.watch.new_connection_status(SimpleNamespace(status="CONNECTED"))
+        self.watch.new_cast_status(SimpleNamespace(**RECEIVER))
+
+    def event(self, state, mid=1, **fields):
+        self.watch.receive_message(MSG, {"type": "MEDIA_STATUS", "status": [
+            {"playerState": state, "mediaSessionId": mid, **fields}
+        ]})
+
+    def error(self, mid=1, **kw):
+        self.event("IDLE", mid, idleReason="ERROR", **kw)
+
+    def test_exact_owner_consumer_and_uri(self):
+        for player in cast.TARGETS:
+            for fmt in ("mp3", "aac", "wav", "flac", "flac/index.m3u8"):
+                self.assertTrue(cast.valid_url(player, source(player, fmt)))
+        owner, uuid = cast.TARGETS[MINI]
+        for bad in (source(AUDIO), source().replace(owner, cast.TARGETS[AUDIO][0]),
+                    source().replace(uuid, cast.TARGETS[AUDIO][1]), source() + "?x=y",
+                    source().replace("/source/", "/flow/"), source().replace("8097", "8098"),
+                    source().replace("192.0.2.10", "192.0.2.10@other"),
+                    source(token="g"), source(fmt="aac\n"), None):
+            self.assertFalse(cast.valid_url(MINI, bad))
+
+    async def test_real_delta_match_once(self):
+        self.event("PLAYING", media=item())
+        self.event("BUFFERING")
+        self.error()
+        self.error()
+        self.watch.receive_message(MSG, {"type": "MEDIA_STATUS", "status": []})
+        await asyncio.sleep(0)
+        self.assertEqual([x[1] for x in self.events], ["playing", "buffering", "error", "away"])
+        session = self.events[0][3]
+        self.assertEqual(self.events[2], (MINI, "error", source(), session))
+        self.assertEqual(self.events[-1], (MINI, "away", "", ()))
+
+    async def test_title_only_on_established_source_and_with_album_marker(self):
+        named = item(title="En bog - Biblo GO!")
+        named["metadata"]["albumName"] = "Biblo GO!"
+        self.event("PLAYING", media=named)
+        self.assertFalse(self.watch.armed)
+        self.event("PLAYING", 2, media=item())
+        self.event("PLAYING", 2, media=named)
+        self.assertTrue(self.watch.armed)
+        self.event("PLAYING", 2, media=item(title="En bog - Biblo GO!"))
+        self.error(2)  # The missing marker retired this session, so ignore the late error.
+        await asyncio.sleep(0)
+        self.assertEqual([x[1] for x in self.events], ["away", "playing", "playing", "away"])
+
+    async def test_clock_only_attaches_to_verified_playing_media(self):
+        self.event("BUFFERING", media=item(), currentTime=0)
+        self.event("PLAYING", currentTime=0, playbackRate=1)
+        self.event("PAUSED", currentTime=1)
+        await asyncio.sleep(0)
+        self.assertEqual([len(x) for x in self.events], [4, 5, 4])
+        self.assertGreaterEqual(self.events[1][-1], 0)
+
+    async def test_reserve_timestamp_only_on_first_near_zero_real_wav(self):
+        self.event("IDLE", extendedStatus={"playerState": "LOADING",
+                   "mediaSessionId": 2, "media": item(source(fmt="wav"))})
+        self.event("BUFFERING", 2, currentTime=0)
+        self.event("PLAYING", 2, currentTime=0)
+        self.event("PAUSED", 2, currentTime=0)
+        self.event("PLAYING", 2, currentTime=0)
+        self.event("PLAYING", 3, currentTime=12, media=item(source(fmt="wav", token="b")))
+        await asyncio.sleep(0)
+        self.assertEqual([len(x) for x in self.events], [4, 6, 6, 4, 5, 4])
+        self.assertGreater(self.events[2][-1], self.events[1][-1])
+
+    async def test_fresh_load_after_failure(self):
+        self.event("PLAYING", media=item())
+        self.error()
+        fresh = source(token="b")
+        self.event("IDLE", 1, extendedStatus={"playerState": "LOADING",
+                   "mediaSessionId": 2, "media": item(fresh)})
+        self.error(1, media=item())
+        self.event("PLAYING", 2)
+        self.error(2)
+        await asyncio.sleep(0)
+        self.assertEqual([x[1] for x in self.events],
+                         ["playing", "error", "buffering", "playing", "error"])
+        self.assertNotEqual(self.events[0][3], self.events[-1][3])
+        self.assertEqual(self.events[-1][2], fresh)
+
+    async def test_loading_with_previous_idle_reason_and_no_new_id(self):
+        for i, reason in enumerate(("ERROR", "CANCELLED", "INTERRUPTED", "FINISHED", None)):
+            mid = 2*i+1
+            self.event("PLAYING", mid, media=item())
+            self.error(mid)
+            fresh = source(token="b")
+            for outer_id in ({"mediaSessionId": mid}, {}):
+                self.watch.receive_message(MSG, {"type": "MEDIA_STATUS", "status": [{
+                    **outer_id, "playerState": "IDLE", "idleReason": reason,
+                    "extendedStatus": {"playerState": "LOADING", "media": item(fresh)}}]})
+            self.assertFalse(self.watch.armed)
+            self.error(mid)  # late duplicate error from the old stream
+            self.event("PLAYING", mid+1, media=item(fresh))
+            self.error(mid+1)
+            await asyncio.sleep(0)
+            self.assertEqual([x[1] for x in self.events],
+                             ["playing", "error", "buffering", "buffering", "playing", "error"])
+            self.assertNotEqual(self.events[1][3], self.events[2][3])
+            self.assertNotEqual(self.events[2][3], self.events[4][3])
+            self.assertEqual(self.events[4][2], fresh)
+            self.events.clear()
+
+    async def test_provisional_load_never_confirms_error_or_ambiguous_session(self):
+        for i, packet in enumerate([
+                {"playerState": "PLAYING"},  # no media or known replacement id
+                {"playerState": "IDLE", "idleReason": "ERROR", "media": item(source(token="b"))},
+                {"playerState": "PLAYING", "media": item(source(token="c"))},
+                {"playerState": "IDLE", "idleReason": "CANCELLED"},
+                {"playerState": "PAUSED"}, None]):
+            mid = 2*i+1
+            self.event("PLAYING", mid, media=item())
+            self.event("IDLE", mid, idleReason="ERROR",
+                       extendedStatus={"playerState":"LOADING", "media":item(source(token="b"))})
+            rows = [{"mediaSessionId":mid+1, **packet}] if packet else []
+            self.watch.receive_message(MSG, {"type":"MEDIA_STATUS", "status":rows})
+            self.error(mid+1)
+            await asyncio.sleep(0)
+            states = [x[1] for x in self.events]
+            self.assertEqual(states[:2], ["playing", "buffering"])
+            self.assertIn(states[2], ("idle", "away"))
+            self.assertNotIn("error", states)
+            self.events.clear()
+
+    async def test_loading_unknown_wrong_and_repeated_media(self):
+        for i, media in enumerate(({}, item(source(AUDIO)), item(), item(source(token="b"), "Other"))):
+            self.event("PLAYING", i, media=item())
+            self.error(i, extendedStatus={"playerState":"LOADING", "media":media})
+            await asyncio.sleep(0)
+            self.assertEqual([x[1] for x in self.events], ["playing", "away"])
+            self.events.clear()
+
+    async def test_conflicting_load_ids_never_authorize(self):
+        self.event("PLAYING", media=item())
+        self.error()
+        for update in ({"mediaSessionId":2}, {}, {"mediaSessionId":3}):
+            self.event("IDLE", extendedStatus={"playerState":"LOADING",
+                       "media":item(source(token="b")), **update})
+        await asyncio.sleep(0)
+        self.assertEqual([x[1] for x in self.events],
+                         ["playing", "error", "buffering", "buffering", "away"])
+        self.assertFalse(self.watch.armed)
+
+    async def test_only_active_uninterrupted_session(self):
+        for mid, reason in enumerate(("CANCELLED", "FINISHED", "INTERRUPTED", None), 10):
+            self.event("PLAYING", mid, media=item())
+            self.event("IDLE", mid, idleReason=reason)
+            self.error(mid)
+        self.event("BUFFERING", 20, media=item())
+        self.error(20)
+        self.event("PLAYING", 21, media=item())
+        self.event("PAUSED", 21)
+        self.event("BUFFERING", 21)
+        self.error(21)
+        self.error(22, media=item())
+        await asyncio.sleep(0)
+        self.assertNotIn("error", [x[1] for x in self.events])
+
+    async def test_foreign_or_malformed_never_retains_media(self):
+        for mid, bad in enumerate(({"media": item(source(AUDIO))},
+                {"media": item(source(token="b"))}, {"media": item(title="Other")},
+                {"media": item("https://external.invalid/private")}, {"media": None},
+                {"extendedStatus": {"playerState": "LOADING"}}, {"loadingItemId": 2})):
+            self.event("PLAYING", mid, media=item())
+            self.error(mid, **bad)
+            self.error(mid)
+        self.event("PLAYING", 80, media=item())
+        for data in (None, {}, [None], [1, 2], [{"playerState": "IDLE", "idleReason": "ERROR"}]):
+            self.watch.receive_message(MSG, {"type": "MEDIA_STATUS", "status": data})
+        self.error(80)
+        await asyncio.sleep(0)
+        self.assertNotIn("error", [x[1] for x in self.events])
+        self.assertTrue(all(x[2] in ("", source()) for x in self.events))
+
+    async def test_old_app_media_and_socket_cannot_authorize(self):
+        self.event("PLAYING", media=item())
+        self.event("PLAYING", 2, media=item(source(token="b")))
+        self.error(1, media=item())
+        self.watch.receive_message(SimpleNamespace(source_id="old"),
+            {"type": "MEDIA_STATUS", "status": [
+                {"playerState": "IDLE", "mediaSessionId": 2, "idleReason": "ERROR"}]})
+        self.watch.new_cast_status(SimpleNamespace(**{**RECEIVER, "session_id": "different"}))
+        self.error(2)
+        self.event("PLAYING", 3, media=item())
+        self.watch.new_cast_status(SimpleNamespace(**{**RECEIVER, "app_id": "other"}))
+        self.error(3)
+        self.start()
+        self.error(3)
+        self.event("PLAYING", media=item())
+        self.watch.new_connection_status(SimpleNamespace(status="LOST"))
+        self.error()
+        await asyncio.sleep(0)
+        self.assertNotIn("error", [x[1] for x in self.events])
+        sessions = [x[3] for x in self.events if x[1] == "playing"]
+        self.assertNotEqual(sessions[0], sessions[-1])
+
+    async def test_delayed_callback_or_retired_socket(self):
+        self.event("PLAYING", media=item())
+        with patch.object(cast, "time", monotonic=lambda: 0):
+            self.error()
+        await asyncio.sleep(0)
+        self.assertEqual([x[1] for x in self.events], ["playing", "away"])
+        self.event("PLAYING", 2, media=item())
+        self.error(2)
+        self.watch.closed = True
+        await asyncio.sleep(0)
+        self.assertEqual(len(self.events), 2)
+
+
+class Discovery(unittest.IsolatedAsyncioTestCase):
+    async def test_transient_timeout_is_distinct_from_invalid_identity(self):
+        info = Mock(port=8009, properties={b"id": b"not-a-uuid"})
+        info.async_request = AsyncMock(side_effect=[False, TimeoutError(), True])
+        with patch.object(cast, "AsyncServiceInfo", return_value=info):
+            self.assertIs(await cast.resolve(None, "name"), cast.UNRESOLVED)
+            self.assertIs(await cast.resolve(None, "name"), cast.UNRESOLVED)
+            self.assertIsNone(await cast.resolve(None, "name"))
+
+    async def test_pinned_disconnect_timeout(self):
+        # No worker or network: verify the library wrapper raises after a
+        # Thread.join timeout even though Thread.join itself returns None.
+        cc = Mock()
+        cc.join.side_effect = lambda timeout: cast.Chromecast.join(cc, timeout)
+        cc.socket_client.is_alive.return_value = True
+        with self.assertRaises(TimeoutError):
+            cast.Chromecast.disconnect(cc, timeout=7)
+        cc.socket_client.join.assert_called_once_with(timeout=7)
+
+    async def test_rename_timeout_invalid_target_and_removal(self):
+        zc = Mock(async_close=AsyncMock())
+        browser = Mock(async_cancel=AsyncMock())
+        discover = Mock(return_value=browser)
+        report = Mock()
+        targets = {}
+        observers = []
+        waiting = asyncio.Event()
+
+        class Change(asyncio.Event):
+            async def wait(self):
+                waiting.set()
+                return await super().wait()
+
+        def observe(player, host, callback):
+            observer, cc = Mock(player=player), Mock()
+            observers.append((observer, cc))
+            return observer, cc
+
+        with patch.object(cast, "AsyncZeroconf", return_value=zc), \
+                patch.object(cast, "AsyncServiceBrowser", discover), \
+                patch.object(cast, "resolve", AsyncMock(side_effect=lambda z,n: targets[n])), \
+                patch.object(cast, "observe", side_effect=observe), \
+                patch.object(cast, "asyncio", wraps=asyncio) as api:
+            api.Event.return_value = Change()
+            task = asyncio.create_task(cast.watch(report))
+            await asyncio.wait_for(waiting.wait(), 1)
+            handler = discover.call_args.kwargs["handlers"][0]
+
+            async def advertise(**batch):
+                waiting.clear()
+                for name, state in batch.items():
+                    handler(zc, cast.SERVICE, name, state)
+                await asyncio.wait_for(waiting.wait(), 1)
+
+            added, updated, removed = (cast.ServiceStateChange.Added,
+                                       cast.ServiceStateChange.Updated,
+                                       cast.ServiceStateChange.Removed)
+            try:
+                targets["old"] = target = (MINI,"192.0.2.20")
+                await advertise(old=added)
+                targets["old"] = cast.UNRESOLVED
+                await advertise(old=updated)
+                targets["new"] = target
+                await advertise(new=added)
+                await advertise(old=removed)
+                targets["alias"] = target
+                await advertise(new=removed, alias=added)
+                self.assertEqual(len(observers), 1)
+                observers[0][1].disconnect.assert_not_called()
+                report.assert_not_called()
+                targets["alias"] = (MINI,"192.0.2.21")
+                await advertise(alias=updated)
+                self.assertEqual(len(observers), 2)
+                observers[0][1].disconnect.assert_called_once()
+                targets["alias"] = None
+                await advertise(alias=updated)
+                observers[1][1].disconnect.assert_called_once()
+                targets["alias"] = target
+                await advertise(alias=added)
+                targets["conflict"] = (MINI,"192.0.2.21")
+                await advertise(conflict=added)
+                observers[2][1].disconnect.assert_called_once()
+                self.assertEqual(len(observers), 3)
+                await advertise(conflict=removed)
+                self.assertEqual(len(observers), 4)
+                await advertise(alias=removed)
+                observers[3][1].disconnect.assert_called_once()
+                self.assertEqual(report.call_count, 4)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_only_configured_physical_uuid(self):
+        info = Mock(port=8009, properties={b"id": cast.TARGETS[MINI][1].encode()})
+        info.parsed_addresses.return_value = ["127.0.0.1", "192.0.2.20"]
+        info.async_request = AsyncMock(return_value=True)
+        with patch.object(cast, "AsyncServiceInfo", return_value=info):
+            self.assertEqual(await cast.resolve(None, "name"), (MINI, "192.0.2.20"))
+            info.port = 32101
+            self.assertIsNone(await cast.resolve(None, "name"))
+            info.port = 8009
+            info.properties[b"id"] = b"ffffffff-ffff-ffff-ffff-ffffffffffff"
+            self.assertIsNone(await cast.resolve(None, "name"))
+
+    async def test_pinned_library_dispatch_sends_no_playback_commands(self):
+        # Exercise PyChromecast’s actual dispatch and built-in channel hooks,
+        # with its worker start and all wire operations disabled.
+        from pychromecast.socket_client import CastMessage
+
+        events = []
+        with patch("socket.create_connection", side_effect=AssertionError), \
+                patch.object(cast.Chromecast, "start"), patch("builtins.print"):
+            observer, cc = cast.observe(AUDIO, "192.0.2.20", lambda *args: events.append(args))
+            client = cc.socket_client
+            with patch.object(client, "send_message") as dispatch:
+                try:
+                    client._report_connection_status(SimpleNamespace(status="CONNECTED"))
+                    client._route_message(
+                        CastMessage(namespace=client.receiver_controller.namespace,
+                                    source_id="receiver-0", destination_id="sender-0"),
+                        {"type": "RECEIVER_STATUS", "status": {"applications": [{
+                            "appId": cast.MA_APP, "sessionId": "app", "transportId": "transport",
+                            "namespaces": [{"name": observer.namespace}]}]}})
+                    msg = CastMessage(namespace=observer.namespace, source_id="transport", destination_id="*")
+                    for row in ({"playerState": "PLAYING", "media": item(source(AUDIO))},
+                                {"playerState": "IDLE", "idleReason": "ERROR"}):
+                        client._route_message(msg, {"type": "MEDIA_STATUS", "status": [
+                            {"mediaSessionId": 1, **row}]})
+                    await asyncio.sleep(0)
+                finally:
+                    client._cleanup()
+        self.assertEqual([e[:2] for e in events[-2:]], [(AUDIO, "playing"), (AUDIO, "error")])
+        self.assertEqual([args[2]["type"] for args, _ in dispatch.call_args_list],
+                         ["CONNECT", "GET_STATUS", "CLOSE"])
+
+    async def test_passive_only_close_on_cancellation(self):
+        ready = asyncio.Event()
+        zc = Mock(async_close=AsyncMock())
+        browser = Mock(async_cancel=AsyncMock())
+        cc = Mock()
+        cc.start.side_effect = ready.set
+
+        def discover(zeroconf, service, handlers):
+            handlers[0](zeroconf, service, "speaker", cast.ServiceStateChange.Added)
+            return browser
+
+        with patch.object(cast, "AsyncZeroconf", return_value=zc), \
+                patch.object(cast, "AsyncServiceBrowser", side_effect=discover), \
+                patch.object(cast, "resolve", AsyncMock(return_value=(MINI, "192.0.2.20"))), \
+                patch.object(cast, "Chromecast", return_value=cc):
+            task = asyncio.create_task(cast.watch(Mock()))
+            await asyncio.wait_for(ready.wait(), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual([c[0] for c in cc.mock_calls], [
+            "register_handler", "register_status_listener", "register_connection_listener",
+            "start", "disconnect"])
+        observer = cc.register_handler.call_args.args[0]
+        self.assertTrue(observer.closed)
+        self.assertIsNone(observer.supporting_app_id)
+        browser.async_cancel.assert_awaited_once()
+        zc.async_close.assert_awaited_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

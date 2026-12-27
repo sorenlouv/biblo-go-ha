@@ -1,0 +1,1016 @@
+"""Private bookshelf, recording positions and controlling GO!'s visible web player."""
+
+import asyncio
+import math
+from collections import OrderedDict
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+import secrets
+import time
+
+from aiohttp import web
+from playwright.async_api import Error as BrowserError
+
+import catalogue
+import loans
+from settings import DISPLAY, FAST
+import timeline
+from bookmarks import Bookmarks
+from bridge import PLAYERS, SpeakerLink
+from rescue import play_if_current, undo_play
+
+PLAY = 'button[aria-label="Afspil"]:visible'
+PAUSE = 'button[aria-label="Pause"]:visible'
+REWIND = 5
+QUICK_PAUSE = 60
+FAST_REUSE = 300
+STAGE_TIMEOUT = 10
+CACHE_SECONDS = 180
+
+
+@dataclass
+class Preparation:
+    output: str
+    intent: str
+    book_id: str | None
+    timeline: str
+    ticket: str = field(default_factory=lambda: secrets.token_hex(12))
+    expires: float = field(default_factory=lambda: time.monotonic() + 20)
+    last: float = field(default_factory=time.time)
+    connected: bool = False
+    away: bool = False
+    binding: tuple | None = None
+    edition: str | None = None
+    page: object = None
+    loading: asyncio.Task | None = None
+    expiry: asyncio.TimerHandle | None = None
+    stage: str | None = None
+    registered: asyncio.Event = field(default_factory=asyncio.Event)
+    stage_done: asyncio.Event = field(default_factory=asyncio.Event)
+    pause_at: float | None = None
+    expected_pause: float | None = None
+
+    def observe(self, message):
+        # A LOAD may first idle the old receiver. A subsequent loss of
+        # the newly connected source, or a pause, cancels this attempt.
+        stamp = message.get("at")
+        if (message.get("player") != self.output or message.get("before") == "snapshot"
+                or type(stamp) not in (int, float) or not self.last < stamp <= time.time() + 2):
+            return
+        self.last = stamp
+        state = message.get("state")
+        # Acquiring the source while still idle emits away -> away.
+        # The queued relay can trail the private pipe even by a full hold.
+        if (self.stage and state == message.get("before") == "away" and not self.connected
+                and self.pause_at is None and (not self.expected_pause or stamp < self.expected_pause)):
+            return
+        if state == "paused" and self.stage:
+            # The HA automation can deliver the monitor's own pause before
+            # or after its confirmation. Only the exact HA timestamp qualifies.
+            if (self.pause_at is not None or
+                    self.expected_pause is not None and stamp != self.expected_pause or
+                    self.stage_done.is_set() and not self.binding):
+                self.expires = 0
+            self.pause_at = stamp
+        elif state == "paused" or (state == "away" and (self.connected or self.binding or self.stage)):
+            self.expires = 0
+        elif state == "away":
+            self.away = True
+        elif state == "playing":
+            self.connected, self.away = True, False
+
+
+def fail(code, status=409):
+    return web.json_response({"error": code}, status=status)
+
+
+def book_fields(book):
+    # Never send GO!'s account data, URLs containing loan identifiers or arbitrary links.
+    return {"id": book["id"], "title": book["title"], "author": book.get("author") or "",
+            "cover": catalogue.cover_url(book.get("cover") or ""),
+            "url": catalogue.work_url(book["id"])}
+
+
+async def player_state(page):
+    # The visible Danish controls are under the player's open shadow root.
+    button = page.locator(f"{PLAY}, {PAUSE}").first
+    if not await button.count():
+        return {"loaded": False, "playing": False}
+    playing = await button.get_attribute("aria-label", timeout=800) == "Pause"
+    return {"loaded": True, "playing": playing, **await timeline.read(page)}
+
+
+def finished(state):
+    return bool(state.get("loaded") and not state["playing"] and state.get("duration")
+                and state["position"] >= state["duration"] - .5)
+
+
+async def press_play(page):
+    if await page.locator(PAUSE).count():
+        return
+    await page.locator(PLAY).first.click(timeout=3000)
+    await page.locator(PAUSE).first.wait_for(timeout=6000)
+
+
+async def press_pause(page):
+    pause = page.locator(PAUSE)
+    if await pause.count():
+        await pause.first.click(timeout=2000)
+        await pause.first.wait_for(state="hidden", timeout=2500)
+
+
+class Shelf:
+    def __init__(self, remote, bookmarks=None):
+        self.remote = remote
+        self.cache = None
+        self.editions = {}
+        self.reported = None
+        self.refresh_at = 0
+        self.guest_at = 0
+        self.suggestions = OrderedDict()
+        self.hidden = set()
+        self.opening = None
+        self.open_lock = asyncio.Lock()
+        self.prepared = None
+        self.refresh_lock = asyncio.Lock()
+        self.marks = bookmarks or Bookmarks(Path("/data/home/bookmarks.sqlite3"))
+        self.rescue = None
+        self.link = SpeakerLink()
+        self.pending = None
+        self.serial = 0
+        self.sync_error = False
+        self.forget()
+        self.loading = False
+        self.cancelled = False
+
+    def intervene(self):
+        self.serial += 1
+        self.discard(self.prepared)
+        if self.rescue:
+            self.rescue.cancel()
+
+    def at_end(self, state):
+        if finished(state):
+            return True
+        if not state.get("loaded") or state["playing"] or not state.get("duration") or state["position"] != 0:
+            return False
+        previous = self.last_seen or self.last_point
+        return self.completed or bool(previous and previous["position"] > 0
+                and timeline.same_duration(previous["duration"], state["duration"])
+                and previous["position"] >= previous["duration"] - 6)
+
+    def complete(self):
+        if not self.completed:
+            print("GO! book finished.")
+        self.completed = True
+        if self.rescue and self.rescue.key:
+            self.intervene()
+        self.link.bind(None)
+        self.sleep_until = None
+
+    def forget(self):
+        if self.rescue and self.rescue.key:
+            self.intervene()
+        self.cleanup_pause = False
+        self.discard(self.prepared)
+        self.stopped = False
+        self.paused_point = self.native = None
+        self.current = None
+        self.timeline_id = secrets.token_hex(12)
+        self.sleep_until = None
+
+        self.link.bind(None)
+        self.edition = self.bound_page = self.bound_url = None
+        self.last_point = self.protect_until = self.paused_at = None
+        self.completed, self.last_seen = False, None
+        self.replay_pending = False
+        self.last_write = 0
+        self.was_playing = self.restore_error = self.save_error = self.need_pause = False
+
+    def matches(self, page):
+        return page is self.bound_page and page.url == self.bound_url
+
+    def stale(self):
+        return self.paused_at is not None and time.monotonic() - self.paused_at >= 1800
+
+    def clear_library(self):
+        self.cache = None
+        self.guest_at = 0
+        self.editions.clear()
+
+    def visible(self, page):
+        # Firefox publishes a new page before new_page() returns it. Neither
+        # the profile nor an uncommitted book may become the remote control.
+        return page not in self.hidden and (self.opening is None or page in self.opening)
+
+    async def background_page(self):
+        async with self.open_lock:
+            self.opening = self.remote.context.pages
+            try:
+                page = await self.remote.context.new_page()
+                self.hidden.add(page)
+                return page
+            finally:
+                self.opening = None
+
+    async def close_background(self, page):
+        with suppress(BrowserError):
+            await page.close()
+            self.hidden.discard(page)
+
+    def discard(self, p):
+        if p is None or p is not self.prepared:
+            return
+        self.prepared = None
+        if p.stage:
+            p.registered.set()
+            p.stage_done.set()
+            if self.rescue:
+                if p.binding and self.rescue.binding == p.binding:
+                    self.rescue.binding = None
+                self.rescue.send("cancel", p.stage)
+        if p.expiry:
+            p.expiry.cancel()
+        if p.page:
+            # Closing the tab interrupts a pending goto. If new_page() is
+            # still in progress, preload() will close the tab on arrival.
+            asyncio.create_task(self.close_background(p.page))
+            p.page = None
+
+    def stage_reply(self, verb, key, value):
+        p = self.prepared
+        if not p or not p.stage or p.stage != key:
+            return
+        if (self.rescue and self.timeline_id == p.timeline and not p.away
+                and time.monotonic() < p.expires and not p.stage_done.is_set()
+                and (not self.sleep_until or time.time() < self.sleep_until)):
+            if verb == "listening" and not p.registered.is_set():
+                p.registered.set()
+                return
+            if verb == "skip" and p.pause_at is None and p.expected_pause is None:
+                p.registered.set()
+                p.stage_done.set()
+                return
+            if (verb == "staging" and p.expected_pause is None
+                    and type(value) in (float, int) and 0 < value <= time.time() + 2
+                    and (p.pause_at == value or p.pause_at is None and p.last < value)):
+                p.expected_pause = value
+                self.rescue.send("proceed", key)
+                return
+            if verb == "started" and p.expected_pause is not None:
+                # The guard now recognises this one stream for read-only
+                # checks. The usual arm after GO! Play replaces this binding.
+                self.rescue.binding = p.binding = (p.timeline, p.output, key)
+                p.stage_done.set()
+                return
+        self.discard(p)
+
+    async def preload(self, p):
+        # Navigation only. No account action, checkout or playback until
+        # the user-selected speaker is connected and the ticket redeemed.
+        try:
+            page = await self.background_page()
+            if self.prepared is not p:
+                await self.close_background(page)
+                return
+            p.page = page
+            url = loans.edition_url(p.book_id, p.edition)
+            await page.goto(url, wait_until="commit", timeout=15000)
+        except BrowserError:
+            if p.page:
+                failed, p.page = p.page, None
+                await self.close_background(failed)
+
+    def report(self, state):
+        # Report transitions only, never titles, counts, URLs or browser errors.
+        if state != self.reported:
+            print("GO! shelf " + state + ".")
+            self.reported = state
+
+    async def library(self, force=False):
+        # Keep the catalogue and loan discovery off the playback page. Reading
+        # the shelf must never navigate, pause or take over a story.
+        requested = time.monotonic()
+        async with self.refresh_lock:
+            # A phone opening during startup shares the in-flight profile
+            # check, including its full wait for GO! to finish signing in.
+            # Never reuse a guest result for a later visit or a forced refresh.
+            if not force and self.guest_at >= requested:
+                raise loans.LoanError("login")
+            fresh = not force and requested - self.refresh_at < CACHE_SECONDS
+            if self.cache and (self.refresh_at >= requested or fresh):
+                return self.cache
+            profile = await self.background_page()
+            try:
+                async with asyncio.timeout(45):
+                    items = await loans.get_loans(profile)
+                self.cache = [book_fields(book) for book in items]
+                self.guest_at = 0
+                self.editions = {b["id"]: b.get("edition") or self.editions.get(b["id"])
+                                 for b in items}
+                self.report("ready" if items else "empty")
+                self.refresh_at = time.monotonic()
+                return self.cache
+            except loans.LoanError as err:
+                if err.code == "login":
+                    self.clear_library()
+                    self.guest_at = time.monotonic()
+                    self.report("needs sign-in")
+                else:
+                    self.report("unmatched" if err.code == "unmatched" else "unavailable")
+                raise
+            except (BrowserError, TimeoutError, ValueError):
+                self.report("unavailable")
+                raise
+            finally:
+                await self.close_background(profile)
+
+    async def warm(self):
+        try:
+            await self.library()
+        except loans.LoanError:
+            pass  # Status already reported by library().
+        except Exception:
+            self.report("unavailable")
+
+    async def books(self, request):
+        try:
+            force = request.query.get("refresh") == "1"
+            # Paint the last successful shelf immediately, then revalidate
+            # old lists in the background. Opening a book checks GO! again.
+            if not force and self.cache:
+                expired = time.monotonic() - self.refresh_at >= CACHE_SECONDS
+                return web.json_response({"books": self.cache, "refresh": expired, "speakers": DISPLAY, "source": self.remote.source,
+                                          "points": self.points(self.cache)})
+            items = await self.library(force)
+            return web.json_response({"books": items, "points": self.points(items), "speakers": DISPLAY, "source": self.remote.source})
+        except loans.LoanError as err:
+            return fail(err.code)
+        except (BrowserError, TimeoutError, ValueError):
+            return fail("library", 503)
+
+    async def search(self, request):
+        data = await self.remote.input_data(request)
+        query, offset = data.get("query"), data.get("offset", 0)
+        if not isinstance(query, str) or type(offset) is not int:
+            return fail("query", 400)
+        try:
+            result = await catalogue.search(query, offset)
+            books = [book_fields(book) for book in result["books"]]
+        except ValueError:
+            return fail("query", 400)
+        except (catalogue.CatalogueError, TimeoutError):
+            return fail("search", 503)
+        for book in books:
+            self.suggestions[book["id"]] = book
+            self.suggestions.move_to_end(book["id"])
+        while len(self.suggestions) > 240:
+            self.suggestions.popitem(last=False)
+        return web.json_response({"books": books, "next": result["next"]})
+
+    def points(self, items):
+        # The shelf already has access to these specific loans. Do not include
+        # any stale loans, edition identifiers or internal keys in the reply.
+        return {b["id"]: point for b in items
+                if (point := self.marks.load(b["id"], self.editions.get(b["id"])))}
+
+    def mark_key(self):
+        if self.current and not self.current["sample"]:
+            return self.current["id"], self.edition
+        return None
+
+    async def record(self, page, state=None, *, force=False):
+        key = self.mark_key()
+        if not self.current or page is not self.bound_page or self.restore_error or self.replay_pending:
+            return
+        if state is None:
+            state = await player_state(page)
+        if not state.get("loaded") or not state.get("duration"):
+            return
+        # Manual navigation in the account view can replace this player.
+        if page.url != self.bound_url:
+            return
+        pos, duration = state["position"], state["duration"]
+        if self.last_point and not timeline.same_duration(self.last_point["duration"], duration):
+            self.save_error = True
+            return
+        # Some GO! players reset to zero at the end. Remember the last
+        # moving time even between saves, including for unsaved previews.
+        at_end = self.at_end(state)
+        if at_end:
+            self.complete()
+        elif state["playing"] and pos > 0:
+            self.last_seen = {"position": pos, "duration": duration}
+        if not key:
+            return
+        if not at_end and not force and self.last_point and not state["playing"] and not self.was_playing:
+            # A parent can move the chapter slider while the player is paused.
+            if abs(self.last_point["position"] - pos) < 1:
+                return
+            force = True
+        immediate = at_end or force or (self.was_playing and not state["playing"])
+        self.was_playing = state["playing"]
+        if not immediate and time.monotonic() - self.last_write < 5:
+            return
+        # Do not let a transient zero or repeated Pause/Play erode a checkpoint.
+        if self.last_point and self.protect_until is not None:
+            if self.protect_until - REWIND - 1 <= pos < self.protect_until:
+                return
+            self.protect_until = None
+        if pos == 0 and self.last_point and not at_end:
+            return
+        if at_end:
+            if not self.last_point:
+                return
+            ok = self.marks.clear(*key)
+            if ok:
+                self.last_point = None
+        else:
+            ok = self.marks.save(*key, state)
+            if ok:
+                self.last_point = {"position": pos, "duration": duration}
+        self.save_error = not ok
+        self.last_write = time.monotonic()
+
+    async def pause(self, page):
+        await press_pause(page)
+        self.cleanup_pause = False
+        if self.current and self.matches(page):
+            state = await player_state(page)
+            await self.record(page, state, force=True)
+            if self.paused_at is None:
+                self.paused_point = self.timeline_id, state.get("position"), state.get("duration")
+        self.paused_at = self.paused_at or time.monotonic()
+
+    def unchanged_pause(self, page, state):
+        if (not self.current or not self.matches(page) or not self.paused_point
+                or not state.get("duration") or state["playing"] or self.at_end(state)
+                or self.completed or self.replay_pending or self.cleanup_pause or self.need_pause
+                or self.restore_error or self.save_error or self.sync_error):
+            return False
+        if self.mark_key() and (self.editions.get(self.current["id"]) != self.edition or
+                not any(b["id"] == self.current["id"] for b in self.cache or [])):
+            return False
+        timeline_id, pos, duration = self.paused_point
+        return (timeline_id == self.timeline_id and duration == state["duration"]
+                and abs(pos - state["position"]) < 1)
+
+    async def prepare(self, page, data, serial):
+        output = data.get("output")
+        intent = data.get("intent")
+        book_id = data.get("id")
+        binding = None
+        if intent and intent not in ("loan", "resume", "preview", "restart"):
+            return fail("action", 400)
+        if intent in ("loan", "preview"):
+            if not isinstance(book_id, str) or not catalogue.WORK_ID.fullmatch(book_id):
+                return fail("book", 400)
+            if not (book_id in self.suggestions if intent == "preview" else
+                    any(b["id"] == book_id for b in self.cache or [])):
+                return fail("refresh")
+        paused_id = data.get("resumeId") or data.get("standbyId")
+        if paused_id:
+            if (paused_id != self.timeline_id or not self.current or
+                    data.get("sleepUntil") != self.sleep_until or self.link.player not in (output, None)):
+                return fail("changed")
+            same = (intent == "resume" or intent in ("loan", "preview")
+                    and (book_id, intent == "preview") == (self.current["id"], self.current["sample"]))
+            # Only the fast output has been tested after longer pauses. A different
+            # selection always needs a new, explicit book-side command.
+            reuse = FAST is not None and output == FAST and intent in ("loan", "resume", "preview")
+            limit = FAST_REUSE if reuse else QUICK_PAUSE
+            monitor = self.rescue
+            # An earlier Play with no relay confirmation must not loop. A
+            # subsequent explicit request may instead make a fresh connection.
+            if ((same or reuse) and not self.native and monitor and self.link.held and self.link.player == output
+                    and self.paused_at is not None and time.monotonic() - self.paused_at < limit
+                    and self.unchanged_pause(page, await player_state(page))
+                    and await monitor.confirm("paused", grace=.15)):
+                if (serial != self.serial or self.sleep_until and time.time() >= self.sleep_until
+                        or time.monotonic() - self.paused_at >= limit):
+                    return fail("changed")
+                if same and time.monotonic() - self.paused_at < QUICK_PAUSE:
+                    # Only the subsequent speaker transition may play GO!.
+                    self.native = serial, time.monotonic() + 4
+                    return web.json_response({"native": True, "sleepUntil": self.sleep_until})
+                binding = monitor.binding
+        if serial != self.serial or self.sleep_until and time.time() >= self.sleep_until:
+            return fail("changed")
+        # A fresh load can echo Play before it is ready. Detach first, and
+        # accept only the matching follow-up after the MA connection settles.
+        self.link.bind(None)
+        self.native = None
+        await self.pause(page)
+        if serial != self.serial:
+            return fail("changed")
+        p = self.prepared = Preparation(output, intent, book_id, self.timeline_id, binding=binding)
+        p.expiry = asyncio.get_running_loop().call_later(20, self.discard, p)
+        if intent == "resume" and self.current:
+            p.edition = self.edition
+        elif intent in ("loan", "restart") and isinstance(book_id, str) and not data.get("sample"):
+            p.edition = self.editions.get(book_id)
+        if (intent in ("loan", "preview") and len(self.remote.tabs) == 1
+                and (not self.current or self.current["id"] != book_id)):
+            p.loading = asyncio.create_task(self.preload(p))
+        reply = {"ticket": p.ticket, "reuse": bool(binding), "sleepUntil": self.sleep_until}
+        if (data.get("stage") is True and FAST is not None and output == FAST and self.rescue
+                and intent and not paused_id and not binding):
+            p.stage = reply["stage"] = secrets.token_hex(12)
+            self.rescue.send("stage", p.stage, self.sleep_until or 0)
+            # Do not let HA's service event overtake the permission on the
+            # independent socket. A missing monitor cannot authorise a hold.
+            try:
+                await asyncio.wait_for(p.registered.wait(), .4)
+            except TimeoutError:
+                self.discard(p)
+            if p is not self.prepared:
+                return fail("changed")
+        return web.json_response(reply)
+
+    async def native_resume(self, page):
+        (serial, until), self.native = self.native, None
+        monitor = self.rescue
+        if not monitor or self.serial != serial:
+            raise InterruptedError
+        # MA can lead the native HA and raw Cast events. Wait only for this
+        # session, before clicking or arming, never for a replacement stream.
+        if time.monotonic() >= until or not await monitor.confirm("playing", grace=.8):
+            raise InterruptedError
+
+        def verify():
+            if (serial != self.serial or not self.unchanged_pause(page, state)
+                    or time.monotonic() >= until or self.sleep_until and time.time() >= self.sleep_until):
+                raise InterruptedError
+
+        state = await player_state(page)
+        verify()
+        try:
+            await play_if_current(page, self.sleep_until)
+            if not await monitor.confirm("playing"):
+                raise InterruptedError
+            verify()
+        except (BrowserError, InterruptedError):
+            self.cleanup_pause = True
+            await undo_play(page)
+            raise
+        self.paused_at = None
+        self.was_playing = True
+        self.last_seen = None
+        print("GO! resumed on existing Cast session.")
+
+    async def reposition(self, page, target, *, play, check=None):
+        """Only explicit shelf controls may replace a saved point with zero."""
+        self.timeline_id = secrets.token_hex(12)
+        await press_pause(page)
+        self.paused_at = time.monotonic()
+        self.was_playing = False
+        # A failed or unconfirmed move must not leak into a later checkpoint.
+        self.restore_error = True
+        async with asyncio.timeout(12):
+            while not (state := await timeline.read(page))["duration"]:
+                await asyncio.sleep(.1)
+        duration = state["duration"]
+        if (not self.matches(page) or target > duration or
+                self.last_point and not timeline.same_duration(self.last_point["duration"], duration)):
+            raise loans.LoanError("restore")
+        point = {"position": target, "duration": duration}
+        if not await timeline.seek(page, point, rewind=0):
+            await press_pause(page)
+            raise loans.LoanError("restore")
+        if not self.matches(page) or page is not self.remote.page:
+            raise loans.LoanError("restore")
+        if check:
+            await check()
+        self.completed = False
+        self.last_seen = self.protect_until = None
+        self.replay_pending = False
+        key = self.mark_key()
+        at_end = target >= duration - .5
+        if key:
+            saved = self.marks.clear(*key) if at_end else self.marks.save(*key, point)
+            self.save_error = not saved
+            if not saved:
+                raise loans.LoanError("save")
+            self.last_point = None if at_end else point
+            self.last_write = time.monotonic()
+        self.restore_error = False
+        if at_end:
+            self.complete()
+            return
+        # Speaker events can arrive while GO! applies the slider change.
+        def interrupted():
+            return (self.cancelled or self.pending and self.pending.held or
+                    self.sleep_until and time.time() >= self.sleep_until)
+
+        if not play or interrupted():
+            return
+        try:
+            await play_if_current(page, self.sleep_until)
+            if check:
+                await check()
+            if interrupted():
+                await press_pause(page)
+                return
+        except (BrowserError, InterruptedError, loans.LoanError):
+            self.cleanup_pause = True
+            await undo_play(page)
+            raise loans.LoanError("player") from None
+        self.paused_at = None
+        self.was_playing = True
+
+    async def resume(self, page, *, fresh=False, restart=False, check=None):
+        if self.restore_error or (self.current and not self.matches(page)):
+            raise loans.LoanError("restore")
+        if restart:
+            await self.reposition(page, 0, play=True, check=check)
+            return
+        key = self.mark_key()
+        long_break = self.paused_at is not None and time.monotonic() - self.paused_at >= QUICK_PAUSE
+        if key and (fresh or long_break or self.replay_pending) and self.last_point:
+            await press_pause(page)
+            # If seeking cannot be verified leave the saved point intact.
+            self.restore_error = True
+            if not await timeline.seek(page, self.last_point, rewind=REWIND):
+                await press_pause(page)
+                raise loans.LoanError("restore")
+            self.restore_error = False
+            self.protect_until = self.last_point["position"]
+        if not self.cancelled and not (self.pending and self.pending.held):
+            try:
+                if self.sleep_until and time.time() >= self.sleep_until:
+                    raise loans.LoanError("changed")
+                if check or self.sleep_until:
+                    await page.locator(f'{PAUSE}, {PLAY}:enabled:not([aria-disabled="true"])').first.wait_for(timeout=3000)
+                    if check:
+                        await check()
+                    if not await page.locator(PAUSE).count():
+                        await play_if_current(page, self.sleep_until)
+                        if self.sleep_until and time.time() >= self.sleep_until:
+                            raise InterruptedError
+                else:
+                    await press_play(page)
+                if check:
+                    await check()
+            except (InterruptedError, loans.LoanError):
+                self.cleanup_pause = True
+                await undo_play(page)
+                raise loans.LoanError("changed") from None
+            except BrowserError:
+                if check:
+                    self.cleanup_pause = True
+                    await undo_play(page)
+                self.restore_error = bool(key)  # next cover tap opens a fresh player
+                raise
+            self.paused_at = None
+            self.was_playing = True
+            self.completed, self.last_seen = False, None
+            self.replay_pending = False
+
+    async def start(self, page, book_id, sample, *, restart=False, prepared=None):
+        if not isinstance(book_id, str) or not catalogue.WORK_ID.fullmatch(book_id):
+            return fail("book", 400)
+        book = (self.suggestions.get(book_id) if sample else
+                next((b for b in self.cache or [] if b["id"] == book_id), None))
+        if (not book and sample and prepared and prepared.intent == "resume" and self.current
+                and self.current["sample"] and self.current["id"] == book_id and self.matches(page)):
+            book = self.current
+        if not book:
+            return fail("refresh")
+        edition = None if sample else self.editions.get(book_id)
+        serial, stop_at = self.serial, self.sleep_until
+
+        async def check():
+            if prepared and prepared.binding:
+                if not self.rescue or not await self.rescue.confirm("playing", binding=prepared.binding):
+                    raise loans.LoanError("changed")
+            if (serial != self.serial or self.cancelled or self.pending and self.pending.held
+                    or stop_at and time.time() >= stop_at
+                    or prepared and time.monotonic() >= prepared.expires
+                    or not sample and (edition != self.editions.get(book_id)
+                        or not any(b["id"] == book_id for b in self.cache or []))):
+                raise loans.LoanError("changed")
+
+        if prepared and not sample and prepared.edition != edition:
+            return fail("changed")
+        same = (self.current and self.current["id"] == book_id and self.current["sample"] == sample
+                and self.edition == edition and self.matches(page))
+        if same and not self.restore_error and not self.stale():
+            state = await player_state(page)
+            if state["loaded"]:
+                await self.resume(page, restart=restart or self.at_end(state), check=check if prepared else None)
+                return
+        deadline = self.sleep_until if same else None
+        await self.pause(page)
+        if not sample:
+            try:
+                saved = self.marks.load(book_id, edition, strict=True)
+            except OSError:
+                return fail("restore")
+        navigated = bool(prepared and prepared.page)
+        if prepared:
+            await check()
+        if navigated:
+            if (page is not self.remote.page or len(self.remote.tabs) != 1
+                    or prepared.page.url != loans.edition_url(book_id, edition)):
+                return fail("changed")
+            # Only now replace the paused player. Until this point Stop,
+            # cancellation or a failed speaker load leaves the old tab intact.
+            previous = page
+            page, prepared.page = prepared.page, None
+            self.hidden.remove(page)
+            await previous.close()
+        self.forget()
+        if sample:
+            if not navigated:
+                await page.goto(catalogue.work_url(book_id), wait_until="commit", timeout=10000)
+            preview = page.get_by_role("button", name="Prøv lydbog", exact=True).first
+            await preview.wait_for()
+            await check()
+            if page.url != catalogue.work_url(book_id):
+                return fail("changed")
+            await preview.click(timeout=500)
+            await page.locator(f"{PLAY}, {PAUSE}").first.wait_for(timeout=10000)
+        elif prepared:
+            await loans.open_loan(page, book_id, edition, navigated=navigated, check=check)
+        else:
+            await loans.open_loan(page, book_id, edition)
+        self.current = {**book, "sample": sample}
+        self.stopped = False
+        self.bound_page, self.bound_url = page, page.url
+        self.sleep_until = deadline
+        self.edition = edition
+        if not sample:
+            self.last_point = saved
+        if prepared:
+            try:
+                await check()
+            except loans.LoanError:
+                await press_pause(page)
+                self.restore_error = True
+                raise
+        await self.resume(page, fresh=True, restart=restart, check=check if prepared else None)
+
+    async def play(self, request):
+        data = await self.remote.input_data(request)
+        action = data.get("action")
+        output = data.get("output")
+        if output not in (None, "manual", *PLAYERS):
+            return fail("speaker", 400)
+        target = data.get("position")
+        if action == "seek":
+            if type(target) not in (int, float) or not 0 <= target < math.inf:
+                return fail("position", 400)
+            if self.loading or data.get("timelineId") != self.timeline_id:
+                return fail("changed")
+        if action == "restart" and type(data.get("sample")) is not bool:
+            return fail("book", 400)
+        if action == "prepare" and (data.get("resumeId") or data.get("standbyId")):
+            if self.native and self.native[0] == self.serial and time.monotonic() < self.native[1]:
+                return fail("changed")
+            # Pause can reach the phone just before the queued HA relay.
+            serial = self.serial
+            until = time.monotonic() + .25
+            while (self.link.player == output and not self.link.held and self.paused_at
+                   and time.monotonic() < until):
+                await asyncio.sleep(.025)
+            if serial != self.serial and not self.link.held:
+                return fail("changed")
+        p = None
+        if "ticket" in data:
+            p = self.prepared
+            if (not p or data["ticket"] != p.ticket or output != p.output or action != p.intent
+                    or data.get("id") != p.book_id or self.timeline_id != p.timeline):
+                return fail("changed")
+            if p.stage:
+                try:
+                    async with asyncio.timeout(STAGE_TIMEOUT):
+                        await p.stage_done.wait()
+                except TimeoutError:
+                    self.discard(p)
+                if self.prepared is not p:
+                    return fail("changed")
+            if p.loading:
+                await asyncio.shield(p.loading)
+            # The frontend may see the new stream before the queued relay.
+            until = time.monotonic() + 1
+            while p is self.prepared and p.away and time.monotonic() < min(until, p.expires):
+                await asyncio.sleep(.025)
+            if p is not self.prepared or p.away or time.monotonic() >= p.expires:
+                self.discard(p)
+                return fail("changed")
+        else:
+            self.intervene()
+        serial = self.serial
+        revision = self.rescue.revision if self.rescue else None
+        if action in ("pause", "stop") and self.loading:
+            self.cancelled = True
+        async with self.remote.lock:
+            # Keep observing the ticket while queued behind an earlier
+            # browser command. Transfer to pending with no await in between.
+            if p:
+                if p is not self.prepared:
+                    return fail("changed")
+                if p.binding and (not self.rescue or
+                        not await self.rescue.confirm("playing", grace=.8, binding=p.binding)):
+                    self.discard(p)
+                    return fail("changed")
+                if (p is not self.prepared or p.away or time.monotonic() >= p.expires
+                        or self.timeline_id != p.timeline or serial != self.serial):
+                    self.discard(p)
+                    return fail("changed")
+                self.prepared = None
+                p.expiry.cancel()
+            page = self.remote.page
+            starting = action in ("loan", "preview", "resume", "restart")
+            try:
+                if (action == "prepare" or p) and (serial != self.serial or
+                        self.sleep_until and time.time() >= self.sleep_until):
+                    return fail("changed")
+                if action == "seek":
+                    if (not self.current or not self.matches(page) or self.restore_error or
+                            data.get("timelineId") != self.timeline_id or
+                            self.link.player and output != self.link.player):
+                        return fail("changed")
+                    # Capture Stop and speaker taps even during the first DOM read.
+                    self.loading = True
+                    self.pending = self.link
+                    state = await player_state(page)
+                    if not state.get("duration") or target > state["duration"]:
+                        return fail("position", 400)
+                    play = (state["playing"] and not self.cleanup_pause and not self.need_pause
+                            and not self.link.expired())
+                    await self.reposition(page, target, play=play)
+                elif starting:
+                    self.native = None
+                    self.loading = True
+                    self.cancelled = False
+                    self.pending = SpeakerLink()
+                    self.pending.bind(output if output in PLAYERS else None)
+                    if action == "resume" and (self.mark_key() or p and p.binding):
+                        # Require a current loan and re-open stale playback sessions.
+                        if not self.current or not self.matches(page):
+                            return fail("refresh")
+                        action = "preview" if self.current["sample"] else "loan"
+                        data = {"id": self.current["id"]}
+                    if action == "resume":
+                        await self.resume(page)
+                    else:
+                        sample = action == "preview" or (action == "restart" and data["sample"])
+                        error = await self.start(page, data.get("id"), sample, restart=action == "restart",
+                                                 prepared=p)
+                        if error is not None:
+                            return error
+                    self.need_pause = self.cleanup_pause = False
+                    self.sync_error = False
+                    self.link = self.pending
+                    if self.cancelled or self.link.held:
+                        await self.pause(self.remote.page)
+                elif action == "prepare":
+                    return await self.prepare(page, data, serial)
+                elif action in ("pause", "stop"):
+                    if action == "stop":
+                        self.link.bind(None)
+                        self.sleep_until = None
+                    await self.pause(page)
+                    self.stopped = action == "stop"
+                elif action == "timer":
+                    minutes = data.get("minutes")
+                    if type(minutes) is not int or minutes not in (0, 15, 30, 45, 60):
+                        return fail("timer", 400)
+                    if minutes and not (await player_state(page))["loaded"]:
+                        return fail("book")
+                    self.sleep_until = time.time() + minutes * 60 if minutes else None
+                else:
+                    return fail("action", 400)
+            except loans.LoanError as err:
+                return fail(err.code)
+            except (BrowserError, TimeoutError):
+                return fail("preview" if action == "preview" else "player", 503)
+            finally:
+                if p and p.page:
+                    await self.close_background(p.page)
+                self.loading = False
+                self.pending = None
+                cancelled, self.cancelled = self.cancelled, False
+            if (self.rescue and self.rescue.revision == revision and
+                    (starting or action in ("timer", "seek")) and not cancelled):
+                self.rescue.arm(continuous=action == "timer")
+                if starting or action == "seek":
+                    await self.rescue.publish_title(timing_only=not starting)
+            return await self.remote.status(request)
+
+    async def speaker_event(self, message):
+        # A Cast event can only operate the already-open player on the output
+        # chosen by the owner. Never start a loan or a speaker from an event.
+        # During checkout Play holds the page lock, sometimes for tens of
+        # seconds. Capture the tap while fresh, without touching the browser.
+        stamp = message.get("at")
+        if self.prepared:
+            self.prepared.observe(message)
+            if self.prepared.stage and not self.prepared.expires:
+                self.discard(self.prepared)
+        if (self.rescue and self.rescue.held and message.get("player") == self.rescue.player
+                and (message.get("state") == "paused" or
+                     (message.get("state") == "away" and self.link.player == self.rescue.player))
+                and type(stamp) in (float, int) and math.isfinite(stamp)
+                and stamp > self.link.last and -2 <= time.time() - stamp <= 10):
+            self.intervene()
+        if self.pending:
+            event = self.pending.accept(message)
+            if event == "pause":
+                self.pending.held = True
+            elif event == "detach":
+                self.cancelled = True
+            return
+        async with self.remote.lock:
+            held = self.link.held
+            event = self.link.accept(message)
+            if not event or not self.current or self.restore_error:
+                return
+            page = self.bound_page
+            if page is None or page.is_closed() or page.url != self.bound_url:
+                self.link.bind(None)
+                return
+            try:
+                if self.sleep_until and time.time() >= self.sleep_until:
+                    self.link.bind(None)
+                    await self.pause(page)
+                    self.sleep_until = None
+                elif event == "detach" and not held and self.rescue and self.rescue.key:
+                    self.rescue.hold()
+                elif event in ("pause", "detach"):
+                    if held and event == "pause" and message.get("before") == "snapshot":
+                        return
+                    self.intervene()
+                    if not held:
+                        await self.pause(page)
+                        self.link.held = event == "pause"
+                        print("GO! paused with speaker.")
+                elif event == "resume" and self.remote.page is page:
+                    state = await player_state(page)
+                    if self.at_end(state):
+                        await self.record(page, state, force=True)
+                        if self.link.player:
+                            self.complete()
+                        return
+                    if not state["loaded"]:
+                        return
+                    native = self.native is not None
+                    continuous = (self.paused_at is not None
+                                  and time.monotonic() - self.paused_at < QUICK_PAUSE
+                                  and self.unchanged_pause(page, state))
+                    if native:
+                        await self.native_resume(page)
+                    else:
+                        await self.resume(page)
+                    if self.rescue:
+                        self.rescue.arm(resumed=native or continuous)
+                        if not (native or continuous):
+                            await self.rescue.publish_title(timing_only=True)
+                    print("GO! resumed with speaker.")
+            except (BrowserError, TimeoutError, loans.LoanError, InterruptedError):
+                self.link.bind(None)
+                self.need_pause = True
+                print("GO! speaker control unavailable.")
+
+    async def check_timer(self):
+        async with self.remote.lock:
+            expired = self.sleep_until and time.time() >= self.sleep_until
+            if expired or self.cleanup_pause or self.need_pause or self.link.expired():
+                if expired:
+                    print("GO! sleep timer expired.")
+                elif self.link.expired():
+                    print("GO! speaker reports timed out.")
+                self.intervene()
+                if self.link.expired() or self.need_pause:
+                    self.sync_error = True
+                self.link.bind(None)
+                self.need_pause = True
+                try:
+                    await self.pause(self.remote.page)
+                except BrowserError:
+                    self.sync_error = True
+                    return  # retry on next tick, without logging page content
+                self.need_pause = False
+                if expired:
+                    self.sleep_until = None
+                return
+            if self.current and not self.restore_error and not (self.rescue and self.rescue.held):
+                try:
+                    page = self.remote.page
+                    if not self.matches(page):
+                        return
+                    state = await player_state(page)
+                    await self.record(page, state)
+                    if self.rescue and not self.rescue.held:
+                        self.rescue.observe(state)
+                except BrowserError:
+                    pass
+
+    async def checkpoint(self):
+        if self.mark_key() and self.bound_page and not self.bound_page.is_closed():
+            try:
+                await self.record(self.bound_page, force=True)
+            except BrowserError:
+                pass
