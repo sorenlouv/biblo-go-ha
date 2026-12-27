@@ -1,30 +1,9 @@
 # Biblo GO! til Home Assistant
 
-Start en lydbog fra biblioteket, og tag telefonen med dig. Historien
-fortsætter på højttaleren. Når du sætter den på pause, gemmer boghylden
-din plads på Home Assistant.
+Biblo GO! app'en understøtter ikke Chrome Cast, og bluetooth kræver at min telefon/computer er i nærheden af den højtaler jeg vil afspille på.
 
-**Mine lån** viser dine lånte lydbøger. Du kan søge, prøvelytte, spole,
-starte forfra og sætte en sovetimer. Nye lån og reservationer klarer du
-hos biblioteket. Appen bruger GO!s egen webafspiller i Firefox og sender
-lyden til Music Assistant. Der er én fælles boghylde og én afspilning ad
-gangen.
+Med denne app kan du caste lydbøger fra Biblo GO! til Chrome Cast kompatible højtalere.
 
-Dette er et uofficielt projekt. Det er uafhængigt af bibliotekerne, Home
-Assistant og Music Assistant.
-
-## Det skal du bruge
-
-- Home Assistant OS på **amd64** (Intel eller AMD), Core 2026.12 eller nyere,
-  HTTPS og en administratorkonto. Første installation bygger et image med Firefox.
-- [Music Assistant](https://www.music-assistant.io/) som app på samme maskine
-  og integrationen [Music Assistant](https://www.home-assistant.io/integrations/music_assistant/).
-  Afspilleren er udviklet til Music Assistant 2.11.x.
-- En individuel Google Cast-højttaler, som findes både i Music Assistant og
-  [Google Cast](https://www.home-assistant.io/integrations/cast/). Appen er
-  målrettet Nest Audio og Nest Mini. Højttalergrupper understøttes ikke.
-- Adgang til dit biblioteks GO!-side. Tjek, at du kan logge ind og lytte i en
-  almindelig browser. Bibliotekernes adresser og loginforløb kan variere.
 
 ## Installation
 
@@ -51,24 +30,4 @@ Assistant og Music Assistant.
    lydstyrken sat lavt. Log derefter ind via personikonet. Der er flere
    [tips til afspilning og fejlfinding](biblo_player/DOCS.md#lyt-til-en-bog).
 
-## Privatliv
 
-Appen bruger værtsnetværket og har administratoradgang til Home Assistant
-via Supervisor. Den åbner bibliotekets afspiller på din maskine. Alle, du
-giver adgang til boghylden, kan se og betjene den samme bibliotekskonto.
-Læs om [adgang, lagring og sikkerhed](biblo_player/DOCS.md#adgang-og-data)
-før installation. Del aldrig låneoplysninger, tokens eller rå logfiler i en fejlrapport.
-
-## Udvikling
-
-Testene bruger kunstige lån, en lokal testdatabase og simulerede højttalere.
-Brug [uv](https://docs.astral.sh/uv/) og Node.js 24 eller nyere.
-
-```sh
-uv run --no-project --python 3.13 --with-requirements requirements-test.txt playwright install firefox chromium
-uv run --no-project --python 3.13 --with-requirements requirements-test.txt sh tests/check.sh
-docker build -t biblo-player:test ./biblo_player
-```
-
-[MIT-licens](LICENSE) for kildekoden. Der følger ingen bøger, omslag, optagelser
-eller biblioteksadgang med projektet.
