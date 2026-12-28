@@ -152,15 +152,16 @@ class Remote:
         return data
 
     @staticmethod
-    def secure_origin(request):
+    def same_origin(request, *, allow_http=False):
         headers = request.headers
         host = headers.get("X-Forwarded-Host")
-        return (host and headers.get("X-Forwarded-Proto") == "https"
-                and headers.get("Origin") == "https://" + host
+        scheme = headers.get("X-Forwarded-Proto")
+        return (host and (scheme == "https" or (allow_http and scheme == "http"))
+                and headers.get("Origin") == f"{scheme}://{host}"
                 and headers.get("Sec-Fetch-Site", "same-origin") == "same-origin")
 
     async def login(self, request):
-        if not self.secure_origin(request):
+        if not self.same_origin(request, allow_http=True):
             raise web.HTTPForbidden()
         data = await self.input_data(request)
         owner = "ingress:" + request.headers["X-Remote-User-Name"]
@@ -194,7 +195,7 @@ class Remote:
         data = await self.input_data(request)
         if not valid(data):
             raise web.HTTPBadRequest()
-        if data["action"] == "text" and not self.secure_origin(request):
+        if data["action"] == "text" and not self.same_origin(request):
             raise web.HTTPForbidden()
         if self.signin.active:
             raise web.HTTPConflict()

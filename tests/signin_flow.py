@@ -115,7 +115,35 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.login.generation, 1)
         self.remote.shelf.rescue.send.assert_not_called()
 
-    async def test_require_supervisor_https_same_origin_and_json(self):
+    async def test_native_http_login_uses_the_same_headless_provider(self):
+        async def submit(data):
+            request = self.request(data)
+            request.headers.update({"X-Forwarded-Proto":"http", "X-Forwarded-Host":"ha.example:8123",
+                                    "Origin":"http://ha.example:8123"})
+            response = await self.remote.ingress(request, self.remote.login)
+            return json.loads(response.text)
+
+        result = await submit(dict(action="prepare"))
+        ticket = result["ticket"]
+        result = await submit(dict(action="submit", ticket=ticket, **fixture_fields()))
+        self.assertEqual(result, {"state":"signed-in"})
+        self.assertEqual(self.posts, 1)
+        self.assertEqual(self.context.pages, [self.page])
+        self.assertFalse(self.login.active)
+
+    async def test_http_does_not_enable_remote_typing_or_cross_origin_login(self):
+        request = self.request({"action":"text", "text":"test"})
+        request.headers.update({"X-Forwarded-Proto":"http", "Origin":"http://ha.example"})
+        with self.assertRaises(web.HTTPForbidden):
+            await self.remote.ingress(request, self.remote.control)
+        for origin in ("http://other.invalid", "http://ha.example:8123", "https://ha.example", "null"):
+            request = self.request({"action":"prepare"})
+            request.headers.update({"X-Forwarded-Proto":"http", "Origin":origin})
+            with self.assertRaises(web.HTTPForbidden):
+                await self.remote.ingress(request, self.remote.login)
+        self.assertFalse(self.login.active)
+
+    async def test_require_supervisor_same_origin_and_json(self):
         for key, value in [("X-Remote-User-Name", "other"), ("X-Forwarded-Proto", "http"),
                            ("Origin", "https://other.invalid"), ("Sec-Fetch-Site", "cross-site"),
                            ("Origin","null"), ("X-Biblo","0")]:

@@ -54,11 +54,9 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None):
     frame.locator("#empty a").tap()
     dialog=frame.locator("#account")
     dialog.wait_for()
-    if origin.startswith('http:'):
-        assert "HTTPS" in dialog.inner_text() and dialog.locator("input").first.is_hidden()
-        assert not actions and not errors
-        page.close()
-        return
+    privacy = dialog.locator("#privacy").inner_text()
+    assert "Bibliotekslogin" in privacy and "gemmer dem ikke" in privacy
+    assert ("ukrypteret" in privacy) == origin.startswith("http:")
     frame.wait_for_function("!loginButton.disabled")
     assert frame.url.endswith("/remote/") and "Testby" in dialog.inner_text()
     assert dialog.evaluate("e=> e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.clientHeight")
@@ -95,9 +93,10 @@ if __name__=="__main__":
         browser = pw.chromium.launch()
         exercise(browser,320,"light")
         exercise(browser,390,"dark")
-        exercise(browser,390,"light","http://ha.invalid")
+        exercise(browser,320,"light","http://192.0.2.1:8123")
         browser.close()
 
         browser = pw.firefox.launch()
         exercise(browser,390,"light")
+        exercise(browser,390,"dark","http://ha.invalid")
         browser.close()

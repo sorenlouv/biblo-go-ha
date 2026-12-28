@@ -99,6 +99,9 @@ $("#notice button").onclick = () => { $("#notice").hidden = true; };
 // form. A closed or superseded dialog must never submit a late response.
 const account = $("#account"), signin = $("#signin"), borrower = $("#borrower"), pin = $("#pin");
 const loginButton = $("#signin [type=submit]");
+if (location.protocol === "http:") {
+  $("#privacy").textContent += " Med HTTP sendes de ukrypteret til Home Assistant.";
+}
 let attempt;
 function hidePin(hidden) {
   pin.type = hidden ? "password" : "text";
@@ -137,10 +140,7 @@ async function openLogin() {
   signin.hidden = false;
   loginButton.textContent = "Log ind";
   $("#branch").textContent = "Henter bibliotek…";
-  const secure = location.protocol === "https:" && window.isSecureContext;
-  if (!secure) loginMessage("Åbn Home Assistant via HTTPS for at logge ind.");
   if (!account.open) account.showModal();
-  if (!secure) return;
   borrower.focus();
   try {
     const reply = await api("login", {action:"prepare"});

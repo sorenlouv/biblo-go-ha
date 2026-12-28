@@ -9,7 +9,7 @@ Tilføj højttaleren i både Music Assistant (Chromecast) og Google Cast.
 1. Vælg din kommune på [biblogo.dk](https://biblogo.dk/), og kopiér adressen på bibliotekets GO!-side.
 2. Indsæt adressen i Biblo GO! i Home Assistant, og vælg højttalere.
 3. Vælg **Gem og genstart appen**.
-4. Åbn Home Assistant via HTTPS, og brug **Log ind i GO!** på boghylden.
+4. Vælg **Log ind i GO!** på boghylden.
 
 Slå **Vis opsætning** (`setup`) til under **Konfiguration**, og genstart appen for at ændre opsætningen.
 
@@ -18,11 +18,15 @@ Slå **Vis opsætning** (`setup`) til under **Konfiguration**, og genstart appen
 Tryk på personikonet for at åbne login med det samme. Kontrollér bibliotekets navn,
 og indtast lånernummer, bruger-id eller CPR og pinkode. Appen sender oplysningerne
 via Home Assistant til Bibliotekslogin. De gemmes ikke i appens indstillinger.
+Login virker både med HTTP og HTTPS. Med HTTP sendes dit bruger-id og din
+pinkode ukrypteret fra din enhed til Home Assistant. Forbindelsen videre
+til Bibliotekslogin bruger altid HTTPS.
 Firefox på Home Assistant beholder din session, når du lukker siden på telefonen.
 Biblioteket kan kræve nyt login efter en genstart eller opdatering.
 
 Vælg **Åbn GO! i browseren** under personikonet for at logge ud eller håndtere
 andre beskeder fra biblioteket. Vend tilbage med **Til boghylden**.
+Hvis du skal skrive i selve GO!-browseren, kræver det HTTPS.
 Åbning af browseren rydder køen. Det gør personikonet alene ikke.
 
 ## Afspil flere lydbøger i træk
@@ -53,7 +57,7 @@ Skyderen virker uden tilvalg. Til telefonens lydstyrkeknapper findes
 ## Adgang og data
 
 Appen bruger værtsnetværket og har administratoradgang til Home Assistants API.
-Brug HTTPS, og behold beskyttelsestilstand. Første opsætning giver din bruger adgang.
+Vi anbefaler HTTPS. Behold beskyttelsestilstand. Første opsætning giver din bruger adgang.
 Tilføj andre administratorers Home Assistant-brugernavne under **Konfiguration → Brugere** (`users`).
 Alle brugere deler bibliotekskonto, lån og bogmærker.
 
