@@ -168,3 +168,17 @@ nav:has(#show-queue[aria-pressed=true]) {position:sticky;top:0;background:var(--
   #queue li img,#queue li>svg {width:36px;height:36px;margin-right:8px}
   #queue li strong {font-size:14px}
 }
+
+#account {max-height:92dvh}
+#account h2 {margin-bottom:5px}
+#branch {overflow-wrap:anywhere;line-height:1.55}
+#signin {float:none;clear:both;margin:20px 0 0}
+#signin label {display:block;font-weight:650;font-size:14px;margin:14px 0 6px}
+#signin input {display:block;width:100%;height:48px;color:inherit;background:var(--paper);font:inherit;border:1px solid var(--line);border-radius:12px;padding:0 12px}
+#signin div {position:relative}
+#signin #pin {padding-right:70px}
+#signin button {width:auto;font-size:15px}
+#reveal {position:absolute;top:2px;right:4px;padding-inline:12px}
+#privacy {font-size:13px;margin:14px 0 18px;line-height:1.45}
+#signin [type=submit],#retry-login {width:100%;background:var(--button);color:white;min-height:48px;border-radius:26px;margin-bottom:0}
+#advanced {display:flex;margin:12px 0 -8px}

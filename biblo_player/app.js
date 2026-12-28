@@ -33,7 +33,7 @@ function showStatus(text, live = false) {
 
 async function request(path, signal, options) {
   const response = await fetch(path, {
-    cache: "no-store", mode: "same-origin", redirect: "error", ...options,
+    cache: "no-store", mode: "same-origin", redirect: "error", referrerPolicy: "strict-origin", ...options,
     signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
   });
   if (!response.ok) throw new Error();
@@ -147,7 +147,8 @@ typing.addEventListener("input", event => {
   if (!field) return;
   if (event.inputType === "deleteContentBackward") send({action: "key", key: "Backspace"});
   else if (event.inputType === "deleteContentForward") send({action: "key", key: "Delete"});
-  else if (text) send({action: "text", text});
+  else if (text && location.protocol === "https:" && window.isSecureContext) send({action: "text", text});
+  else if (text) notify("Åbn Home Assistant via HTTPS for at skrive i GO!");
 });
 
 function point(event) {

@@ -14,6 +14,8 @@ from playwright.async_api import async_playwright, Error as BrowserError
 from channel import Channel, PACING
 from playback_health import report
 import catalogue
+import local_login
+from signin import SignIn
 from settings import DISPLAY, NATIVE, SOURCE, TARGETS, USERS
 import shelf
 from policy import HEIGHT, WIDTH, LINKS, HOME, allowed, authorized, valid
@@ -47,6 +49,7 @@ class Remote:
         self.context = context
         self.shelf = shelf.Shelf(self, send)
         self.lock = asyncio.Lock()
+        self.signin = SignIn(self)
 
     @property
     def tabs(self):
@@ -86,12 +89,19 @@ class Remote:
     async def static(self, request):
         # Only the explicit static routes registered below reach this handler.
         if request.path == "/browser":
-            # The visitor may sign out or change account in GO!.
+            await self.signin.dismiss_own_form("ingress:" + request.headers["X-Remote-User-Name"])
+            if self.signin.active:
+                raise web.HTTPConflict()
+            # A parent may sign out or change account in GO!. Leave the
+            # development login paused across restarts until confirmed.
+            self.pause_local_login()
             self.shelf.clear_library()
         name = {"/": "index.html", "/browser": "browser.html"}.get(request.path, request.path[1:])
         return web.FileResponse(HERE / name)
 
     async def frame(self, request):
+        if self.signin.active:
+            raise web.HTTPConflict()
         async with self.lock:
             page = self.page
             focused = await page.evaluate(FOCUS)
@@ -119,7 +129,7 @@ class Remote:
                 player["startPosition"] = monitor.playout.first
         finished = self.shelf.at_end(player) if bound else shelf.finished(player)
         can_queue = bound and player["loaded"] and not finished and self.shelf.can_queue()
-        return web.json_response(dict(ready=ready, **player, finished=finished, canQueue=can_queue,
+        return web.json_response(dict(ready=ready, signIn=self.signin.generation, **player, finished=finished, canQueue=can_queue,
                                       **self.shelf.queue.status(),
                                       signal=active, source=SOURCE, speakers=DISPLAY,
                                       book=self.shelf.current if bound else None,
@@ -141,6 +151,31 @@ class Remote:
             raise web.HTTPBadRequest()
         return data
 
+    @staticmethod
+    def secure_origin(request):
+        headers = request.headers
+        host = headers.get("X-Forwarded-Host")
+        return (host and headers.get("X-Forwarded-Proto") == "https"
+                and headers.get("Origin") == "https://" + host
+                and headers.get("Sec-Fetch-Site", "same-origin") == "same-origin")
+
+    async def login(self, request):
+        if not self.secure_origin(request):
+            raise web.HTTPForbidden()
+        data = await self.input_data(request)
+        owner = "ingress:" + request.headers["X-Remote-User-Name"]
+        if data == {"action":"prepare"}:
+            return web.json_response(await self.signin.prepare(owner))
+        ticket = data.pop("ticket", None)
+        if not isinstance(ticket, str):
+            raise web.HTTPBadRequest()
+        if data == {"action":"cancel"}:
+            await self.signin.cancel(owner, ticket)
+            return web.json_response({"state":"cancelled"})
+        if data.pop("action", None) != "submit":
+            raise web.HTTPBadRequest()
+        return web.json_response({"state":await self.signin.submit(owner, ticket, data)})
+
     async def speaker(self, request):
         """Check the live registry pair without publishing configured device IDs."""
         data = await self.input_data(request)
@@ -148,10 +183,25 @@ class Remote:
                       for p, (ma, uid) in TARGETS.items())
         return web.json_response({"matched": matched})
 
+    def pause_local_login(self):
+        try:
+            if not self.signin.manual.exists():
+                self.signin.manual.touch()
+        except OSError:
+            raise web.HTTPServiceUnavailable() from None
+
     async def control(self, request):
         data = await self.input_data(request)
         if not valid(data):
             raise web.HTTPBadRequest()
+        if data["action"] == "text" and not self.secure_origin(request):
+            raise web.HTTPForbidden()
+        if self.signin.active:
+            raise web.HTTPConflict()
+        # A status check may have confirmed the old account since this
+        # browser was opened. Never undo a subsequent deliberate sign-out.
+        if data["action"] in ("click", "key", "text"):
+            self.pause_local_login()
         self.shelf.intervene()
         async with self.lock:
             if self.shelf.cleanup_pause:
@@ -199,6 +249,7 @@ class Remote:
             app.router.add_get(route, self.static)
         app.router.add_get("/frame", self.frame)
         app.router.add_get("/status", self.status)
+        app.router.add_post("/login", self.login)
         app.router.add_post("/control", self.control)
         app.router.add_post("/speaker", self.speaker)
         app.router.add_get("/books", self.shelf.books)
@@ -247,6 +298,10 @@ async def listen(channel, books, pacing):
 
 async def run():
     channel = Channel(int(os.environ.pop("GUARD_FD")))
+    login_fd = os.environ.pop("LOGIN_FD", None)
+    login_socket = socket.socket(fileno=int(login_fd)) if login_fd is not None else None
+    if login_socket:
+        login_socket.set_inheritable(False)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -260,16 +315,15 @@ async def run():
         children.append(process)
 
     try:
-        await start("Xvfb", ":99", "-screen", "0", "800x1000x24", "-nolisten", "tcp")
         await start("pulseaudio", "-n", "--daemonize=no", "--exit-idle-time=-1", "--disable-shm=yes",
                     "--load=module-native-protocol-unix socket=/tmp/biblo/audio auth-anonymous=1",
                     "--load=module-null-sink sink_name=biblo rate=44100 channels=2 format=s16le")
         for _ in range(100):
-            if Path("/tmp/biblo/audio").is_socket() and Path("/tmp/.X11-unix/X99").is_socket():
+            if Path("/tmp/biblo/audio").is_socket():
                 break
             await asyncio.sleep(.1)
         else:
-            raise RuntimeError("Private display or audio missing")
+            raise RuntimeError("Private audio missing")
         # A separate one-way pipe carries only pacing hints. The sender
         # never receives HA state, the stream URL or browser commands.
         writer, reader = socket.socketpair(type=socket.SOCK_DGRAM)
@@ -278,7 +332,7 @@ async def run():
             await start("python3", "-B", "/app/sender.py", stdin=reader)
         async with async_playwright() as pw:
             context = await pw.firefox.launch_persistent_context(
-                "/data/home/profile", headless=False, locale="da-DK",
+                "/data/home/profile", headless=True, locale="da-DK",
                 viewport={"width": WIDTH, "height": HEIGHT}, accept_downloads=False,
                 service_workers="block", firefox_user_prefs={
                     "signon.rememberSignons": False, "browser.formfill.enable": False,
@@ -292,6 +346,12 @@ async def run():
             runner = web.AppRunner(remote.app(), access_log=None)
             await runner.setup()
             await web.TCPSite(runner, "172.30.32.1", 8973).start()
+            local = None
+            if login_socket:
+                # Only PID 1 has permission to inspect or unlink this path.
+                local = await asyncio.start_unix_server(
+                    lambda r, w: local_login.serve(remote.signin, r, w),
+                    sock=login_socket, limit=4096, cleanup_socket=False)
             print("Biblo GO! ready via Supervisor ingress.")
             monitor = asyncio.create_task(listen(channel, remote.shelf, pacing))
             warm = asyncio.create_task(remote.shelf.warm())
@@ -310,6 +370,9 @@ async def run():
                                 and time.monotonic() - monitor_book.playout.started < 3)
                     await asyncio.sleep(.3 if starting else 1)
             finally:
+                if local:
+                    local.close()
+                    local.close_clients()
                 remote.shelf.intervene()
                 monitor.cancel()
                 warm.cancel()
@@ -332,5 +395,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(run())
     except Exception as error:
-        print(f"Biblo failed ({type(error).__name__}). Check display, audio and browser startup.")
+        print(f"Biblo failed ({type(error).__name__}). Check audio and browser startup.")
         raise SystemExit(1) from None

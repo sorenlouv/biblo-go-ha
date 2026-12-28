@@ -32,7 +32,7 @@
   <header>
     <div class="brand"><svg aria-hidden="true"><use href="#i-phones"/></svg>Biblo GO!</div>
     <button id="output" aria-haspopup="dialog"><svg><use href="#i-speaker"/></svg><span>Vælg højttaler</span></button>
-    <a class="account" href="browser" aria-label="Åbn GO! og bibliotekslogin" title="Bibliotekslogin"><svg><use href="#i-login"/></svg></a>
+    <button class="account" aria-label="Bibliotekslogin" title="Bibliotekslogin" aria-haspopup="dialog"><svg><use href="#i-login"/></svg></button>
   </header>
   <main>
     <nav aria-label="Lydbøger">
@@ -90,6 +90,26 @@
       </div>
     </div>
   </footer>
+  <dialog id="account" aria-labelledby="account-title">
+    <form method="dialog"><button aria-label="Luk">×</button></form>
+    <h2 id="account-title">Bibliotekslogin</h2>
+    <p id="branch" role="status"></p>
+    <form id="signin" method="post" autocomplete="off">
+      <label for="borrower">CPR, lånernummer eller bruger-id</label>
+      <input id="borrower" type="text" required maxlength="128" autocapitalize="off"
+             autocorrect="off" spellcheck="false" autocomplete="off" enterkeyhint="next">
+      <label for="pin">Pinkode</label>
+      <div>
+        <input id="pin" type="password" inputmode="numeric" required maxlength="128"
+               autocomplete="off" enterkeyhint="go" aria-describedby="privacy">
+        <button id="reveal" type="button" aria-controls="pin" aria-label="Vis pinkode">Vis</button>
+      </div>
+      <p id="privacy">Appen sender dine oplysninger til Bibliotekslogin via Home Assistant og gemmer dem ikke.</p>
+      <button type="submit" disabled>Log ind</button>
+    </form>
+    <button class="pill" id="retry-login" hidden>Prøv igen</button>
+    <a href="browser" id="advanced">Åbn GO! i browseren</a>
+  </dialog>
   <dialog id="book-choice" aria-labelledby="selected-title">
     <form method="dialog"><button aria-label="Luk">×</button></form>
     <h2 id="selected-title"></h2>

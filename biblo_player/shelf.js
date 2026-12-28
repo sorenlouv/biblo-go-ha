@@ -25,7 +25,7 @@ const errors = {
   offline: "Ingen forbindelse til Biblo GO! Prøv igen.",
 };
 let points = {}, books = [], results = [], nextPage = null, searchMode = false, query = "";
-let libraryError = "", fetching = false, searching = false, command = null;
+let libraryError = "", libraryRead = 0, fetching = false, searching = false, command = null;
 let poll, searchDelay, searchController, lastState, revision = 0, notifyTimer;
 let fastUntil = 0;
 
@@ -64,6 +64,12 @@ async function api(path, body, signal) {
     signal: signal ? AbortSignal.any([timeout, signal]) : timeout};
   if (body) {
     options.method = "POST";
+    // Firefox otherwise sends Origin: null under our no-referrer policy.
+    // Send only the site origin, never the private ingress path.
+    if (path === "login") {
+      options.referrerPolicy = "strict-origin";
+      if (body.action === "cancel") options.keepalive = true;
+    }
     options.headers = {"Content-Type":"application/json","X-Biblo":"1"};
     options.body = JSON.stringify(body);
   }
@@ -77,6 +83,9 @@ function notice(message, link = false) {
   clearTimeout(notifyTimer);
   $("#notice span").textContent = message;
   $("#notice a").hidden = !link;
+  const login = message === errors.login;
+  $("#notice a").textContent = login ? "Log ind" : "Åbn GO!";
+  $("#notice a").onclick = login ? event => { event.preventDefault(); openLogin(); } : null;
   $("#notice").hidden = false;
   notifyTimer = setTimeout(() => { $("#notice").hidden = true; }, 7500);
 }
@@ -85,6 +94,106 @@ function report(error) {
     ["login","session","player","unavailable","library","restore"].includes(error.message));
 }
 $("#notice button").onclick = () => { $("#notice").hidden = true; };
+
+// One explicit submission. The ticket only identifies this user's hidden
+// form. A closed or superseded dialog must never submit a late response.
+const account = $("#account"), signin = $("#signin"), borrower = $("#borrower"), pin = $("#pin");
+const loginButton = $("#signin [type=submit]");
+let attempt;
+function hidePin(hidden) {
+  pin.type = hidden ? "password" : "text";
+  $("#reveal").textContent = hidden ? "Vis" : "Skjul";
+  $("#reveal").setAttribute("aria-label", hidden ? "Vis pinkode" : "Skjul pinkode");
+}
+function clearLogin() {
+  signin.reset();
+  hidePin(true);
+  loginButton.disabled = true;
+}
+function cancelLogin(current) {
+  if (!current?.ticket) return Promise.resolve();
+  const ticket = current.ticket;
+  current.ticket = null;
+  return api("login", {action:"cancel", ticket}).catch(() => {});
+}
+function dismissLogin() {
+  const previous = attempt;
+  attempt = null;
+  clearLogin();
+  return cancelLogin(previous);
+}
+function loginMessage(message, retry = false) {
+  clearLogin();
+  signin.hidden = true;
+  $("#branch").textContent = message;
+  $("#retry-login").hidden = !retry;
+  $("#advanced").hidden = false;
+}
+async function openLogin() {
+  const current = attempt = {};
+  $("#notice").hidden = true;
+  clearLogin();
+  $("#retry-login").hidden = $("#advanced").hidden = true;
+  signin.hidden = false;
+  loginButton.textContent = "Log ind";
+  $("#branch").textContent = "Henter bibliotek…";
+  const secure = location.protocol === "https:" && window.isSecureContext;
+  if (!secure) loginMessage("Åbn Home Assistant via HTTPS for at logge ind.");
+  if (!account.open) account.showModal();
+  if (!secure) return;
+  borrower.focus();
+  try {
+    const reply = await api("login", {action:"prepare"});
+    if (reply.state === "ready") current.ticket = reply.ticket;
+    if (attempt !== current || !account.open) return cancelLogin(current);
+    if (reply.state === "signed-in") {
+      loginMessage("Du er logget ind. Åbn GO! for at logge ud eller skifte konto.");
+      if (libraryError) library();
+    } else if (reply.state === "busy") {
+      loginMessage("Afspilleren eller et andet login er i brug. Prøv igen, når der er ledigt.", true);
+    } else if (current.ticket) {
+      $("#branch").textContent = reply.library;
+      loginButton.disabled = false;
+      $("#advanced").hidden = false;
+    } else {
+      loginMessage("Kunne ikke åbne Bibliotekslogin. Prøv igen, eller åbn GO! i browseren.", true);
+    }
+  } catch {
+    if (attempt === current) loginMessage(errors.offline, true);
+  }
+}
+$(".account").onclick = $("#retry-login").onclick = openLogin;
+$("#empty a").onclick = event => {
+  if (libraryError === "login") { event.preventDefault(); openLogin(); }
+};
+$("#reveal").onclick = () => hidePin(pin.type !== "password");
+account.onclose = () => { if (!account.open) dismissLogin(); };
+window.addEventListener("pagehide", () => { dismissLogin(); account.close(); });
+$("#advanced").onclick = async event => {
+  event.preventDefault();
+  const href = event.currentTarget.href;
+  await dismissLogin();
+  location.assign(href);
+};
+signin.onsubmit = async event => {
+  event.preventDefault();
+  const current = attempt;
+  if (!current?.ticket || loginButton.disabled || !signin.reportValidity()) return;
+  const ticket = current.ticket;
+  current.ticket = null;
+  const result = api("login", {action:"submit", ticket, user:borrower.value, pin:pin.value});
+  clearLogin();
+  $("#advanced").hidden = signin.hidden = true;
+  $("#branch").textContent = "Logger ind…";
+  const reply = await result.catch(() => ({}));
+  if (reply.state === "signed-in") {
+    if (current === attempt) { account.close(); navigate("#laan"); }
+    library(false, true);
+  } else if (attempt === current) {
+    loginMessage(reply.state === "expired" ? "Login er udløbet. Prøv igen." :
+      "Login kunne ikke bekræftes. Tjek dine oplysninger, eller åbn GO! i browseren.", true);
+  }
+};
 
 function icon(name) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -292,12 +401,14 @@ function render() {
     (fetching && !books.length ? "Henter dine lån…" : libraryError && books.length ? errors.library : "");
 }
 
-async function library(force = false) {
-  if (fetching) return;
+async function library(force = false, signedIn = false) {
+  if (fetching && !signedIn) return;
+  const read = ++libraryRead;
   fetching = true;
   render();
   try {
     const data = await api(force ? "books?refresh=1" : "books");
+    if (read !== libraryRead) return;
     // Cover taps already have an output picker if the initial GO! browser
     // status read is still in flight.
     speakers.configure(data);
@@ -307,15 +418,16 @@ async function library(force = false) {
     if (data.refresh) {
       render();
       const updated = await api("books?refresh=1");
+      if (read !== libraryRead) return;
       books = updated.books;
       points = updated.points;
     }
   } catch (error) {
+    if (read !== libraryRead) return;
     if (error.message === "login") { books = []; points = {}; }
     libraryError = error.message;
   } finally {
-    fetching = false;
-    render();
+    if (read === libraryRead) { fetching = false; render(); }
   }
 }
 
@@ -574,6 +686,10 @@ async function refreshPoints(timelineId) {
 }
 
 function update(data) {
+  // A second phone or the development host can finish signing in during a
+  // guest read. Supersede that read even if the dialog has just closed.
+  if (data.signIn && data.signIn !== lastState?.signIn && (fetching || libraryError))
+    library(false, true);
   const changed = !lastState || lastState.playing !== data.playing || lastState.loaded !== data.loaded ||
     lastState.finished !== data.finished || lastState.queueVersion !== data.queueVersion ||
     lastState.canQueue !== data.canQueue || lastState.queueError !== data.queueError ||

@@ -21,16 +21,10 @@ jobs:
       - name: Validate Supervisor configuration
         run: uvx --from git+https://github.com/frenck/action-app-linter@37159a318f70bf883696bcff110cb0804ee39632 app-linter ./biblo_player
       - run: docker build --pull --tag biblo-player:test ./biblo_player
-      - name: Launch the bundled browser offline as the player
+      - name: Check headless Firefox and the audio relay offline
         run: |
-          docker run --rm --network none --user biblo -e HOME=/tmp biblo-player:test \
-            python3 -B -c 'from playwright.sync_api import sync_playwright
-          with sync_playwright() as pw:
-              browser = pw.firefox.launch()
-              page = browser.new_page()
-              page.set_content("<title>Biblo</title>")
-              assert page.title() == "Biblo"
-              browser.close()'
+          docker run --rm --network none -v "$PWD/tests/headless.py:/tmp/headless.py:ro" \
+            biblo-player:test python3 -B /tmp/headless.py
   volume:
     name: Optional Android volume controls
     runs-on: ubuntu-latest

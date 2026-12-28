@@ -144,6 +144,7 @@ class Shelf:
 
     def intervene(self):
         self.serial += 1
+        self.stopped = False
         self.discard(self.prepared)
         self.rescue.cancel()
 
@@ -176,6 +177,7 @@ class Shelf:
         self.discard(self.prepared)
         self.paused_point = self.native = None
         self.current = None
+        self.stopped = False
         self.timeline_id = secrets.token_hex(12)
         self.sleep_until = None
 
@@ -194,12 +196,15 @@ class Shelf:
     def stale(self):
         return self.paused_at is not None and time.monotonic() - self.paused_at >= 1800
 
-    def clear_library(self):
-        self.cancel_queue_wait()
+    def invalidate_library(self):
         self.library_revision += 1
         self.cache.clear()
-        self.queue.clear()
         self.guest_at = 0
+
+    def clear_library(self):
+        self.cancel_queue_wait()
+        self.invalidate_library()
+        self.queue.clear()
 
     def visible(self, page):
         # Firefox publishes a new page before new_page() returns it. Neither
@@ -207,6 +212,19 @@ class Shelf:
         return page not in self.hidden and (self.opening is None or page in self.opening)
 
     async def background_page(self):
+        # Playwright can finish opening a tab after its caller times out.
+        # Keep the visibility barrier in place until the tab is registered.
+        opening = asyncio.create_task(self._open_hidden())
+        try:
+            return await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            def discard(task):
+                if not task.cancelled() and task.exception() is None:
+                    asyncio.create_task(self.close_background(task.result()))
+            opening.add_done_callback(discard)
+            raise
+
+    async def _open_hidden(self):
         async with self.open_lock:
             self.opening = self.remote.context.pages
             try:
@@ -981,6 +999,7 @@ class Shelf:
                         self.link.bind(None)
                         self.sleep_until = None
                     await self.pause(page)
+                    self.stopped = action == "stop" and serial == self.serial
                 elif action == "timer":
                     if minutes and not (await player_state(page))["loaded"]:
                         return fail("book")

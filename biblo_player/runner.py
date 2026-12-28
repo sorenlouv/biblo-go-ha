@@ -8,6 +8,8 @@ import signal
 import socket
 import sys
 
+import local_login
+
 ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
 
 
@@ -18,19 +20,24 @@ async def run(opts):
     observer = dict(ENV, BIBLO_CONFIG=json.dumps(shared), SUPERVISOR_TOKEN=token)
     browser = dict(ENV, BIBLO_CONFIG=json.dumps(dict(shared, go_host=opts["go_host"], users=opts["users"])),
                    HOME="/data/home", PLAYWRIGHT_BROWSERS_PATH="/opt/browsers",
-                   DISPLAY=":99", XDG_RUNTIME_DIR="/tmp/biblo", PULSE_SERVER="unix:/tmp/biblo/audio",
+                   XDG_RUNTIME_DIR="/tmp/biblo", PULSE_SERVER="unix:/tmp/biblo/audio",
                    PULSE_SINK="biblo")
     stop = asyncio.Event()
     children = []
     stopping = asyncio.create_task(stop.wait())
+    login = local_login.listener()
     for sig in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
 
     async def spawn(user, env, pipe, file):
+        fds = (pipe.fileno(),)
+        if user == "biblo" and login is not None:
+            env["LOGIN_FD"] = str(login.fileno())
+            fds += (login.fileno(),)
         process = await asyncio.create_subprocess_exec(
             "setpriv", "--reuid="+user, "--regid="+user, "--init-groups", "--no-new-privs",
             sys.executable, "-u", "-B", "/app/"+file, stdin=asyncio.subprocess.DEVNULL,
-            env=dict(env, GUARD_FD=str(pipe.fileno())), pass_fds=(pipe.fileno(),))
+            env=dict(env, GUARD_FD=str(pipe.fileno())), pass_fds=fds)
         pipe.close()
         exited = asyncio.create_task(process.wait())
         children.append((process, exited))
@@ -42,12 +49,16 @@ async def run(opts):
         except OSError:
             raise SystemExit("Biblo GO! could not start the speaker monitor. Restart the app.") from None
         player_exit = await spawn("biblo", browser, book, "main.py")
+        if login is not None:
+            login.close()
         await asyncio.wait((stopping, player_exit, observer_exit), return_when=asyncio.FIRST_COMPLETED)
         if not stop.is_set():
             if observer_exit.done():
                 raise SystemExit("Biblo GO! speaker monitor stopped. Check the app log and restart the app.")
             raise SystemExit(1)
     finally:
+        if login is not None:
+            login.close()
         guard.close()
         book.close()
         stopping.cancel()

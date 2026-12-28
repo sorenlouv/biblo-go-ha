@@ -34,7 +34,7 @@ class Settings(unittest.TestCase):
         for field in FIXTURE:
             with self.subTest(missing=field):
                 self.assertTrue(runner.setup_mode({**FIXTURE, field: None}))
-        self.assertNotIn("map", config)
+        self.assertEqual(config["map"], [{"type":"app_config", "read_only":False}])
         self.assertIn("home/*", config["backup_exclude"])
         self.assertTrue(config.get("panel_admin", True))
         with self.assertRaises(ValueError):

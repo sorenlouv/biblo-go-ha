@@ -1,4 +1,4 @@
-## 1.3.1
+## 1.4.0
 
-- En færdighørt bog i køen starter nu forfra, hvis GO! har gemt et sted i de sidste seks sekunder, og der ikke er et bogmærke på hylden.
-- Dit bogmærke på hylden har stadig forrang, også tæt på slutningen.
+- Log ind direkte på boghylden med dit bibliotekslogin via HTTPS. Du kan stadig åbne GO! i browseren, hvis biblioteket beder om mere.
+- Firefox kører nu uden en virtuel skærm. Under udvikling kan en betroet computer hjælpe med at logge ind efter en genstart.

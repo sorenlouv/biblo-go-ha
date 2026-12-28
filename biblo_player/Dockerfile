@@ -1,9 +1,10 @@
 FROM python:3.13-slim-trixie
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/browsers
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    pulseaudio pulseaudio-utils fonts-dejavu-core xvfb libavcodec-extra util-linux \
+    pulseaudio pulseaudio-utils fonts-dejavu-core libavcodec-extra util-linux \
     && pip install --no-cache-dir playwright==1.66.1 aiohttp==3.14.5 pychromecast==14.1.1 \
     && playwright install --with-deps firefox \
+    && apt-get purge -y xvfb && ! command -v Xvfb \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10002 --no-create-home observer \
     && useradd --uid 10001 --home-dir /data/home --no-create-home biblo

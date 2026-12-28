@@ -15,6 +15,6 @@ og samme højttaler i integrationerne Music Assistant og Google Cast.
 
 2. Vælg din kommune på [biblogo.dk](https://biblogo.dk/), og kopiér adressen på bibliotekets GO!-side.
    Start Biblo GO! i Home Assistant, indsæt adressen, og vælg højttalere.
-3. Vælg **Gem og genstart appen**. Log ind på GO! via personikonet, og vælg **Til boghylden**.
+3. Vælg **Gem og genstart appen**. Åbn Home Assistant via HTTPS, og brug **Log ind i GO!** på boghylden.
 
 [Opsætning og adgang](biblo_player/DOCS.md)

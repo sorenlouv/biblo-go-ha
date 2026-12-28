@@ -9,9 +9,21 @@ Tilføj højttaleren i både Music Assistant (Chromecast) og Google Cast.
 1. Vælg din kommune på [biblogo.dk](https://biblogo.dk/), og kopiér adressen på bibliotekets GO!-side.
 2. Indsæt adressen i Biblo GO! i Home Assistant, og vælg højttalere.
 3. Vælg **Gem og genstart appen**.
-4. Log ind på GO! via personikonet, og vælg **Til boghylden**.
+4. Åbn Home Assistant via HTTPS, og brug **Log ind i GO!** på boghylden.
 
 Slå **Vis opsætning** (`setup`) til under **Konfiguration**, og genstart appen for at ændre opsætningen.
+
+## Bibliotekslogin
+
+Tryk på personikonet for at åbne login med det samme. Kontrollér bibliotekets navn,
+og indtast lånernummer, bruger-id eller CPR og pinkode. Appen sender oplysningerne
+via Home Assistant til Bibliotekslogin. De gemmes ikke i appens indstillinger.
+Firefox på Home Assistant beholder din session, når du lukker siden på telefonen.
+Biblioteket kan kræve nyt login efter en genstart eller opdatering.
+
+Vælg **Åbn GO! i browseren** under personikonet for at logge ud eller håndtere
+andre beskeder fra biblioteket. Vend tilbage med **Til boghylden**.
+Åbning af browseren rydder køen. Det gør personikonet alene ikke.
 
 ## Afspil flere lydbøger i træk
 
@@ -29,7 +41,7 @@ Du kan først fjerne en bog eller ændre rækkefølgen. Når du opdaterer dine l
 forsvinder afleverede og udløbne lån fra køen.
 
 Alle brugere deler køen. Pause bevarer den. Stop, genstart af appen og åbning
-af GO! via personikonet rydder den.
+af GO! i browseren rydder den.
 
 ## Lydstyrke på Android
 
@@ -45,3 +57,16 @@ Alle brugere deler bibliotekskonto, lån og bogmærker.
 
 Bogtitler kan vises på Cast-enheder og i Home Assistants historik.
 Browserprofil og bogmærker indgår ikke i appens backup.
+
+### Valgfrit login under udvikling
+
+Appen har kun adgang til sin egen konfigurationsmappe under `/app_configs`.
+En administrator kan oprette undermappen `login` som root med rettighederne
+`0700` inden start for at aktivere en lokal Unix-socket (`biblo.sock`, `0600`).
+Den er som standard slået fra og åbner ingen netværksport. Den tilbyder kun
+status, kontrol af login og en enkelt loginhandling til en lokal root-proces.
+Når du åbner GO! i browseren, sætter appen automatisk login på pause, så du
+kan logge ud eller skifte konto. Det kræver et bekræftet login at aktivere
+det igen. Det samme gælder, hvis et automatisk login bliver afbrudt.
+Brug kun funktionen, hvis du har tillid til alle apps med root-adgang til mappen.
+Fjern mappen, mens appen er stoppet, for at slå funktionen fra.
