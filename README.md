@@ -1,9 +1,7 @@
 # Biblo GO! til Home Assistant
 
-Biblo GO!-appen understøtter ikke Chromecast. Med Bluetooth skal min telefon
-eller computer være i nærheden af højttaleren.
-
-Med denne app kan du caste lydbøger fra Biblo GO! til Chromecast-kompatible højttalere.
+Den officielle Biblo GO!-app understøtter ikke Chromecast. Det efterlader brugere med Bluetooth streaming hvor deres devices skal være i nærheden af højttaleren de vil afspille fra.
+Med denne Home Assistant app kan du caste lydbøger fra Biblo GO! til Chromecast-kompatible højttalere.
 
 ## Installation
 
