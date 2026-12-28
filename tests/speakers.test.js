@@ -568,6 +568,21 @@ test("Stop on a stream that already plays is sent at once, and its failure is sh
   assert.deepEqual(calls, [["play_media", id], ["media_stop", id]]);
 });
 
+test("a Stop refused as the load timeout passes is shown, not dropped", async () => {
+  const skew = {ms:0};
+  class Clock extends Date { static now() { return Date.now() + skew.ms; } }
+  const {calls, speakers, hass} = mount({globals:{Date:Clock}});
+  hass.callService = async (domain, service, args) => { calls.push([service, args.entity_id]); };
+  speakers.connect(async () => ({ticket:"book"})).catch(() => {});
+  assert.ok(await until(() => calls.length));
+  hass.states[id] = biblo("playing");
+  hass.states[castAudio] = {state:"playing", attributes:{app_name:"Music Assistant", media_title:"Notice"}};
+  const entry = hass.callWS;
+  hass.callWS = msg => { skew.ms = 15000; return entry(msg); };
+  await assert.rejects(speakers.stop(() => true), /changed/);
+  assert.deepEqual(calls, [["play_media", id]]);
+});
+
 test("a finished late Stop leaves nothing armed for a later tap", async () => {
   const {calls, speakers, hass, appear, finish} = await stopWhileConnecting();
   appear();

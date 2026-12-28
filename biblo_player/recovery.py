@@ -27,9 +27,6 @@ STABLE_PLAYBACK = 1.5
 # A returning speaker shows its old stream playing for a few seconds before it
 # fails. Its receiver app closes about ten seconds after going idle.
 QUIET = 1
-# What our own Cast connection may show for the stream an outage ended.
-# "disconnected" stays until the reconnected receiver reports its media.
-GONE = ("away", "idle", "error", "disconnected")
 BUDGET = 3
 WINDOW = 600
 SESSION_LIMIT = 5
@@ -571,7 +568,7 @@ class Guard:
         # Once the replacement shows up, its failure or a Stop is a veto again.
         if raw in ("playing", "buffering") and url != s.original[0]:
             s.replaced = True
-        stale = s.outage and raw in GONE and url in ("", s.original[0]) and not s.replaced
+        stale = s.outage and not s.replaced and self.gone(s)
         if not stale and (raw == "disconnected" or s.rejoining):
             # Either view may buffer first. Only the same stream playing
             # on both sides can restore observation after a channel change.
@@ -710,10 +707,16 @@ class Guard:
             return
         self.consumed.append(s.original[0])
         s.outage, s.lost, s.rejoining = True, now, False
+        # Our own connection may outlive HA's view and still see a Stop.
+        s.watched = "active" if self.cast.get(s.player) == ("playing", *s.original) else ""
         s.phase = "holding"
         s.task = asyncio.create_task(self.recover(s))
         print("GO! lost", LABELS[s.player] + ". Holding the story.")
         self.send("outage", s.key)
+
+    def linked(self, player):
+        device = self.devices.get(player)
+        return bool(device and device.connection and not device.closed)
 
     def await_return(self, s):
         # Both entities come and go while the speaker rejoins the network, so
@@ -723,6 +726,7 @@ class Guard:
         ma, cast = (self.states.get(entity, {}) for entity in (s.player, NATIVE[s.player]))
         c = cast.get("attributes", {})
         ours = url == s.original[0] and sid[1:] == s.original[1][1:]
+        linked = self.linked(s.player)
         if "paused" in (raw, ma.get("state"), cast.get("state")):
             self.cancel("paused on the speaker")
         elif raw in ACTIVE and not ours or cast.get("state") in ACTIVE and (
@@ -733,16 +737,17 @@ class Guard:
             self.cancel("speaker muted")
         elif not self.solo(s.player):
             self.cancel("another speaker or a group")
-        elif s.watched and raw == "idle" or s.watched == "active" and raw == "away":
+        elif s.watched and raw == "idle" or s.watched == "active" and raw == "away" and linked:
             # We saw the lost stream play on and end without an error: a Stop.
             self.cancel("stopped on the speaker")
         else:
             # Like the observer, trust an error only on a stream seen playing.
+            # Only losing our connection ends what it has watched.
             if raw == "playing":
                 s.watched = "active"
             elif raw == "error" and s.watched:
                 s.watched = "error"
-            elif raw not in ("buffering", "error"):
+            elif raw == "disconnected" or not linked:
                 s.watched = ""
             if self.quiet(s):
                 s.quiet_since = s.quiet_since or time.monotonic()
@@ -751,24 +756,27 @@ class Guard:
             else:
                 s.quiet_since = None
 
+    def gone(self, s):
+        # Our connection shows no media, or the lost stream ended. An end we
+        # watched needs an error of its own: any other may be a Stop.
+        # "disconnected" stays until the reconnected receiver reports its media.
+        raw, url, sid = self.cast.get(s.player, ("", "", ()))
+        ours = url == s.original[0] and sid[1:] == s.original[1][1:]
+        return (raw in ("away", "disconnected") and not url and s.watched != "active"
+                or raw == "idle" and ours and not s.watched or raw == "error" and ours)
+
     def missing(self, s):
         # What still keeps the returned speaker from being ours, silent and
         # observed. Our own Cast connection must be back, or the new stream
         # could never be confirmed. A changed volume leaves the book paused.
         snap = self.snapshot(s.player)
-        device = self.devices.get(s.player)
-        raw, url, sid = self.cast.get(s.player, ("", "", ()))
         if not snap or snap[:3] != ("idle", "idle", s.original[0]):
             return "speaker"
         if snap[3] != s.volume:
             return "volume"
-        if not (device and device.connection and not device.closed):
+        if not self.linked(s.player):
             return "Cast link"
-        # Our connection shows no media, or the lost stream ended. An end we
-        # watched needs an error of its own: any other may be a Stop.
-        ours = url == s.original[0] and sid[1:] == s.original[1][1:]
-        if not (raw in ("away", "disconnected") and not url and s.watched != "active"
-                or raw == "idle" and ours and not s.watched or raw == "error" and ours):
+        if not self.gone(s):
             return "Cast session"
         return ""
 
@@ -844,9 +852,6 @@ class Guard:
             if accepted is not False or s.fresh or not self.idle(s):
                 raise InterruptedError
             s.phase, s.sent, s.own = "waiting", False, False
-            if s.outage:
-                self.await_return(s)
-                self.verify(s)
         self.cancel("reconnect rejected")
         return False
 

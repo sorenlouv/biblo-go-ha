@@ -849,22 +849,57 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.link.calls, [])
                 self.assertIn("GO! recovery cancelled: stopped on the speaker", self.logs.getvalue())
 
-    async def test_a_stop_while_the_first_reconnect_is_rejected_ends_the_retry(self):
+    async def test_a_stop_seen_on_our_own_connection_right_after_the_loss(self):
         self.enterContext(patch.object(recovery, "QUIET", .03))
-        async def play(player):
-            self.link.calls.append((player, time.monotonic()))
-            self.g.command("play_media", {player}, True, time.time())
-            self.g.report(MINI, "idle", self.link.url, (9, *self.link.sid[1:]))
-            return False
-        self.link.play = play
-        self.lose()
-        self.back("playing", cast="playing", ours=True)
-        self.back(cast="error", ours=True)
-        await until(lambda: self.g.session is None)
-        await asyncio.sleep(.1)
-        self.assertEqual(len(self.link.calls), 1)
-        self.assertNotIn("seek", self.received)
-        self.assertIn("GO! recovery cancelled:", self.logs.getvalue())
+        self.enterContext(patch.object(recovery, "OUTAGE_LIMIT", .3))
+        ours = lambda state: self.g.report(MINI, state, self.link.url, self.link.sid)
+        for name, stop, cancelled in (
+                ("idle", lambda: ours("idle"), True),
+                ("empty status", lambda: self.g.report(MINI, "away", "", ()), True),
+                # mDNS retired the speaker: our connection is gone, nobody stopped.
+                ("retired", lambda: (self.g.devices.pop(MINI), self.g.report(MINI, "away", "", ())), False)):
+            with self.subTest(stop=name):
+                self.init()
+                self.clear_logs()
+                self.g.devices[MINI] = Mock(connection="c", closed=False)
+                # HA loses the speaker while our own Cast connection still plays.
+                for entity in (MINI, NATIVE[MINI]):
+                    self.g.update(entity, {"state": "unavailable", "attributes": {}}, time.time())
+                self.assertEqual(self.received, ["outage"])
+                stop()
+                if cancelled:
+                    self.assertIsNone(self.g.session)
+                    self.back()
+                    await asyncio.sleep(.1)
+                    self.assertEqual(self.link.calls, [])
+                    self.assertIn("GO! recovery cancelled: stopped on the speaker", self.logs.getvalue())
+                else:
+                    self.assertIsNotNone(self.g.session)
+                    self.back()
+                    await until(lambda: "committed" in self.received)
+
+    async def test_a_stop_during_the_reconnect_after_a_watched_error_is_final(self):
+        self.enterContext(patch.object(recovery, "QUIET", .03))
+        for answer in (True, False):
+            with self.subTest(answer=answer):
+                self.init()
+                self.clear_logs()
+                async def play(player):
+                    self.link.calls.append((player, time.monotonic()))
+                    self.g.command("play_media", {player}, True, time.time())
+                    # A Stop on the speaker, then its empty status.
+                    self.g.report(MINI, "idle", self.link.url, (9, *self.link.sid[1:]))
+                    self.g.report(MINI, "away", "", ())
+                    return answer
+                self.link.play = play
+                self.lose()
+                self.back("playing", cast="playing", ours=True)
+                self.back(cast="error", ours=True)
+                await until(lambda: self.g.session is None)
+                await asyncio.sleep(.1)
+                self.assertEqual(len(self.link.calls), 1)
+                self.assertNotIn("seek", self.received)
+                self.assertIn("GO! recovery cancelled: source or speaker changed", self.logs.getvalue())
 
     async def test_a_change_after_the_speaker_returned_cancels_before_play(self):
         self.enterContext(patch.object(recovery, "QUIET", .03))

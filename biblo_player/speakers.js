@@ -331,7 +331,7 @@ class Speakers {
     try {
       if (await this.halt(current, attempt) || !pending) return;
     } catch (error) {
-      if (!pending || attempt.sent) throw error;
+      if (!pending || attempt.sent || Date.now() >= pending.until) throw error;
     }
     this.stopLate(pending, current).catch(() => {});
   }
