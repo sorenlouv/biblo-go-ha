@@ -53,13 +53,15 @@ class Reports:
             before = "snapshot"
         self.send(player, before, current, at)
 
-    def snapshot(self, states):
+    def snapshot(self, states, *, initial=True):
         # Only from a fresh HA reply. Never confirm playback from a cache
         # when HA is offline, and never turn a reconnect into a resume.
         now = time.time()
         for player in PLAYERS:
             current = state(states.get(player), self.source)
-            if current in ("playing", "paused") or (current == "away" and player in self.active):
-                self.send(player, "snapshot", current, now)
-            elif current == "buffering":
+            # A new connection cannot complete an earlier Play. Keep a normal
+            # heartbeat from interrupting paused -> buffering -> playing.
+            if current == "buffering" and not initial:
                 self.active.add(player)
+            elif current != "away" or player in self.active:
+                self.send(player, "snapshot", current, now)

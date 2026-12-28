@@ -1,7 +1,7 @@
 # Opsætning af Biblo GO!
 
 Brug en administratorkonto i Home Assistant og Music Assistant.
-Installér den stabile Music Assistant-app på samme Home Assistant OS-installation.
+Installér den stabile Music Assistant-app (version 2.11 eller nyere) på samme Home Assistant OS-installation.
 Vælg Chromecast i Music Assistant. Højttaleren skal også findes i Google Cast.
 
 ## Første start

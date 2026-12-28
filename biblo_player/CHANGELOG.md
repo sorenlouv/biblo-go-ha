@@ -1,3 +1,8 @@
+## 1.1.1
+
+- Opsætningen kræver Music Assistant 2.11 eller nyere og kan fortsætte efter en afbrydelse.
+- Afspilleren kontrollerer højttaleren før afspilning og respekterer pauser og ændringer af bogmærket ved genoprettelse.
+
 ## 1.1.0
 
 - Vælg bibliotek og højttalere ved første start. Appen opretter selv lydkilden i Music Assistant.

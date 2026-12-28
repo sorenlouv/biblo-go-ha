@@ -5,7 +5,7 @@ Med denne Home Assistant app kan du caste lydbøger fra Biblo GO! til Chromecast
 
 ## Installation
 
-Kræver Home Assistant OS (Core 2026.12 eller nyere), Music Assistant som app
+Kræver Home Assistant OS (Core 2026.12 eller nyere), Music Assistant 2.11 eller nyere som app
 og samme højttaler i integrationerne Music Assistant og Google Cast.
 
 1. Tilføj apparkivet, og installér **Biblo GO!** under **Indstillinger → Apps**.

@@ -55,6 +55,18 @@ class IngressTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(web.HTTPForbidden):
             await self.remote.control(self.request)
 
+    async def test_speaker_requires_the_configured_pair(self):
+        self.request.content_type = "application/json"
+        self.request.headers["X-Biblo"] = "1"
+        player = next(iter(main.TARGETS))
+        ma_id, cast_uuid = main.TARGETS[player]
+        pair = dict(player=player, cast=main.NATIVE[player], ma_id=ma_id, cast_uuid=cast_uuid)
+        for key in [None, *pair]:
+            data = {**pair, key:"other"} if key else pair
+            self.request.json = AsyncMock(return_value=data)
+            response = await self.remote.speaker(self.request)
+            self.assertEqual(json.loads(response.body), {"matched": key is None})
+
     async def test_send_text_only_with_focus_on_approved_page(self):
         text = {"action": "text", "text": "test"}
         self.page.evaluate.return_value = False

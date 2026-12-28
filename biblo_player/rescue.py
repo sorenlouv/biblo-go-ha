@@ -291,13 +291,16 @@ class Rescue:
                 await s.pause(page)
                 self.verify(key)
                 state = await player_state(page)
-                if (not before["playing"] or state["playing"] or not state.get("duration")
+                # The current player survives opening GO!, which clears the shelf's loan list.
+                if (not before["playing"] or not s.unchanged_pause(page, state, check_library=False)
                         or not 0 < state["position"] < state["duration"] - .5):
                     raise InterruptedError
                 checkpoint = s.last_point if s.mark_key() else state
                 if not checkpoint or not timeline.same_duration(checkpoint["duration"], state["duration"]):
                     raise InterruptedError
-                pos, duration = state["position"], state["duration"]
+                # All later checks must agree with the original pause, even if
+                # the web player's slider moved before the second reading.
+                _, pos, duration = s.paused_point
             await self.expect(key, "stalled" if self.stalled else "error", 2)
             self.send("held", key, s.sleep_until or 0)
             async with asyncio.timeout(RECOVERY_TIMEOUT):

@@ -17,7 +17,7 @@ from channel import Channel, PACING
 from playback_health import report
 from rescue import Rescue
 import catalogue
-from settings import DISPLAY
+from settings import DISPLAY, NATIVE, TARGETS
 import shelf
 from policy import HEIGHT, WIDTH, LINKS, HOME, allowed, authorized, valid
 
@@ -153,6 +153,13 @@ class Remote:
             raise web.HTTPBadRequest()
         return data
 
+    async def speaker(self, request):
+        """Check the live registry pair without publishing configured device IDs."""
+        data = await self.input_data(request)
+        matched = any(data == dict(player=p, cast=NATIVE[p], ma_id=ma, cast_uuid=uid)
+                      for p, (ma, uid) in TARGETS.items())
+        return web.json_response({"matched": matched})
+
     async def control(self, request):
         data = await self.input_data(request)
         if not valid(data):
@@ -217,6 +224,7 @@ class Remote:
         app.router.add_get("/frame", self.frame)
         app.router.add_get("/status", self.status)
         app.router.add_post("/control", self.control)
+        app.router.add_post("/speaker", self.speaker)
         app.router.add_get("/books", self.books)
         app.router.add_post("/search", self.search)
         app.router.add_post("/play", self.play)

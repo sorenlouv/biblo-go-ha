@@ -136,6 +136,56 @@ class Packets(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertEqual([x[1] for x in self.events], ["away", "playing", "playing", "away"])
 
+    async def test_titled_rejoin_requires_a_full_match_on_a_new_connection(self):
+        named = item(title="En bog - Biblo GO!")
+        named["metadata"]["albumName"] = "Biblo GO!"
+        for mid, media, accepted in [(1, named, True), (2, named, False), (1, {}, False),
+                                     (1, {**named, "contentId":source(token="b")}, False)]:
+            self.start()
+            self.event("PLAYING", media=item())
+            self.event("PLAYING", media=named)
+            before = self.watch.session
+            self.watch.channel_disconnected()
+            self.watch.new_connection_status(SimpleNamespace(status="LOST"))
+            self.start()
+            self.event("PLAYING", mid, media=media)
+            self.assertEqual(self.watch.armed, accepted)
+            self.assertNotEqual(self.watch.session, before)
+            self.events.clear()
+            self.error(mid)
+            await asyncio.sleep(0)
+            self.assertEqual(any(e[1] == "error" for e in self.events), accepted)
+
+    async def test_reconnect_can_buffer_before_the_first_playing_report(self):
+        self.event("PLAYING", media=item())
+        self.start()
+        named = item(title="En bog - Biblo GO!")
+        named["metadata"]["albumName"] = "Biblo GO!"
+        self.event("BUFFERING", media=named)
+        self.assertFalse(self.watch.armed)
+        self.event("PLAYING")
+        self.assertTrue(self.watch.armed)
+
+    async def test_app_exit_after_channel_close_clears_the_rejoin(self):
+        self.event("PLAYING", media=item())
+        self.watch.channel_disconnected()
+        self.watch.new_cast_status(SimpleNamespace(**{**RECEIVER, "app_id":"other"}))
+        await asyncio.sleep(0)
+        self.assertEqual(self.events[-1], (MINI, "away", "", ()))
+        self.assertIsNone(self.watch.rejoin)
+
+    async def test_a_reopened_channel_on_the_same_socket_gets_a_fresh_binding(self):
+        self.event("PLAYING", media=item())
+        before = self.watch.session
+        self.watch.channel_disconnected()
+        self.watch.new_cast_status(SimpleNamespace(**RECEIVER))
+        named = item(title="En bog - Biblo GO!")
+        named["metadata"]["albumName"] = "Biblo GO!"
+        self.event("PLAYING", media=named)
+        await asyncio.sleep(0)
+        self.assertEqual(self.events[-1][1], "playing")
+        self.assertNotEqual(self.watch.session, before)
+
     async def test_clock_only_attaches_to_verified_playing_media(self):
         self.event("BUFFERING", media=item(), currentTime=0)
         self.event("PLAYING", currentTime=0, playbackRate=1)

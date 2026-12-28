@@ -148,8 +148,11 @@ class Volume {
       return;
     }
     s.sending = true;
-    s.pending = null;
     try {
+      await this.speakers.verifyIdentity();
+      // Combine taps received during the lookup into the latest absolute level.
+      if (!this.current(s, this.target()) || Date.now() - s.pending > Volume.maxAge) throw new Error("changed");
+      s.pending = null;
       await this.speakers.hass.callService("media_player", "volume_set",
         {entity_id:s.cast, volume_level:s.level / 100});
       s.until = Date.now() + 650;  // allow a Cast state report to catch up

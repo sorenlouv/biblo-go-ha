@@ -136,6 +136,7 @@ class Observer(BaseController):
         self.report = report
         self.closed = False
         self.connection = self.receiver = None
+        self.rejoin = None
         self.session = self.failed = ()
         self.started_session = None
         self.loading_since = None
@@ -171,18 +172,24 @@ class Observer(BaseController):
         if not self.closed:
             self.loop.call_soon_threadsafe(deliver)
 
-    def clear(self):
+    def clear(self, *, disconnected=False):
+        if not disconnected:
+            self.rejoin = None
+        elif self.session and (self.armed or self.latest[0] == "paused") and not self.pending:
+            # Only a full report for this exact app, transport, media and URL
+            # may establish the title again. Never inherit a delta or a command.
+            self.rejoin = self.session[1:], self.url
         if self.session:
             self.retired.append(self.session)
         self.pending = self.loading_since = self.request = None
         self.session, self.url, self.armed = (), "", False
-        self.emit("away")
+        self.emit("disconnected" if self.rejoin else "away")
 
     @serialized
     def new_connection_status(self, status):
         self.receiver = None
         self.connection = None
-        self.clear()
+        self.clear(disconnected=True)
         if status.status == "CONNECTED":
             self.connection = uuid4().hex
             print(f"GO! Cast observer connected: {LABELS[self.player]}.")
@@ -190,7 +197,11 @@ class Observer(BaseController):
     @serialized
     def channel_disconnected(self):
         self.receiver = None
-        self.clear()
+        self.clear(disconnected=True)
+        # A Cast channel can reopen without a new TCP connection. Retire
+        # commands from the previous channel even if the media IDs survive.
+        if self.connection:
+            self.connection = uuid4().hex
 
     @serialized
     def new_cast_status(self, status):
@@ -198,8 +209,9 @@ class Observer(BaseController):
         if (self.connection and status and status.app_id == MA_APP
                 and status.session_id and status.transport_id):
             receiver = (self.connection, status.session_id, status.transport_id)
-        if self.receiver != receiver:
-            self.clear()
+        if self.receiver != receiver or (self.rejoin and not receiver):
+            if not (receiver and self.rejoin and receiver[1:] == self.rejoin[0][:2]):
+                self.clear()
             self.receiver = receiver
 
     @serialized
@@ -309,6 +321,7 @@ class Observer(BaseController):
                     self.title_probe = None
 
     def media(self, row):
+        rejoin, self.rejoin = self.rejoin, None
         mid = row.get("mediaSessionId")
         state = row["playerState"]
         media = row.get("media", {})
@@ -360,7 +373,8 @@ class Observer(BaseController):
         metadata = media.get("metadata", {})
         title = metadata.get("title", SOURCE_NAME if prior else None)
         if (not valid_url(self.player, url) or not biblo_title(title, metadata.get("albumName"))
-                or not prior and title != SOURCE_NAME
+                or not prior and title != SOURCE_NAME and not (
+                    state in ("PLAYING", "PAUSED", "BUFFERING") and rejoin == (session[1:], url))
                 or (prior and url != prior)):
             self.clear()
             return

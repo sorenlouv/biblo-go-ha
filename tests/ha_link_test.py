@@ -350,6 +350,33 @@ class ReportsTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(task, listener, return_exceptions=True)
             pipe.close()
 
+    async def test_only_uninterrupted_buffering_can_finish_a_resume(self):
+        import json
+        import os
+        import time
+        from bridge import SpeakerLink
+        from speaker_sync import Reports
+
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        self.addCleanup(os.close, write)
+        reports = Reports(write, SOURCE)
+        speaker = SpeakerLink()
+        buffering = row(1, "buffering")
+        buffering["attributes"]["source"] = "Biblo GO!"
+
+        for reconnect in (False, True):
+            speaker.bind(PLAYER)
+            speaker.held = True
+            # The bind and first transition can share a clock tick on CI.
+            speaker.last -= 2
+            reports.send(PLAYER, "paused", "buffering", speaker.last + 1)
+            reports.snapshot({PLAYER: buffering}, initial=reconnect)
+            reports.send(PLAYER, "buffering", "playing", time.time())
+            events = [speaker.accept(json.loads(line)) for line in os.read(read, 4096).splitlines()]
+            self.assertEqual(events[-1], None if reconnect else "resume")
+            self.assertEqual(speaker.held, reconnect)
+
     async def test_snapshot_does_not_resume_or_accept_a_group(self):
         import os
         import json

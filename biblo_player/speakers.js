@@ -49,15 +49,47 @@ class Speakers {
       /^\S.* - Biblo GO!$/.test(a.media_title));
   }
 
-  isBibloCast(a) {
+  castPair(a) {
     // A label alone can veto a second room. For controls, exclude queue
     // tracks and announcements that happen to carry a book's title.
-    if (!this.hasBibloLabel(a)) return false;
-    if (a.media_title === "Biblo GO!") return !a.app_id || a.app_id === "C35B0678";
-    return a.app_id === "C35B0678" &&
-      this.origin && typeof a.media_content_id === "string" &&
-      a.media_content_id.startsWith(this.origin + "/source/") &&
-      /^\/source\/[a-f0-9]{32}\//.test(a.media_content_id.slice(this.origin.length));
+    if (!this.hasBibloLabel(a) || a.app_id !== "C35B0678" || !this.origin ||
+        typeof a.media_content_id !== "string" || !a.media_content_id.startsWith(this.origin)) return null;
+    const path = a.media_content_id.slice(this.origin.length);
+    return /^\/source\/[a-f0-9]{32}\/([\w-]+\/[a-f0-9-]+)\.(?:wav|mp3|aac|flac(?:\/index\.m3u8)?)$/.exec(path)?.[1];
+  }
+
+  unchangedPair() {
+    const snapshot = () => JSON.stringify([this.id, this.outputs.get(this.id)?.cast].map(entity => {
+      const s = this.hass?.states?.[entity], a = s?.attributes;
+      return [entity, s?.state, s?.last_changed, a?.media_content_id, a?.source,
+        a?.app_id, a?.app_name, a?.media_title, a?.media_album_name];
+    }));
+    const before = snapshot();
+    return () => snapshot() === before;
+  }
+
+  async verifyIdentity(current = this.unchangedPair()) {
+    const {id:player, hass} = this;
+    const cast = this.outputs.get(player)?.cast;
+    if (!cast || !hass?.callWS || hass.connected === false || hass.connection?.connected === false)
+      throw new Error("changed");
+    const timeout = AbortSignal.timeout(2000);
+    const [ma, receiver] = await Promise.all([player, cast].map(entity_id =>
+      hass.callWS({type:"config/entity_registry/get", entity_id}))).catch(error => {
+        throw new Error(error?.code === "not_found" ? "changed" : "offline");
+      });
+    if (ma?.entity_id !== player || ma.platform !== "music_assistant" || ma.disabled_by ||
+        receiver?.entity_id !== cast || receiver.platform !== "cast" || receiver.disabled_by)
+      throw new Error("changed");
+    const {matched} = await api("speaker", {player, cast, ma_id:ma.unique_id,
+      cast_uuid:receiver.unique_id}, timeout);
+    if (!matched || !this.hass || !current() || this.hass.connection !== hass.connection ||
+        this.hass.connected === false || hass.connection?.connected === false)
+      throw new Error("changed");
+    const state = this.hass.states[cast];
+    const pair = this.castPair(state?.attributes);
+    if (pair && this.isLive(this.hass.states[player]) && !["idle", "off"].includes(state.state) &&
+        pair !== ma.unique_id + "/" + receiver.unique_id) throw new Error("changed");
   }
 
   check(id) {
@@ -88,7 +120,7 @@ class Speakers {
       if (a.is_volume_muted || player.attributes.is_volume_muted) return null;
     } else if (!this.isLive(player) || player.attributes.media_content_id !== source ||
         !["playing", "paused"].includes(player.state) || receiver.state !== player.state ||
-        a.app_id !== "C35B0678" || !this.isBibloCast(a) || !a.media_content_id) return null;
+        !this.castPair(a)) return null;
     // HA hides volume and mute when Cast is off. Read the paired MA player
     // then, but always send volume_set directly to this Nest.
     const volume = receiver.state === "off" ? player.attributes : a;
@@ -119,7 +151,7 @@ class Speakers {
     let pausedAt;
     while (Date.now() < until) {
       const current = this.check(this.id);
-      if (this.isLive(current) && current.state === state && confirmed()) return true;
+      if (this.isLive(current) && current.state === state && await confirmed()) return true;
       // The guard's hold has a 1.5 s budget. An intervening pause
       // shouldn't leave the shelf waiting out the entire load timeout.
       if (staged && this.isLive(current) && current.state === "paused") {
@@ -157,28 +189,31 @@ class Speakers {
     const player = this.check(output);
     const conflict = this.conflict();
     if (conflict) throw new Error(conflict);
-    if (this.isLive(player) && player.state !== "paused") return false;
-    if (["playing", "buffering"].includes(player.state) &&
-        !window.confirm("Erstat det, der spiller på " + this.name + "?")) throw new Error("cancel");
-    const paused = this.isLive(player) && player.state === "paused";
-    const target = paused && this.target(16384); // PLAY
     const cast = this.outputs.get(output).cast;
     const receiver = this.hass.states[cast];
-    if (paused && (player.attributes.media_content_id !== this.source ||
-        (["playing","buffering","paused"].includes(receiver?.state) &&
-          (receiver.state !== "paused" || !this.isBibloCast(receiver.attributes)))))
-      throw new Error("changed");
-    const snapshot = () => [output,cast].map(id => {
-      const s = this.hass?.states?.[id];
-      return [s?.state,s?.last_changed,s?.attributes?.media_content_id,s?.attributes?.source];
-    });
-    const before = snapshot(), start = Date.now();
+    const idle = state => ["idle", "off"].includes(state);
+    if (!receiver || ["unknown", "unavailable"].includes(receiver.state)) throw new Error("changed");
+    const unchanged = this.unchangedPair();
     const {timer: timerId, fast} = this.outputs.get(output);
     const timer = () => timerId ? this.hass.states[timerId] : null;
     const sleep = timer()?.last_updated;
-    const idle = state => ["idle", "off"].includes(state);
+    await this.verifyIdentity(unchanged);
+    if (!current() || this.conflict() || sleep !== timer()?.last_updated)
+      throw new Error("changed");
+    const live = this.isLive(player);
+    const paused = live && player.state === "paused";
+    if (live) {
+      const sameStream = this.castPair(receiver.attributes) &&
+        (paused ? receiver.state === "paused" : ["playing", "buffering"].includes(receiver.state));
+      if (player.attributes.media_content_id !== this.source || !(sameStream || paused && idle(receiver.state)))
+        throw new Error("changed");
+      if (!paused) return false;
+    } else if ((!idle(player.state) || !idle(receiver.state)) &&
+        !window.confirm("Erstat afspilningen på " + this.name + "?")) throw new Error("cancel");
+    const target = paused && this.target(16384); // PLAY
     const stage = !!fast && !document.hidden &&
       idle(player.state) && idle(receiver?.state);
+    const start = Date.now();
     const prepared = prepare && await prepare(!!target, stage);
     const verify = () => {
       if (!current() || output !== this.id) throw new Error("cancel");
@@ -191,14 +226,15 @@ class Speakers {
             !(t?.state === "active" && Date.parse(t.attributes.finishes_at) > Date.now())))
         throw new Error("changed");
     };
+    if (prepare) await this.verifyIdentity(unchanged);
     verify();
-    if (JSON.stringify(snapshot()) !== JSON.stringify(before) ||
-        (target && this.target(16384)?.stream !== target.stream)) throw new Error("changed");
+    if (target && this.target(16384)?.stream !== target.stream) throw new Error("changed");
     if (prepared?.stage !== undefined && (!stage || document.hidden || prepared.native || prepared.reuse ||
         typeof prepared.stage !== "string" || !/^[0-9a-f]{24}$/.test(prepared.stage))) throw new Error("changed");
     if (prepared?.native || prepared?.reuse) {
       if (!target || document.hidden || Date.now() - start > 2000) throw new Error("changed");
       await this.resume(target, () => current() && this.id === output);
+      if (prepared.reuse) await this.verifyIdentity();
       verify();
       // On a switch the previous book is detached and only the explicit
       // ticket can start the selection. We do not own a new MA connection.
@@ -209,11 +245,22 @@ class Speakers {
       entity_id: this.id, media_content_type: "music", media_content_id: this.source,
       ...(prepared?.stage ? {extra:{biblo_start:prepared.stage}} : {}),
     });
-    if (prepare && !await this.waitFor("playing", 15000, () => {
+    // Both players can buffer or briefly pause during the final registry check.
+    const ready = async () => {
       verify();
-      if (this.hass.states[output].attributes.media_content_id !== this.source) throw new Error("changed");
+      const active = this.hass.states[cast];
+      if (active?.state !== "playing" || !this.castPair(active.attributes)) return false;
+      const stream = active.attributes.media_content_id;
+      await this.verifyIdentity(current);
+      verify();
+      const ma = this.hass.states[output], now = this.hass.states[cast];
+      if (ma.state !== "playing" || now?.state !== "playing") return false;
+      if (!this.isLive(ma) || ma.attributes.media_content_id !== this.source ||
+          !this.castPair(now.attributes) || now.attributes.media_content_id !== stream)
+        throw new Error("changed");
       return !target || !!this.target(16384);
-    }, !!prepared?.stage)) {
+    };
+    if (prepare && !await this.waitFor("playing", 15000, ready, !!prepared?.stage)) {
       verify();
       if (prepared?.stage) throw new Error("changed");
       if (!target) await this.stop();
@@ -226,16 +273,17 @@ class Speakers {
     if (this.id === "manual" || !this.id) return;
     const player = this.check(this.id);
     if (!this.isLive(player) || player.state === "paused") return;
+    await this.verifyIdentity();
     // MA's VBAN source rejects media_pause. Only pause the corresponding
     // Cast receiver if both entities still identify this Biblo stream.
     const castId = this.outputs.get(this.id).cast;
     const receiver = () => {
       const cast = this.hass?.states?.[castId];
-      if (!this.isBibloCast(cast?.attributes) ||
+      if (!this.castPair(cast?.attributes) ||
           cast.attributes.group_members?.length > 1) return null;
       return cast.state;
     };
-    if (player.attributes.media_content_id !== this.source ||
+    if (this.conflict() || player.attributes.media_content_id !== this.source ||
         !["playing", "buffering", "paused"].includes(receiver())) throw new Error("pause");
     if (receiver() !== "paused") {
       try {
@@ -251,6 +299,7 @@ class Speakers {
     if (this.id === "manual" || !this.id) return;
     const player = this.check(this.id);
     if (!this.isLive(player)) return;
+    await this.verifyIdentity();
     // MA can still say Biblo while Cast is playing a household announcement.
     // Stop GO! locally, but never send Stop into a receiver takeover.
     const receiver = this.hass.states[this.outputs.get(this.id).cast];
@@ -258,7 +307,7 @@ class Speakers {
     if (player.attributes.media_content_id !== this.source || !receiver ||
         ["unknown", "unavailable"].includes(receiver.state) || this.conflict() ||
         (["playing", "paused", "buffering"].includes(receiver.state) &&
-          !this.isBibloCast(a))) throw new Error("changed");
+          !this.castPair(a))) throw new Error("changed");
     await this.hass.callService("media_player", "media_stop", {entity_id: this.id});
   }
 }

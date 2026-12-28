@@ -31,7 +31,10 @@ class Settings(unittest.TestCase):
         self.assertTrue(runner.setup_mode(config["options"]))
         self.assertTrue(runner.setup_mode({**FIXTURE, "setup": True}))
         self.assertFalse(runner.setup_mode(FIXTURE))
-        self.assertFalse(runner.setup_mode({"users": ["demo"]}))
+        self.assertTrue(runner.setup_mode({"users": ["demo"]}))
+        for field in FIXTURE:
+            with self.subTest(missing=field):
+                self.assertTrue(runner.setup_mode({**FIXTURE, field: None}))
         self.assertNotIn("map", config)
         self.assertIn("home/*", config["backup_exclude"])
         self.assertTrue(config.get("panel_admin", True))

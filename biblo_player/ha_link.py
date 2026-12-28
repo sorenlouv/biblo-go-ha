@@ -227,9 +227,10 @@ class Link:
                     if (message.get("error") or {}).get("code") == "unauthorized":
                         raise AccessDenied
                     if kind == "get_states" and message["success"]:
+                        initial = not self.online
                         self._snapshot(message["result"])
                         if self.reports:
-                            self.reports.snapshot(self.states)
+                            self.reports.snapshot(self.states, initial=initial)
                     future.set_result(message)
         finally:
             if self.online:

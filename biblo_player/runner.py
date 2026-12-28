@@ -78,7 +78,7 @@ def source():
 
 
 def setup_mode(options):
-    return options.get("setup") is True or not any(
+    return options.get("setup") is True or not all(
         options.get(field) for field in ("users", "speakers", "go_host", "source", "ma_origin")
     )
 

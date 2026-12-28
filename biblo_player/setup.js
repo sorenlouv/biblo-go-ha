@@ -63,7 +63,7 @@ async function musicAssistant(hass) {
         ["finish", "abort"].includes(message.data?.type)) completed = message.data;
     if (!pending) return;
     if (!pending.id) {
-      finish(!!message?.homeassistant_addon, unavailable);
+      finish(true, message);
     } else if (message?.message_id === pending.id) {
       const valid = "result" in message && !message.partial;
       finish(valid, valid ? message.result : "Kontrollér administratoradgang og versionen af Music Assistant.");
@@ -91,7 +91,11 @@ async function musicAssistant(hass) {
     return completed;
   }
   try {
-    await wait(null, 15000);
+    const server = await wait(null, 15000);
+    check(server?.homeassistant_addon, unavailable);
+    const [, major, minor] = /^(\d+)\.(\d+)(?:\.|$)/.exec(server.server_version) || [];
+    check(+major > 2 || +major === 2 && +minor >= 11,
+      "Opdatér Music Assistant til version 2.11 eller nyere.");
     check((await call("auth/me")).role === "admin", "Du skal være administrator i Music Assistant.");
     return {call, close:() => socket.close()};
   } catch (error) {
@@ -100,13 +104,14 @@ async function musicAssistant(hass) {
   }
 }
 
-async function existing(call) {
-  const list = await call("config/providers", {provider_domain:provider, include_unavailable:true});
-  if (!list.length) return null;
-  const ours = list.filter(item => item.name === name);
-  check(ours.length === 1 && /^vban_receiver--[a-zA-Z0-9]+$/.test(ours[0].instance_id),
-    "Der findes allerede en VBAN-modtager. Hvis opsætningen blev afbrudt, skal du fjerne den ufuldstændige modtager i Music Assistant og prøve igen. Behold andre modtagere.");
-  return ours[0].instance_id;
+async function matchesReceiver(call, instance_id) {
+  // Only the reconfiguration form includes the saved transport settings.
+  if (!/^vban_receiver--[a-zA-Z0-9]+$/.test(instance_id)) return false;
+  const step = await call("config/providers/reconfigure", {instance_id});
+  if (!step?.flow_id || step.type === "abort" || step.type === "finish") return false;
+  await call("config/flows/abort", {flow_id:step.flow_id});
+  return step.type === "form" && Object.entries(receiver).every(([key, value]) =>
+    step.entries?.some(entry => entry.key === key && (entry.value ?? entry.default_value) === value));
 }
 
 async function createSource(call) {
@@ -122,12 +127,34 @@ async function createSource(call) {
   const instance_id = done.result?.instance_id;
   check(done.type === "finish" && /^vban_receiver--[a-zA-Z0-9]+$/.test(instance_id),
     "Kunne ikke oprette lydkilden. Kontrollér UDP-port 6980 i Music Assistant.");
-  await call("config/providers/save", {provider_domain:provider, instance_id,
-    values:{name, allow_audio_analysis:false}});
   return instance_id;
 }
 
-async function verifySource(call, instance_id) {
+async function ensureSource(call) {
+  const list = await call("config/providers", {provider_domain:provider, include_unavailable:true});
+  const named = list.filter(item => item.name === name);
+  check(named.length <= 1, "Flere VBAN-modtagere hedder Biblo GO! i Music Assistant.");
+  let instance_id = named[0]?.instance_id;
+  if (named.length) {
+    check(await matchesReceiver(call, instance_id),
+      "Kontrollér indstillingerne for Biblo GO! i Music Assistant. Omdøb modtageren, hvis den bruges til andet.");
+  } else {
+    // An interrupted install can leave the receiver created but still unnamed.
+    const unnamed = list.filter(item => !item.name && item.status !== "unavailable");
+    // MA replaces an open reconfiguration form, even for an inspection.
+    if (unnamed.length) {
+      check(window.confirm("Kontrollér unavngivne VBAN-modtagere, og omdøb en matchende modtager til »Biblo GO!«? " +
+        "Det lukker åbne opsætninger for disse modtagere."), "Opsætningen blev afbrudt.");
+    }
+    for (const item of unnamed) {
+      if (!await matchesReceiver(call, item.instance_id)) continue;
+      check(!instance_id, "Flere VBAN-modtagere bruger Biblo. Giv den ønskede navnet Biblo GO! i Music Assistant.");
+      instance_id = item.instance_id;
+    }
+    instance_id ||= await createSource(call);
+    await call("config/providers/save", {provider_domain:provider, instance_id,
+      values:{name, allow_audio_analysis:false}});
+  }
   const uri = instance_id + "://audio_source/main";
   for (let n = 0; n < 30; n++) {
     const source = await call("config/providers/get", {instance_id});
@@ -154,12 +181,13 @@ function matchSpeakers(players, registry, previous) {
     const ma_id = item.player_id;
     const player = entity("music_assistant", ma_id);
     const protocols = item.protocols?.filter(protocol => protocol.domain === "chromecast");
-    if (!player || protocols?.length !== 1 || item.type === "group") continue;
+    if (!player || !["player", "multi_channel"].includes(item.type) || item.available === false ||
+        protocols?.length !== 1 || protocols[0].available === false) continue;
     const cast_uuid = protocols[0].protocol_id;
     const cast = entity("cast", cast_uuid);
     if (!cast || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(cast_uuid)) continue;
     const old = previous.find(row => row.ma_id === ma_id && row.cast_uuid === cast_uuid);
-    const label = old?.label || item.name || player;
+    const label = old?.label || item.name?.replace(/\s+/g, " ").trim().slice(0, 80) || player;
     result.push({...old, label, player, cast, ma_id, cast_uuid});
   }
   return result.filter(pair => result.filter(other => other.cast === pair.cast).length === 1);
@@ -262,24 +290,21 @@ async function setup() {
     }
   }
 
-  let pairs, source, ma;
+  let pairs, ma;
   try {
     ma = await musicAssistant(hass);
     pairs = await discover(hass, ma.call, previous);
-    source = await existing(ma.call);
     await streamOrigin(ma.call);
   } finally {
     ma?.close();
-    if (initial.setup && previous.length && initial.source && initial.ma_origin && initial.go_host) {
+    if (initial.setup && initial.users?.length && previous.length && initial.source && initial.ma_origin && initial.go_host) {
       $("cancel").hidden = false;
       $("cancel").onclick = () => apply(() => ({...initial, setup:false}));
     }
   }
   $("library").value = initial.go_host || "";
   render(pairs, previous);
-  $("details").textContent = (source ? "Bruger lydkilden Biblo GO! i Music Assistant." :
-    "Opretter lydkilden Biblo GO! i Music Assistant.") +
-    (" Adgang gives til " + users.join(", ") + ".");
+  $("details").textContent = "Adgang gives til " + users.join(", ") + ".";
   form.hidden = false;
   status("");
 
@@ -294,21 +319,23 @@ async function setup() {
       const session = await musicAssistant(hass);
       try {
         const {call} = session;
-        const fresh = await discover(hass, call, previous);
-        check(speakers.every(pair => fresh.some(match => match.player === pair.player &&
-          match.cast === pair.cast && match.ma_id === pair.ma_id && match.cast_uuid === pair.cast_uuid)),
-          "Højttalerne er ændret. Åbn appen igen.");
+        const checkSpeakers = async () => {
+          const fresh = await discover(hass, call, previous);
+          check(speakers.every(pair => fresh.some(match => match.player === pair.player &&
+            match.cast === pair.cast && match.ma_id === pair.ma_id && match.cast_uuid === pair.cast_uuid)),
+            "Højttalerne er ændret. Åbn appen igen.");
+        };
+        await checkSpeakers();
         const ma_origin = await streamOrigin(call);
-        check(await existing(call) === source, "Lydkilden er ændret. Åbn appen igen.");
         const options = {users, go_host, speakers, ma_origin, setup:false};
         // Check the complete configuration before creating anything.
-        const candidate = {...options, source:(source || "vban_receiver--Pending") + "://audio_source/main"};
+        const candidate = {...options, source:"vban_receiver--Pending://audio_source/main"};
         const valid = await fetch("validate", {method:"POST",
           headers:{"Content-Type":"application/json"}, body:JSON.stringify(candidate)});
         check(valid.ok && (await valid.json()).valid, "Kontrollér GO!-adressen og højttalerne.");
         status("Klargør lydkilden i Music Assistant…");
-        source ||= await createSource(call);
-        options.source = await verifySource(call, source);
+        options.source = await ensureSource(call);
+        await checkSpeakers();
         return options;
       } finally { session.close(); }
     });

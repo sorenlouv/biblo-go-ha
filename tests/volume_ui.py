@@ -27,7 +27,7 @@ window.hass = document.querySelector("home-assistant").hass = {
     window.requestVolume = fn;
     return () => {window.requestVolume = null;};
   }},
-  callWS:async message => signals.push(message),
+  callWS:async message => message.entity_id ? registry[message.entity_id] : signals.push(message),
   callService:async (...args) => {calls.push(args);}
 };
 </script><iframe name="shelf" style="border:0;width:100vw;height:100vh" src="/remote/"></iframe>
@@ -49,6 +49,10 @@ def start(browser, width, states, source, theme="light", *, playback=None, on_pl
             return route.fulfill(body=PARENT, content_type="text/html")
         if path == "/remote/books":
             return route.fulfill(json={"books": [BOOK]})
+        if path == "/remote/speaker":
+            keys = ("player", "cast", "ma_id", "cast_uuid")
+            return route.fulfill(json={"matched": any(route.request.post_data_json == {k: s[k] for k in keys}
+                                                      for s in OPTIONS["speakers"])})
         if path == "/remote/play" and on_play:
             return route.fulfill(json=on_play(route.request.post_data_json))
         if path == "/remote/status":
@@ -63,6 +67,11 @@ def start(browser, width, states, source, theme="light", *, playback=None, on_pl
 
     page.route("**/*", local)
     page.goto(ORIGIN + PANEL)
+    registry = {}
+    for s in OPTIONS["speakers"]:
+        for field, platform, uid in (("player", "music_assistant", "ma_id"), ("cast", "cast", "cast_uuid")):
+            registry[s[field]] = dict(entity_id=s[field], platform=platform, unique_id=s[uid])
+    page.evaluate("rows => window.registry = rows", registry)
     page.evaluate("states => hass.states = states", states)
     frame = page.frame(name="shelf")
     frame.wait_for_function("!!lastState")
@@ -72,10 +81,12 @@ def start(browser, width, states, source, theme="light", *, playback=None, on_pl
     return page, frame, errors
 
 
-def speakers():
+def speakers(player=MA):
+    pair = next(s for s in OPTIONS["speakers"] if s["player"] == player)
+    url = f"{OPTIONS['ma_origin']}/source/{'a'*32}/{pair['ma_id']}/{pair['cast_uuid']}.wav"
     return {
         AUDIO: dict(state="playing", attributes=dict(app_name="Music Assistant", app_id="C35B0678",
-                    media_title="Biblo GO!", media_content_id="stream", supported_features=4,
+                    media_title="Biblo GO!", media_content_id=url, supported_features=4,
                     volume_level=0.04283, is_volume_muted=False)),
         MA: dict(state="playing", attributes=dict(source="Biblo GO!", media_content_id=SOURCE)),
     }
@@ -115,11 +126,13 @@ def before_play(browser, width, theme):
     y = slider.bounding_box()["y"]
     assert not page.evaluate("calls.length || signals.length || window.requestVolume")
     frame.get_by_role("button", name="Skru ned").tap()
+    page.wait_for_function("calls.length === 1")
     assert level.inner_text() == "21 %"
     page.evaluate("id => hass.states[id].attributes.volume_level = .21", MA)
     pick("Speaker B")
     assert level.inner_text() == "35 %"
     frame.get_by_role("button", name="Skru op").tap()
+    page.wait_for_function("calls.length === 2")
     assert level.inner_text() == "36 %"
     slider.tap(position={"x": slider.bounding_box()["width"] / 2, "y": 20})
     page.wait_for_function("calls.length === 3")
@@ -140,6 +153,7 @@ def before_play(browser, width, theme):
     page.evaluate("id => hass.states[id].attributes.volume_level = .17", MA)
     frame.get_by_text("17 %", exact=True).wait_for()
     slider.press("ArrowRight")
+    page.wait_for_function("calls.length === 4")
     assert page.evaluate("calls[3]") == ["media_player", "volume_set", dict(entity_id=AUDIO, volume_level=.18)]
     assert not requests and not errors
     page.close()
@@ -170,9 +184,11 @@ def quick_start(browser, outcome):
             });
         };
     }""")
+    frame.evaluate("volume.set(20)")
+    page.wait_for_function("!!window.ack")
     frame.evaluate("""() => {
         const bar = document.querySelector('#level');
-        for (const n of [20, 15, 10]) {
+        for (const n of [15, 10]) {
             bar.value = n;
             bar.dispatchEvent(new Event('input'));
         }
@@ -245,11 +261,14 @@ def opening(browser, width, theme):
     frame.locator("#level").tap(force=True)
     frame.locator("#position").tap(force=True)
 
-    # The book can be ready before Cast confirms the selected output.
+    # MA can report playing before Cast has joined. Keep the controls in place.
     page.evaluate("id => hass.states[id].state = 'playing'", MA)
+    page.evaluate("id => hass.states[id].state = 'buffering'", AUDIO)
+    assert frame.locator("#position").is_disabled() and layout() == initial
+    page.evaluate("id => hass.states[id].state = 'playing'", AUDIO)
     frame.locator("#position:enabled").wait_for()
     assert frame.locator("#now span").inner_text() == "På pause"
-    assert frame.locator("#level").is_disabled() and layout() == initial
+    assert layout() == initial
     page.evaluate("Object.values(hass.states).forEach(s => s.state = 'paused')")
     frame.locator("#level:enabled").wait_for()
     assert frame.locator("#volume output").inner_text() == "53 %"
@@ -283,7 +302,9 @@ def smoke(browser, width, theme):
     assert frame.locator("#quieter").bounding_box()["height"] >= 44
     assert frame.locator("#volume").bounding_box()["y"] > frame.locator("#clock").bounding_box()["y"]
     frame.get_by_role("button", name="Skru ned").tap()
+    page.wait_for_function("calls.length === 1")
     frame.get_by_role("button", name="Skru op").tap()
+    page.wait_for_function("calls.length === 2")
     frame.locator("#level").press("ArrowRight")
     page.wait_for_function("calls.length === 3")
     assert frame.locator("#volume output").inner_text() == "5 %"

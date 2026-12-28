@@ -443,13 +443,13 @@ class Shelf:
                 self.paused_point = self.timeline_id, state.get("position"), state.get("duration")
         self.paused_at = self.paused_at or time.monotonic()
 
-    def unchanged_pause(self, page, state):
+    def unchanged_pause(self, page, state, *, check_library=True):
         if (not self.current or not self.matches(page) or not self.paused_point
                 or not state.get("duration") or state["playing"] or self.at_end(state)
                 or self.completed or self.replay_pending or self.cleanup_pause or self.need_pause
                 or self.restore_error or self.save_error or self.sync_error):
             return False
-        if self.mark_key() and (self.editions.get(self.current["id"]) != self.edition or
+        if check_library and self.mark_key() and (self.editions.get(self.current["id"]) != self.edition or
                 not any(b["id"] == self.current["id"] for b in self.cache or [])):
             return False
         timeline_id, pos, duration = self.paused_point

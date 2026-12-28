@@ -710,6 +710,33 @@ class Flow(PlayerFixture):
         self.assertEqual(self.saved(), 610.25)
         self.assertIsNone(self.s.link.player)
 
+    async def test_opening_the_library_does_not_disable_recovery(self):
+        await self.setup_player()
+        self.s.clear_library()
+        with patch.object(recovery, "BACKOFF", (.10,)), patch.object(recovery, "STABLE_PLAYBACK", .025):
+            await self.failure()
+            await until(lambda: not self.r.held)
+        self.assertEqual(len(self.link.calls), 1)
+        self.assertTrue(await self.playing())
+        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+
+    async def test_position_changes_between_pause_and_second_read(self):
+        await self.setup_player()
+        pause = self.s.pause
+
+        async def change_after_save(page):
+            await pause(page)
+            if self.r.held:
+                self.assertEqual(self.saved(), 610.25)
+                await self.move(800)
+
+        with patch.object(self.s, "pause", change_after_save):
+            await self.failure()
+            await until(lambda: not self.r.held)
+        self.assertFalse(self.link.calls)
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(), 610.25)
+
     async def test_timeline_changes_while_waiting(self):
         await self.setup_player()
         with patch.object(recovery, "BACKOFF", (.35,)):

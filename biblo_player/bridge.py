@@ -38,6 +38,8 @@ class SpeakerLink:
         # than a real transition waiting behind it. Never mask that transition.
         if before != "snapshot":
             self.last = stamp
+        else:
+            self.resuming = False
         if state == "away":
             self.bind(None)
             return "detach"

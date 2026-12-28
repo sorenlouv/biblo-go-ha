@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+const {entry, stream, api} = require("./registry");
 
 const script = fs.readFileSync(path.join(__dirname, "../biblo_player/speakers.js"), "utf8");
 const id = "media_player.music_a";
@@ -14,8 +15,9 @@ const options = require("./options.json");
 const config = {origin:options.ma_origin, outputs:options.speakers};
 const source = "vban_receiver--Example://audio_source/main";
 
-function cast(state) {
-  return {state, attributes:{app_name:"Music Assistant", media_title:"Biblo GO!"}};
+function cast(state, room = id) {
+  return {state, attributes:{app_name:"Music Assistant", app_id:"C35B0678",
+    media_title:"Biblo GO!", media_content_id:stream(room)}};
 }
 
 function biblo(state) {
@@ -25,6 +27,7 @@ function biblo(state) {
 function mount({ state = "idle", group = [], allow = false, uri = source } = {}) {
   const calls = [];
   const hass = {
+    callWS:entry,
     states: {[id]: {state, attributes: { group_members: group } }, [castAudio]:cast(state)},
     callService: (...args) => {
       calls.push(args);
@@ -37,6 +40,7 @@ function mount({ state = "idle", group = [], allow = false, uri = source } = {})
     },
   };
   const speakers = vm.runInNewContext(script + "\nnew Speakers()", {
+    api, AbortSignal,
     setTimeout, document:{hidden:false}, window: {parent: {document: {querySelector: () => ({hass})}}, confirm: () => allow},
   });
   speakers.configure(config);
@@ -65,6 +69,98 @@ test("only offers VBAN sources", () => {
     assert.equal(mount({uri}).speakers.available, false);
   }
 });
+test("an idle MA player cannot silently replace a busy Cast receiver", async () => {
+  for (const state of ["playing","paused","buffering"]) {
+    const {calls, speakers, hass} = mount();
+    hass.states[castAudio] = {state, attributes:{app_name:"Other"}};
+    await assert.rejects(speakers.connect(assert.fail), /cancel/);
+    assert.deepEqual(calls, []);
+  }
+});
+test("a Biblo label cannot authorize a different source, app or stream owner", async () => {
+  for (const change of [
+    states => {states[id].attributes.media_content_id = "other";},
+    states => {states[castAudio].attributes.app_name = "Other";},
+    states => {states[castAudio].attributes.media_content_id = stream(mini);},
+    states => {states[castAudio].state = "idle";},
+  ]) {
+    const {calls, speakers, hass} = mount({state:"playing", allow:true});
+    hass.states[id] = biblo("playing");
+    change(hass.states);
+    await assert.rejects(speakers.connect(assert.fail), /changed/);
+    assert.deepEqual(calls, []);
+  }
+});
+test("reassigned entities block transport controls, including a change during prepare", async () => {
+  for (const entity of [id, castAudio]) {
+    const {calls, speakers, hass} = mount();
+    await assert.rejects(speakers.connect(async () => {
+      hass.callWS = msg => msg.entity_id === entity ? {...entry(msg), unique_id:"replacement"} : entry(msg);
+    }), /changed/);
+    hass.states[id] = biblo("playing");
+    hass.states[castAudio] = cast("playing");
+    await assert.rejects(speakers.connect(assert.fail), /changed/);
+    await assert.rejects(speakers.pause(), /changed/);
+    await assert.rejects(speakers.stop(), /changed/);
+    assert.deepEqual(calls, []);
+  }
+});
+test("the final check tolerates buffering and staged pauses, but never a takeover", async () => {
+  for (const transition of ["buffering", "paused", "takeover"]) {
+    const {speakers, hass} = mount();
+    hass.callService = async () => {
+      hass.states[id] = biblo("playing");
+      hass.states[castAudio] = cast("playing");
+      hass.callWS = msg => {
+        hass.callWS = entry;
+        if (transition === "takeover") hass.states[castAudio].attributes.app_name = "Other";
+        else {
+          hass.states[castAudio].state = transition;
+          if (transition === "paused") hass.states[id].state = "paused";
+          setTimeout(() => hass.states[castAudio].state = hass.states[id].state = "playing", 25);
+        }
+        return entry(msg);
+      };
+    };
+    const start = speakers.connect(async () => ({ticket:"book",
+      stage:transition === "paused" ? "a".repeat(24) : undefined}));
+    if (transition === "takeover") await assert.rejects(start, /changed/);
+    else {
+      assert.equal(await start, true);
+      assert.equal(hass.states[castAudio].state, "playing");
+    }
+  }
+});
+
+test("a missing registry entry blocks playback but an idle speaker needs no command", async () => {
+  const {calls, speakers, hass} = mount();
+  hass.callWS = async () => { throw {code:"not_found"}; };
+  await speakers.stop();
+  await speakers.pause();
+  await assert.rejects(speakers.connect(assert.fail), /changed/);
+  assert.deepEqual(calls, []);
+});
+
+test("pause and stop cannot follow a new session during an identity check", async () => {
+  for (const action of ["pause", "stop"]) {
+    const {calls, speakers, hass} = mount({state:"playing"});
+    hass.states[id] = biblo("playing");
+    hass.callWS = msg => {
+      hass.states[castAudio].attributes.media_content_id = stream(id, "b".repeat(32));
+      return entry(msg);
+    };
+    await assert.rejects(speakers[action](), /changed/);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test("a matching Cast stream may rebuffer during a book switch", async () => {
+  const {calls, speakers, hass} = mount({state:"buffering"});
+  hass.states[id] = biblo("playing");
+  assert.equal(await speakers.connect(assert.fail), false);
+  assert.deepEqual(calls, []);
+});
+
 test("resuming a book on an already connected speaker doesn't recast", async () => {
   const {calls, speakers, hass} = mount({state:"playing"});
   hass.states[id] = biblo("playing");
@@ -114,7 +210,7 @@ test("Mini pauses through native Cast, then resumes through MA without toggling 
   speakers.id = mini;
   assert.equal(speakers.name, "Speaker B");
   hass.states[mini] = biblo("playing");
-  hass.states[castMini] = cast("playing");
+  hass.states[castMini] = cast("playing", mini);
   await speakers.pause();
   await speakers.pause();
   await speakers.connect();
@@ -184,8 +280,8 @@ function pausedPair(room = id) {
   speakers.id = room;
   const receiver = speakers.outputs.get(room).cast;
   hass.states[room] = biblo("paused");
-  hass.states[receiver] = cast("paused");
-  Object.assign(hass.states[receiver].attributes, {media_content_id:"same", app_id:"C35B0678",
+  hass.states[receiver] = cast("paused", room);
+  Object.assign(hass.states[receiver].attributes, {
     supported_features:16384, is_volume_muted:false, volume_level:0.1});
   hass.states["timer.example"] = {state:"idle"};
   return {calls, speakers, hass, receiver};
@@ -193,13 +289,13 @@ function pausedPair(room = id) {
 
 const named = {
   media_title:"En fortælling - Biblo GO!", media_album_name:"Biblo GO!",
-  media_content_id:"http://192.0.2.10:8097/source/" + "a".repeat(32) + "/player/device.wav",
+  media_content_id:stream(),
 };
 
 test("the selected book on either speaker retains native Play, Pause, Stop and volume", async () => {
   for (const room of [id,mini]) {
     const {calls,speakers,hass,receiver} = pausedPair(room);
-    Object.assign(hass.states[receiver].attributes, named, {supported_features:16388});
+    Object.assign(hass.states[receiver].attributes, named, {media_content_id:stream(room), supported_features:16388});
     assert.equal(speakers.target(4).cast, receiver);
     const original = hass.callService;
     hass.callService = async (...args) => {
@@ -302,7 +398,7 @@ test("only an idle Speaker A pair can tag one fresh MA load", async () => {
     [id, "idle", "off", true], [id, "off", "idle", true], [id, "idle", "paused", false],
     [id, "paused", "off", false], [mini, "idle", "off", false],
   ]) {
-    const {calls, speakers, hass} = mount();
+    const {calls, speakers, hass} = mount({allow:true});
     speakers.id = room;
     const castId = speakers.outputs.get(room).cast;
     hass.states[room] = {state:ma, attributes:{}};
@@ -315,6 +411,7 @@ test("only an idle Speaker A pair can tag one fresh MA load", async () => {
       assert.equal(args.media_content_id, source);
       assert.equal(args.extra?.biblo_start, expected ? key : undefined);
       hass.states[room] = biblo("playing");
+      hass.states[castId] = cast("playing", room);
     };
     assert.equal(await speakers.connect(async (resume, stage) => {
       assert.equal(resume, false);

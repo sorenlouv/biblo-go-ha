@@ -280,6 +280,43 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
         await until(lambda: "committed" in self.received)
         self.assertEqual([x[0] for x in self.link.calls], [NEST])
 
+    async def test_cast_rejoin_rebinds_only_the_same_playing_session(self):
+        self.g.report(MINI, "disconnected", "", ())
+        self.assertIsNone(self.g.verified)
+        self.assertIsNone(self.g.session.active_since)
+        self.g.report(MINI, "playing", self.link.url, (2, 1))
+        self.assertEqual(self.g.session.original, (self.link.url, (2, 1)))
+        self.assertEqual(self.g.verified, (KEY, MINI, self.g.session.original))
+        self.assertFalse(self.link.calls or self.received)
+        self.g.report(MINI, "error", self.link.url, (2, 1))
+        self.assertIn("error", self.received)
+        self.g.report(MINI, "disconnected", "", ())
+        self.assertIsNone(self.g.session)
+
+    async def test_rejoin_waits_for_both_playing_reports_after_buffering(self):
+        self.g.report(MINI, "disconnected", "", ())
+        self.g.report(MINI, "buffering", self.link.url, (2, 1))
+        self.link.state("buffering")
+        self.g.report(MINI, "playing", self.link.url, (2, 1))
+        self.assertIsNone(self.g.verified)
+        self.link.state("playing")
+        self.assertEqual(self.g.verified, (KEY, MINI, (self.link.url, (2, 1))))
+        self.assertFalse(self.link.calls or self.received)
+
+    async def test_cast_disconnect_never_preserves_an_intervention_or_old_error(self):
+        for change in ("other", "pause", "error", "away"):
+            self.init()
+            self.g.report(MINI, "disconnected", "", ())
+            if change == "pause":
+                self.link.state("paused")
+            elif change == "other":
+                self.g.report(MINI, "playing", self.link.url, (2, 2))
+            else:
+                self.g.report(MINI, change, self.link.url, self.link.sid)
+            self.assertIsNone(self.g.session)
+            self.assertFalse(self.link.calls)
+            self.assertNotIn("error", self.received)
+
     async def test_unmatched_and_old_errors(self):
         for url, sid in ((self.link.url, (2,1)), (source(token="b"),(1,1)), ("",())):
             self.init()

@@ -57,6 +57,7 @@ class Session:
     fresh_cast: tuple = ()
     playing_since: float | None = None
     active_since: float | None = None
+    rejoining: bool = False
     calls: int = 0
     sent: bool = False
     own: bool = False
@@ -476,7 +477,7 @@ class Guard:
         if not s or player != s.player:
             return
         if state == "error" and s.phase == "armed":
-            if (time.monotonic() - s.timer_changed < MAX_SKEW
+            if (s.rejoining or time.monotonic() - s.timer_changed < MAX_SKEW
                     or not s.original or (url, session) != s.original or url in self.consumed
                     or s.idle_at and time.monotonic() - s.idle_at > MAX_SKEW):
                 self.cancel("unmatched error")
@@ -547,6 +548,22 @@ class Guard:
             elif raw in ("error", "paused") or snap and "paused" in snap[:2]:
                 self.cancel("inactive player")
             return
+        if raw == "disconnected" or s.rejoining:
+            # Either view may buffer first. Only the same stream playing
+            # on both sides can restore observation after a channel change.
+            s.active_since = None
+            allowed = ("playing", "buffering")
+            same_ha = snap and snap[2] == s.original[0] and all(st in allowed for st in snap[:2])
+            same_cast = raw in allowed and url == s.original[0] and sid[1:] == s.original[1][1:]
+            if (s.phase != "armed" or s.idle_at or not same_ha
+                    or (raw != "disconnected" and not same_cast)):
+                self.cancel("Cast session changed")
+                return
+            s.rejoining = raw != "playing" or snap[:2] != ("playing", "playing")
+            if s.rejoining:
+                return
+            s.original = url, sid
+            self.verified = s.key, s.player, s.original
         if not snap or raw in ("paused", "away", "idle") or not all(
                 st in ("idle", "playing", "buffering") for st in snap[:2]):
             self.cancel("source or speaker changed")

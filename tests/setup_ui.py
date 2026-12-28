@@ -47,6 +47,12 @@ class SetupUI(unittest.TestCase):
         self.requests = []
         self.errors = []
         self.receivers = []
+        self.version = "2.11.3"
+        self.transport = RECEIVER
+        self.defaults = {}
+        self.disconnect = self.replace = False
+        self.cast_available = True
+        self.player_type = "player"
         self.progress = False
         self.completion_event = False
         self.fields = list(RECEIVER)
@@ -75,21 +81,35 @@ class SetupUI(unittest.TestCase):
 
     def on_socket(self, ws):
         assert ws.url == "wss://local.invalid" + MA
-        ws.send(json.dumps(dict(homeassistant_addon=True)))
+        ws.send(json.dumps(dict(homeassistant_addon=True, server_version=self.version)))
         def respond(message):
             msg = json.loads(message)
             command, args = msg["command"], msg["args"]
             self.requests.append((command, args))
             if command in ("config/providers/setup", "config/flows/submit", "config/providers/save", "config/flows/abort"):
                 self.writes.append(command)
+            if command == "config/flows/submit" and self.disconnect:
+                self.disconnect = False
+                self.receivers = [{"name":None, "instance_id":INSTANCE}]
+                ws.close(code=1011)
+                return
+            if command == "config/providers/save" and self.replace:
+                self.cast = EXAMPLE["speakers"][1]["cast_uuid"]
+            if command == "config/providers/reconfigure" and args["instance_id"] == "vban_receiver--Broken":
+                ws.send(json.dumps({"message_id":msg["message_id"], "result":{"type":"abort"}}))
+                return
             done = {"type":"finish", "flow_id":"test", "result":{"instance_id":INSTANCE}}
             working = {"type":"progress", "step_id":"working", "flow_id":"test"}
             responses = {
                 "auth/me":{"role":"admin"},
-                "players/all":[{"player_id":PAIR["ma_id"], "name":"Højttaler",
-                                "protocols":[{"domain":"chromecast", "protocol_id":self.cast}]}],
+                "players/all":[{"player_id":PAIR["ma_id"], "name":"Højttaler", "type":self.player_type,
+                                "protocols":[{"domain":"chromecast", "protocol_id":self.cast,
+                                              "available":self.cast_available}]}],
                 "streams/info":{"base_url":EXAMPLE["ma_origin"]},
                 "config/providers":self.receivers,
+                "config/providers/reconfigure":{"type":"form", "flow_id":"inspect",
+                    "entries":[{"key":k, "value":v, "default_value":self.defaults.get(k)}
+                               for k,v in self.transport.items()]},
                 "config/providers/setup":{"type":"form", "step_id":"user", "flow_id":"test",
                                           "entries":[{"key": k} for k in self.fields]},
                 "config/flows/submit":working if self.progress else done,
@@ -177,7 +197,8 @@ class SetupUI(unittest.TestCase):
         expect(self.ui.get_by_role("checkbox")).to_be_checked()
         self.submit()
         expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=6000)
-        self.assertEqual(self.writes, ["options","restart"])
+        self.assertEqual(self.writes, ["config/flows/abort","options","restart"])
+        self.assertIn(("config/flows/abort", {"flow_id":"inspect"}), self.requests)
         self.assertEqual(self.options["users"], ["demo","second"])
         self.assertEqual(self.options["speakers"], [PAIR])
 
@@ -214,7 +235,7 @@ class SetupUI(unittest.TestCase):
         self.submit()
         expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=6000)
         self.assertEqual(self.options["speakers"], [PAIR])
-        self.assertEqual(self.writes, ["options","restart"])
+        self.assertEqual(self.writes, ["config/flows/abort","options","restart"])
 
     def test_cancel_even_when_discovery_failed(self):
         self.options = {**EXAMPLE, "setup":True}
@@ -250,12 +271,99 @@ class SetupUI(unittest.TestCase):
         self.assertFalse(self.writes)
 
     def test_other_receiver_untouched(self):
-        self.receivers = [{"name":"Other"}]
+        self.receivers = [{"name":"Other", "instance_id":"vban_receiver--Other"}]
         self.open()
-        expect(self.ui.locator("#status")).to_contain_text("allerede")
-        expect(self.ui.locator("#status")).to_contain_text("ufuldstændige")
+        self.fill()
+        self.submit()
+        expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=6000)
+        self.assertNotIn("config/providers/reconfigure", dict(self.requests))
+        self.assertEqual(dict(self.requests)["config/providers/save"]["instance_id"], INSTANCE)
+
+    def test_unavailable_or_broken_unnamed_receiver_does_not_block_setup(self):
+        self.receivers = [{"name":None, "instance_id":"vban_receiver--Unknown", "status":"unavailable"},
+                          {"name":None, "instance_id":"vban_receiver--Broken"}]
+        self.open()
+        self.page.once("dialog", lambda dialog: dialog.accept())
+        self.fill()
+        self.submit()
+        expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=6000)
+        self.assertEqual(dict(self.requests)["config/providers/save"]["instance_id"], INSTANCE)
+        self.assertNotIn(("config/providers/reconfigure", {"instance_id":"vban_receiver--Unknown"}), self.requests)
+
+    def test_migrated_receiver_can_omit_values_equal_to_the_default(self):
+        self.receivers = [{"name":"Biblo GO!", "instance_id":INSTANCE}]
+        self.defaults = {**RECEIVER, "bind_ip":"0.0.0.0", "vban_stream_name":"Network AUX"}
+        self.transport = {k: v if v != self.defaults[k] else None for k, v in RECEIVER.items()}
+        self.open()
+        self.fill()
+        self.submit()
+        expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=6000)
+        self.assertEqual(self.writes, ["config/flows/abort","options","restart"])
+
+    def test_cannot_cancel_back_to_incomplete_settings(self):
+        self.options = {**EXAMPLE, "setup":True, "users":[]}
+        self.open()
+        expect(self.ui.locator("#save")).to_be_visible()
         expect(self.ui.locator("#cancel")).to_be_hidden()
+
+    def test_interrupted_setup_can_finish_without_creating_a_second_receiver(self):
+        self.disconnect = True
+        self.open()
+        self.fill()
+        self.submit()
+        expect(self.ui.locator("#status")).to_contain_text("Åbn Music Assistant")
+        self.page.reload()
+        self.page.once("dialog", lambda dialog: dialog.accept())
+        self.fill()
+        self.submit()
+        expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=6000)
+        self.assertEqual(self.writes, ["config/providers/setup", "config/flows/submit",
+                         "config/flows/abort", "config/providers/save", "options", "restart"])
+
+    def test_refuse_wrong_port_and_do_not_rename_without_confirmation(self):
+        self.transport = {**RECEIVER, "bind_port":6999}
+        self.receivers = [{"name":"Biblo GO!", "instance_id":INSTANCE}]
+        self.open()
+        self.fill()
+        self.submit()
+        expect(self.ui.locator("#status")).to_contain_text("Kontrollér indstillingerne")
+        self.transport = RECEIVER
+        self.receivers[0]["name"] = None
+        self.page.once("dialog", lambda dialog: dialog.dismiss())
+        self.submit()
+        expect(self.ui.locator("#status")).to_contain_text("afbrudt")
+        self.assertEqual(self.writes, ["config/flows/abort"])
+        self.assertEqual([cmd for cmd, _ in self.requests].count("config/providers/reconfigure"), 1)
+
+    def test_old_music_assistant_reports_version_before_speaker_discovery(self):
+        self.version = "2.10.16"
+        self.open()
+        expect(self.ui.locator("#status")).to_contain_text("2.11")
+        self.assertFalse(self.requests)
+
+    def test_stereo_pair_remains_selected_but_groups_are_excluded(self):
+        self.player_type = "multi_channel"
+        self.options = {**EXAMPLE, "setup":True, "speakers":[PAIR]}
+        self.open()
+        expect(self.ui.get_by_role("checkbox")).to_be_checked()
+        self.player_type = "group"
+        self.page.reload()
+        expect(self.ui.locator("#status")).to_contain_text("Ingen fælles")
         self.assertFalse(self.writes)
+
+    def test_detached_cast_protocol_is_not_selectable(self):
+        self.cast_available = False
+        self.open()
+        expect(self.ui.locator("#status")).to_contain_text("Ingen fælles")
+        self.assertFalse(self.writes)
+
+    def test_speaker_replaced_during_setup(self):
+        self.replace = True
+        self.open()
+        self.fill()
+        self.submit()
+        expect(self.ui.locator("#status")).to_contain_text("Højttalerne er ændret")
+        self.assertNotIn("options", self.writes)
 
     def test_no_wildcard_defaults_or_untrusted_url(self):
         self.open()

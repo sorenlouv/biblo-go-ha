@@ -216,7 +216,7 @@ def change_room(browser):
             entity_id=new, media_content_type="music", media_content_id=SOURCE)]
         assert requests == [("stop", old), ("prepare", new)]
         page.evaluate("v => Object.assign(hass.states, v)",
-                      {new:speakers()[MA], (native if new == mini else AUDIO):speakers()[AUDIO]})
+                      {new:speakers()[MA], (native if new == mini else AUDIO):speakers(new)[AUDIO]})
         frame.locator("#toggle[aria-label=Pause]:enabled").wait_for()
         assert requests[-1] == ("resume", new)
         assert not errors and page.evaluate("calls.length") == 2

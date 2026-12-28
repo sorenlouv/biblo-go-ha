@@ -5,6 +5,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 const crypto = require("node:crypto");
+const {entry, stream, api} = require("./registry");
 const code = ["speakers", "volume"].map(file =>
   fs.readFileSync(path.join(__dirname, "../biblo_player/" + file + ".js"), "utf8")).join("\n");
 const audio = "media_player.cast_a", mini = "media_player.cast_b";
@@ -20,10 +21,10 @@ async function mount(android = true) {
   const states = {
     [living]:{state:"playing", attributes:{source:"Biblo GO!", media_content_id:source}},
     [audio]:{state:"playing", attributes:{app_name:"Music Assistant", app_id:"C35B0678",
-      media_title:"Biblo GO!", media_content_id:"stream", volume_level:0.04283, is_volume_muted:false, supported_features:4}},
+      media_title:"Biblo GO!", media_content_id:stream(), volume_level:0.04283, is_volume_muted:false, supported_features:4}},
   };
   const hass = {
-    states, user:{id:"owner"}, callWS:async message => events.push(message.event_data),
+    states, user:{id:"owner"}, callWS:async message => message.entity_id ? entry(message) : events.push(message.event_data),
     callService:async (...args) => { calls.push(JSON.parse(JSON.stringify(args))); },
     connection:{connected:true, subscribeEvents:async (fn, name) => {
       assert.equal(name, "biblo_volume_request");
@@ -42,7 +43,7 @@ async function mount(android = true) {
     const v = new Volume(speakers, () => env.active, level => env.level = level, () => env.failed = true);
     ({v, speakers})`, {
     navigator:{userAgent:android ? "Android Home Assistant/2026.12" : "Android Chrome"},
-    window,document,crypto,env,config,clearTimeout:key => timers.delete(key),
+    window,document,crypto,env,config,api,AbortSignal,clearTimeout:key => timers.delete(key),
     setTimeout:fn => {timers.set(fn, fn); return fn;},
   });
   const button = (change, opts={}) => subscriptions.at(-1)({
@@ -84,6 +85,14 @@ test("one-point steps and absolute Android volume share one verified Cast target
   assert.equal(env.level,0);
 });
 
+test("a reassigned receiver cannot get volume commands", async () => {
+  const {v, hass, calls, env} = await mount(false);
+  hass.callWS = msg => msg.entity_id === audio ? entry({entity_id:mini}) : entry(msg);
+  v.step(-1); await tick();
+  assert.ok(env.failed);
+  assert.deepEqual(calls, []);
+});
+
 test("ordinary browser controls work without an Android session, following external volume", async () => {
   const {v,env,states,events,calls,subscriptions} = await mount(false);
   assert.deepEqual(subscriptions,[]);
@@ -91,7 +100,7 @@ test("ordinary browser controls work without an Android session, following exter
   states[audio].attributes.volume_level = 0.13;
   v.refresh();
   assert.equal(env.level,13);
-  v.step(-1);
+  v.step(-1); await tick();
   assert.equal(calls[0][2].volume_level,0.12);
 });
 
@@ -157,13 +166,24 @@ test("idle volume requires a usable solo pair and never overrides active media",
   }
 });
 
+function duringNextSend(hass, command) {
+  const send = hass.callService;
+  hass.callService = (...args) => {
+    hass.callService = send;
+    const sent = send(...args);
+    command();
+    return sent;
+  };
+}
+
 test("queued idle input cannot cross rooms or follow a new stream", async () => {
   for (const switchRoom of [true,false]) {
     const m = await mount();
     const {v,states,speakers,events,calls,timers} = m;
     const playing = {...states};
     idle(m);
-    v.set(19); v.set(18); await tick();
+    duringNextSend(m.hass, () => v.set(18));
+    v.set(19); await tick();
     const delayed = [...timers.values()][0];
     if (switchRoom) {
       states[room] = states[living];
@@ -181,7 +201,7 @@ test("queued idle input cannot cross rooms or follow a new stream", async () => 
 test("the book title changes in place without a new Android view or private event fields", async () => {
   const {v,states,button,calls,events} = await mount();
   const a = states[audio].attributes;
-  a.media_content_id = "http://192.0.2.10:8097/source/" + "a".repeat(32) + "/player/device.wav";
+  a.media_content_id = stream();
   v.refresh(); await tick();
   const session = v.session;
   Object.assign(a,{media_title:"Børnebog - Biblo GO!", media_album_name:"Biblo GO!"});
@@ -230,7 +250,7 @@ test("once invalid, neither touch nor delayed Android commands can change volume
 test("a new Cast session gets a new view, even on the same receiver", async () => {
   const {v,states,events,button,calls} = await mount();
   const first = events[0];
-  states[audio].attributes.media_content_id = "new";
+  states[audio].attributes.media_content_id = stream(living, "b".repeat(32));
   v.refresh(); await tick();
   assert.equal(events[1].active,false);
   assert.notEqual(events.at(-1).view,first.view);
@@ -238,25 +258,26 @@ test("a new Cast session gets a new view, even on the same receiver", async () =
   assert.equal(calls.length,0);
   states[room] = states[living]; delete states[living];
   states[mini] = states[audio]; delete states[audio];
+  states[mini].attributes.media_content_id = stream(room);
   states[room].state = states[mini].state = "paused";
   v.speakers.id = room;
   v.refresh(); await tick();
-  button("down");
+  button("down"); await tick();
   assert.deepEqual(calls[0][2],{entity_id:mini,volume_level:0.03});
 });
 
 test("rapid input coalesces, drops stale work and never moves to a new stream", async () => {
-  const {v,states,button,calls,timers} = await mount();
+  const {v,states,button,calls,timers,hass} = await mount();
   button("up"); button("up"); button("up");
   await tick();
   assert.equal(calls.length,1);
-  assert.equal(timers.size,1);
-  await [...timers.values()][0]();
-  assert.equal(calls[1][2].volume_level,0.07);
-  v.set(11); v.set(13); await tick();
+  assert.equal(timers.size,0);
+  assert.equal(calls[0][2].volume_level,0.07);
+  duringNextSend(hass, () => v.set(13));
+  v.set(11); await tick();
   states[audio].attributes.media_content_id = "replaced";
   await [...timers.values()].at(-1)();
-  assert.equal(calls.length,3);
+  assert.equal(calls.length,2);
   assert.equal(v.session,null);
 });
 
@@ -290,8 +311,9 @@ test("foreground renewal stops on exit, and a delayed press cannot target a reop
 });
 
 test("if an earlier call stalls, a queued press expires", async () => {
-  const {v,calls,timers} = await mount();
-  v.step(-1); v.step(-1);
+  const {v,calls,timers,hass} = await mount();
+  duringNextSend(hass, () => v.step(-1));
+  v.step(-1);
   await tick();
   v.session.pending = Date.now() - 1500;
   await [...timers.values()][0]();
@@ -302,6 +324,6 @@ test("if an earlier call stalls, a queued press expires", async () => {
 test("a step sees an external adjustment even before the next screen refresh", async () => {
   const {v,states,calls} = await mount();
   states[audio].attributes.volume_level = 0.02;
-  v.step(-1);
+  v.step(-1); await tick();
   assert.equal(calls[0][2].volume_level,0.01);
 });
