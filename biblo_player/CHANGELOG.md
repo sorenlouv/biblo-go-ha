@@ -1,5 +1,7 @@
-## 1.2.0
+## 1.2.1
 
-- Vælg en højttaler i Biblo GO! for at starte afspilning.
-- Bogmærker gælder den lånte udgave.
-- Stop afbryder også indlæsningen af en lydbog.
+- Historien fortsætter af sig selv, når højttaleren kort har været væk fra netværket.
+- Stop, mens højttaleren forbinder, afslutter også den afspilning, der når at starte.
+- Stop, mens en bog åbner, låser ikke længere afspilleren med "Kunne ikke gendanne position".
+- Sovetimeren fortsætter, når en anden bog vælges.
+- En afvist handling slår ikke længere overvågningen af afspilningen fra.
