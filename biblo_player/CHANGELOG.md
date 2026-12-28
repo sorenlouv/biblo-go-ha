@@ -1,4 +1,4 @@
-## 1.2.1
+## 1.2.2
 
 - Historien fortsætter af sig selv, når højttaleren kort har været væk fra netværket.
 - Stop, mens højttaleren forbinder, afslutter også den afspilning, der når at starte.
