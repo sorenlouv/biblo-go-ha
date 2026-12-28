@@ -14,7 +14,7 @@ import time
 
 from settings import FAST, LABELS, NATIVE, PLAYERS, SOURCE, TARGETS, TIMERS
 from cast_start import Startup
-from channel import READY_TIMEOUT, RECOVERY_TIMEOUT, STALL_SECONDS
+from channel import OUTAGE_LIMIT, READY_TIMEOUT, RECOVERY_TIMEOUT, STALL_SECONDS
 from cast_watch import SUFFIX, biblo_title, valid_url
 
 ACTIVE = {"playing", "buffering", "paused"}
@@ -24,6 +24,11 @@ BACKOFF = (2, 4)
 # The fast output has reported PLAYING for up to 955 ms before buffering again for
 # seven seconds. Keep the book paused until that startup burst has passed.
 STABLE_PLAYBACK = 1.5
+# A returning speaker shows its old stream playing for a few seconds before it
+# fails. Its receiver app closes about ten seconds after going idle.
+QUIET = 1
+# What our own Cast connection may show for the stream an outage ended.
+GONE = ("away", "idle", "error")
 BUDGET = 3
 WINDOW = 600
 SESSION_LIMIT = 5
@@ -62,6 +67,8 @@ class Session:
     sent: bool = False
     own: bool = False
     stalled: bool = False
+    outage: bool = False
+    lost: float = 0
     task: asyncio.Task | None = None
     expiry: asyncio.TimerHandle | None = None
     signals: asyncio.Queue = field(default_factory=asyncio.Queue)
@@ -120,6 +127,9 @@ class Guard:
             s.task.cancel()
         if s.phase != "armed" or reason == "unverified start":
             print("GO! recovery cancelled:", reason)
+        elif s.original and reason not in ("new session", "player intervention"):
+            # Without this line a story that stopped by itself leaves no trace.
+            print("GO! recovery disarmed:", reason)
         self.send("cancel", s.key)
 
     def expire(self, s):
@@ -545,6 +555,13 @@ class Guard:
             elif raw in ("error", "paused") or snap and "paused" in snap[:2]:
                 self.cancel("inactive player")
             return
+        if s.outage and not s.sent:
+            # Both entities come and go while the speaker rejoins the network.
+            # Only returned(), an explicit veto or a deadline ends this wait.
+            return
+        if s.phase == "armed" and self.unreachable(s.player):
+            self.lose(s)
+            return
         if raw == "disconnected" or s.rejoining:
             # Either view may buffer first. Only the same stream playing
             # on both sides can restore observation after a channel change.
@@ -552,6 +569,13 @@ class Guard:
             allowed = ("playing", "buffering")
             same_ha = snap and snap[2] == s.original[0] and all(st in allowed for st in snap[:2])
             same_cast = raw in allowed and url == s.original[0] and sid[1:] == s.original[1][1:]
+            if (s.phase == "armed" and raw == "disconnected" and not same_ha and snap
+                    and snap[2] == s.original[0] and "idle" in snap[:2]
+                    and all(st in ("idle", *allowed) for st in snap[:2])):
+                # A speaker leaving the network goes idle just before HA loses it.
+                # Idle alone grants nothing: the book side cancels within two seconds.
+                s.idle_at = s.idle_at or time.monotonic()
+                return
             if (s.phase != "armed" or s.idle_at or not same_ha
                     or (raw != "disconnected" and not same_cast)):
                 self.cancel("Cast session changed")
@@ -561,7 +585,10 @@ class Guard:
                 return
             s.original = url, sid
             self.verified = s.key, s.player, s.original
-        if not snap or raw in ("paused", "away", "idle") or not all(
+        # After an outage our new Cast connection shows no Biblo session
+        # until the replacement loads. The error path keeps the failed one.
+        stale = s.outage and raw in GONE and not s.fresh_cast
+        if not snap or (raw in ("paused", "away", "idle") and not stale) or not all(
                 st in ("idle", "playing", "buffering") for st in snap[:2]):
             self.cancel("source or speaker changed")
             return
@@ -599,7 +626,9 @@ class Guard:
                     self.cancel("conflicting stream")
                     return
                 s.fresh = candidate
-        if url == s.original[0]:
+        if stale:
+            pass
+        elif url == s.original[0]:
             if raw != "error" or sid != s.original[1] or s.fresh_cast:
                 self.cancel("stale receiver")
                 return
@@ -654,8 +683,55 @@ class Guard:
             self.verify(s)
 
     def idle(self, s):
-        return (self.snapshot(s.player) == ("idle", "idle", s.original[0], s.volume)
-                and self.cast.get(s.player) == ("error", *s.original))
+        if self.snapshot(s.player) != ("idle", "idle", s.original[0], s.volume):
+            return False
+        return self.quiet(s) if s.outage else self.cast.get(s.player) == ("error", *s.original)
+
+    def unreachable(self, player):
+        return any(self.states.get(entity, {}).get("state") == "unavailable"
+                   for entity in (player, NATIVE[player]))
+
+    def lose(self, s):
+        # HA lost the speaker itself, as when a Nest rejoins the Wi-Fi. Nobody
+        # chose to stop. Hold the book, and reconnect only if the same speaker
+        # returns idle on the stream it lost. Never trust that stream again.
+        now = time.monotonic()
+        if (now - s.timer_changed < MAX_SKEW or s.idle_at and now - s.idle_at > MAX_SKEW
+                or s.original[0] in self.consumed):
+            self.cancel("speaker unavailable")
+            return
+        self.consumed.append(s.original[0])
+        s.outage, s.lost, s.rejoining = True, now, False
+        s.phase = "holding"
+        s.task = asyncio.create_task(self.recover(s))
+        print("GO! lost", LABELS[s.player] + ". Holding the story.")
+        self.send("outage", s.key)
+
+    def quiet(self, s):
+        # Our own Cast connection must be back, or the new stream could never
+        # be confirmed. Another app, a group or a mute leaves the book paused.
+        snap = self.snapshot(s.player)
+        device = self.devices.get(s.player)
+        return bool(snap and snap[:3] == ("idle", "idle", s.original[0])
+                    and device and device.connection and not device.closed
+                    and self.cast.get(s.player, ("",))[0] in GONE)
+
+    async def returned(self, s):
+        until, since = s.lost + OUTAGE_LIMIT, None
+        while True:
+            self.verify(s)
+            now = time.monotonic()
+            since = (since or now) if self.quiet(s) else None
+            if since and now - since >= QUIET:
+                break
+            if now >= until:
+                self.cancel("speaker did not return")
+                return False
+            await asyncio.sleep(.05)
+        # A tap on the returned speaker may have changed its volume. Keep it.
+        s.volume = self.snapshot(s.player)[3]
+        print("GO!", LABELS[s.player], "returned.")
+        return True
 
     def verify(self, s):
         if (self.session is not s or not self.link or (s.deadline and time.time() >= s.deadline)
@@ -713,14 +789,17 @@ class Guard:
 
     async def recover(self, s):
         try:
-            async with asyncio.timeout(RECOVERY_TIMEOUT):
+            async with asyncio.timeout(RECOVERY_TIMEOUT + (OUTAGE_LIMIT if s.outage else 0)):
                 started = time.monotonic()
                 await self.ack(s, "held", 3)
                 if s.stalled:
                     if not await self.authorize(s):
                         return
                     print("GO! repairing source on the existing stream.")
-                elif not await self.reconnect(s, started):
+                elif s.outage and not await self.returned(s):
+                    return
+                # The wait for the speaker has already been longer than the backoff.
+                elif not await self.reconnect(s, -math.inf if s.outage else started):
                     return
                 ready_by = time.monotonic() + READY_TIMEOUT
                 await self.wait_ready(s, ready_by)
@@ -749,7 +828,7 @@ class Guard:
                     s.original = (s.fresh, s.fresh_cast)
                     s.title = ()
                 self.verified = s.key, s.player, s.original
-                s.stalled = False
+                s.stalled = s.outage = False
                 s.playing_since = None
                 s.active_since = time.monotonic()
                 s.phase, s.sent, s.fresh, s.fresh_cast, s.idle_at = "armed", False, "", (), 0

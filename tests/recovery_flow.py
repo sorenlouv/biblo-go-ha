@@ -513,6 +513,74 @@ class Flow(PlayerFixture):
         self.assertFalse(await self.playing())
         self.assertEqual(self.saved(), 610.25)
 
+    async def outage(self):
+        self.link.state("idle")
+        await self.event("playing", "away", self.player)
+        for entity in (self.player, NATIVE[self.player]):
+            self.g.update(entity, {"state": "unavailable", "attributes": {}}, time.time())
+        self.g.report(self.player, "disconnected", "", ())
+        await until(lambda: self.s.paused_at and self.g.session and self.g.session.phase == "waiting")
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(), 610.25)
+
+    def speaker_returns(self):
+        self.g.devices[self.player] = Mock(connection="c", closed=False)
+        self.link.state("idle")
+        self.g.report(self.player, "away", "", ())
+
+    async def test_speaker_outage_resumes_further_back_when_the_speaker_returns(self):
+        await self.setup_player()
+        deadline = self.s.sleep_until
+        with patch.object(recovery, "QUIET", .05):
+            await self.outage()
+            # The speaker's own reports while it rejoins never start the book.
+            await self.event("away", "playing", MINI)
+            await self.event("playing", "away", MINI)
+            await asyncio.sleep(2.2)
+            self.assertTrue(self.r.held)
+            self.assertEqual(self.link.calls, [])
+            self.assertFalse(await self.playing())
+            self.speaker_returns()
+            await until(lambda: not self.r.held and self.g.session and self.g.session.original[1] == (1, 2), 8)
+        self.assertEqual(len(self.link.calls), 1)
+        self.assertTrue(await self.playing())
+        self.assertEqual(await self.page.evaluate("played"), [0, 585.25])
+        self.assertEqual(self.saved(), 610.25)
+        self.assertEqual(self.s.link.player, MINI)
+        self.assertEqual(self.s.sleep_until, deadline)
+        # The longer recap must not erode the bookmark either.
+        self.s.last_write = 0
+        await self.move(590)
+        await self.s.check_timer()
+        self.assertEqual(self.saved(), 610.25)
+        self.s.last_write = 0
+        await self.move(612)
+        await self.s.check_timer()
+        self.assertEqual(self.saved(), 612)
+
+    async def outage_vetoed(self, veto):
+        await self.setup_player()
+        with patch.object(recovery, "QUIET", .05):
+            await self.outage()
+            await veto()
+            await until(lambda: self.g.session is None and not self.r.held)
+            self.speaker_returns()
+            await asyncio.sleep(.4)
+        self.assertEqual(self.link.calls, [])
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(), 610.25)
+        self.assertEqual(await self.page.evaluate("played"), [0])
+
+    async def test_stop_during_an_outage_keeps_the_book_paused(self):
+        await self.outage_vetoed(lambda: self.s.play(dict(action="stop", output=MINI)))
+
+    async def test_sleep_timer_expiring_during_an_outage_keeps_the_book_paused(self):
+        async def expire():
+            self.s.sleep_until = time.time() - 1
+            await self.s.check_timer()
+        await self.outage_vetoed(expire)
+        self.assertIsNone(self.s.sleep_until)
+
     async def test_fast_output_startup_burst_does_not_authorize_seek(self):
         await self.setup_player(NEST)
         deadline = self.s.sleep_until

@@ -4,7 +4,7 @@ import secrets
 import time
 
 from settings import PLAYERS
-from channel import READY_TIMEOUT, RECOVERY_TIMEOUT, book_title, valid_section
+from channel import OUTAGE_LIMIT, READY_TIMEOUT, RECOVERY_TIMEOUT, book_title, valid_section
 from playback_health import Playout, Progress, fresh, report
 import timeline
 
@@ -201,9 +201,9 @@ class Rescue:
         elif verb == "stalled" and self.pending_stall and not self.held:
             self.inbox.put_nowait((verb, value))
             self.hold(stalled=True)
-        elif verb in ("error", "check", "seek", "resume", "committed"):
+        elif verb in ("error", "outage", "check", "seek", "resume", "committed"):
             self.inbox.put_nowait((verb, value))
-            if verb == "error":
+            if verb in ("error", "outage"):
                 self.hold()
 
     def hold(self, *, stalled=False):
@@ -266,7 +266,7 @@ class Rescue:
                 await asyncio.sleep(.2)
 
     async def run(self, key):
-        from shelf import player_state, REWIND
+        from shelf import player_state, OUTAGE_REWIND, REWIND
         s = self.s
         page = self.page
         try:
@@ -301,9 +301,15 @@ class Rescue:
                 # All later checks must agree with the original pause, even if
                 # the web player's slider moved before the second reading.
                 _, pos, duration = s.paused_point
-            await self.expect(key, "stalled" if self.stalled else "error", 2)
+            cause, _ = await asyncio.wait_for(self.inbox.get(), 2)
+            if cause not in (("stalled",) if self.stalled else ("error", "outage")):
+                raise InterruptedError
+            self.verify(key)
+            # The story played on unheard until HA noticed the missing speaker.
+            outage = cause == "outage"
+            rewind = OUTAGE_REWIND if outage else REWIND
             self.send("held", key, s.sleep_until or 0)
-            async with asyncio.timeout(RECOVERY_TIMEOUT):
+            async with asyncio.timeout(RECOVERY_TIMEOUT + (OUTAGE_LIMIT if outage else 0)):
                 while True:
                     message, _ = await self.inbox.get()
                     self.verify(key)
@@ -319,10 +325,10 @@ class Rescue:
                     # Hold the last durable point until the recap catches up,
                     # even if a tap, timeout or failed seek interrupts it.
                     if s.mark_key():
-                        s.protect_until = checkpoint["position"]
+                        s.protect_until, s.recap = checkpoint["position"], rewind
                         s.restore_error = True
                     async with asyncio.timeout(5):
-                        if not await timeline.seek(page, checkpoint, rewind=REWIND):
+                        if not await timeline.seek(page, checkpoint, rewind=rewind):
                             raise InterruptedError
                     s.restore_error = False
                     self.verify(key)
@@ -335,7 +341,7 @@ class Rescue:
                 deadline = min(filter(None, (until, s.sleep_until)), default=None)
                 async with s.remote.lock:
                     self.verify(key, deadline)
-                    start = await self.position(key, max(0, checkpoint["position"] - REWIND), duration)
+                    start = await self.position(key, max(0, checkpoint["position"] - rewind), duration)
                     self.verify(key, deadline)
                     if self.stalled:
                         # Keep the original relay watermark so a delayed tap

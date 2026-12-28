@@ -13,13 +13,15 @@ from speaker_sync import STATES
 
 PACING = {"begin_pcm", "hold_pcm", "hold_mp3", "flow_pcm", "end_pcm", "lead_pcm"}
 SIGNALS = {"check", "checked", "seek", "seeked", "done", "committed", "cancel", "error",
-           "stall", "stalled", "defer", "cleared", "matched", "unmatched", "proceed", "listening",
+           "outage", "stall", "stalled", "defer", "cleared", "matched", "unmatched", "proceed", "listening",
            "started", "skip", "waiting", "unmeasured"} | (PACING - {"lead_pcm"})
 MAX_PACKET = 1024  # One bounded UTF-8 catalogue title, timing and framing.
 TITLE_LIMIT = 200
 # Both processes must allow the same bounded time for a slow Cast start.
 READY_TIMEOUT = 18
 RECOVERY_TIMEOUT = 45
+# A Nest rejoining the Wi-Fi took 41-51 s before HA showed it idle again.
+OUTAGE_LIMIT = 90
 STALL_SECONDS = 8
 
 

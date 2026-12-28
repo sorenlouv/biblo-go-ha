@@ -23,6 +23,8 @@ from rescue import Rescue, play_if_current, undo_play
 PLAY = 'button[aria-label="Afspil"]:visible'
 PAUSE = 'button[aria-label="Pause"]:visible'
 REWIND = 5
+# HA noticed a speaker that left the Wi-Fi 13 and 17 s after its audio stopped.
+OUTAGE_REWIND = 25
 QUICK_PAUSE = 60
 FAST_REUSE = 300
 STAGE_TIMEOUT = 10
@@ -169,6 +171,7 @@ class Shelf:
         self.link.bind(None)
         self.edition = self.bound_page = self.bound_url = None
         self.last_point = self.protect_until = self.paused_at = None
+        self.recap = REWIND
         self.completed, self.last_seen = False, None
         self.replay_pending = False
         self.last_write = 0
@@ -406,7 +409,7 @@ class Shelf:
             return
         # Do not let a transient zero or repeated Pause/Play erode a checkpoint.
         if self.last_point and self.protect_until is not None:
-            if self.protect_until - REWIND - 1 <= pos < self.protect_until:
+            if self.protect_until - self.recap - 1 <= pos < self.protect_until:
                 return
             self.protect_until = None
         if pos == 0 and self.last_point and not at_end:
@@ -620,7 +623,7 @@ class Shelf:
                 await press_pause(page)
                 raise loans.LoanError("restore")
             self.restore_error = False
-            self.protect_until = self.last_point["position"]
+            self.protect_until, self.recap = self.last_point["position"], REWIND
         if self.cancelled or self.pending and self.pending.held:
             return
         try:
