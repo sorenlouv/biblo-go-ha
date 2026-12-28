@@ -648,6 +648,21 @@ class Flow(PlayerFixture):
             await self.accepted("stop")
             await self.assert_paused_once_go_reacts()
 
+    async def test_stop_before_a_busy_browser_dispatches_the_click_pauses_a_slow_go(self):
+        import rescue
+        real, entered = rescue.play_if_current, asyncio.Event()
+        async def watched(*args):
+            # The browser is busy, so the click goes out late. GO! counts from there.
+            await self.page.evaluate("setTimeout(() => { for (const end = Date.now() + 400; Date.now() < end;); })")
+            entered.set()
+            await real(*args)
+        with patch("rescue.play_if_current", watched):
+            await self.slow_go(False, 2.4)
+            await asyncio.wait_for(entered.wait(), 10)
+            await asyncio.sleep(.1)
+            await self.accepted("stop")
+            await self.assert_paused_once_go_reacts()
+
     async def test_sleep_timer_expiring_after_the_click_pauses_a_slow_go(self):
         expect = Rescue.expect
         async def expiring(rescue, key, verb, timeout):

@@ -20,8 +20,9 @@ async def play_if_current(page, deadline):
     global unconfirmed
     # Also expire permission if the browser was stalled after HA's last check.
     limit = min(time.time()+.8, deadline or float("inf"))
-    # A Stop can cancel this call while the click is on its way.
-    unconfirmed = page, time.monotonic()
+    # A Stop can cancel this call while the click is on its way. A busy
+    # browser may still dispatch it as late as the limit.
+    unconfirmed = page, time.monotonic() + limit - time.time()
     pressed = await page.locator(PLAY).evaluate_all("""(buttons, limit) => {
         if (buttons.length !== 1 || buttons[0].matches(':disabled, [aria-disabled="true"]')
                 || Date.now() >= limit) return false;
