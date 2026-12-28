@@ -3,7 +3,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "biblo_player"))
 from playwright.async_api import async_playwright
@@ -15,42 +15,6 @@ WORK = "work-of:870970-basis:100001"
 COVER = "https://fbiinfo-present.dbc.dk/images/id/240px!test"
 LISTEN = '<button data-cy="work-page-button-logged-in" aria-label="Lyt til lydbog"'
 GUEST = '<button data-cy="profile-button" aria-label="Login">Login</button>'
-# Model the GO! desktop dialog and translated slider cards. Track every click,
-# including any accidental changes or attempts to confirm a dialog.
-PROFILE = """
-  <p>Unrelated personal information</p>
-  <div data-cy="physical-loan-slider"><button data-cy="physical-loan-slider-work">Book</button></div>
-  <div data-cy="loan-slider"></div>
-  <script>
-    function add(id, type, title) {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.dataset.cy = 'loan-slider-work';
-      button.style.transform = 'translateX(3000px)';
-      button.innerHTML = '<span class="sr-only">Vis detaljer</span>';
-      document.querySelector('[data-cy="loan-slider"]').append(button);
-      button.onclick = () => {
-        const dialog = document.createElement('div');
-        dialog.role = 'dialog';
-        dialog.innerHTML = `
-          <button data-cy="global-sheet-close-button" aria-label="Luk"
-                  onclick="this.parentNode.remove()">Luk</button>
-          <div data-cy="loan-details-modal">
-            <img srcset="https://example.net/art 120w, COVER 240w">
-            <a class="text-typo-heading-5"
-               href="/work/${encodeURIComponent(id)}?type=${type}">${title}</a>
-            <p class="text-typo-subtitle-sm">Af Test Forfatter</p>
-            <p>Other details</p>
-          </div>
-          <button data-cy="listen-loan-button">Lyt til lydbog</button>`;
-        document.body.append(dialog);
-      };
-    }
-    add('work-of:870970-basis:100001', 'AUDIO_BOOK_ONLINE', 'Første bog');
-    add('work-of:870970-basis:12', 'EBOOK', 'Bog');
-    add('work-of:870970-basis:13', 'PODCAST', 'Podcast');
-    add('work-of:870970-basis:14', 'AUDIO_BOOK_ONLINE', 'Anden bog');
-  </script>""".replace("COVER", COVER)
 
 
 def edition(isbn, kind="AUDIO_BOOK_ONLINE", *, identifier="ISBN", year=2020):
@@ -89,7 +53,7 @@ class LoanDOM(unittest.IsolatedAsyncioTestCase):
 
         await self.page.route("**/*", fixture)
 
-    async def check_catalogue_profile(self, late=False):
+    async def catalogue_profile(self, delay=0, initial="", *, mismatch=False, missing_pid=False):
         # UserLoans asks for the digital editions in expiry order. FBI returns
         # works in a different order with all editions, including unloaned ones.
         first, ebook, second = "1000000000000", "1000000000001", "1000000000006"
@@ -101,6 +65,8 @@ class LoanDOM(unittest.IsolatedAsyncioTestCase):
             work(WORK, "Første bog", edition("1000000000002", "EBOOK"),
                  edition("1000000000003", year=2026), edition(first)),
         ]
+        if missing_pid:
+            del works[0]["manifestations"]["all"][0]["pid"]
         requests = []
 
         async def catalogue(route):
@@ -110,9 +76,7 @@ class LoanDOM(unittest.IsolatedAsyncioTestCase):
 
         await self.page.route("https://www.go.example.dk/ap-service/fbi", catalogue)
         cql = " OR ".join("term.isbn=" + isbn for isbn in (first, ebook, second))
-        initial = '<div data-cy="loan-slider"><p>Du har ikke lånt noget endnu</p></div>' if late else ""
         self.html = f"""
-          <button data-cy="profile-button" aria-label="Tilgå profilsiden"></button>
           <main>{initial}</main>
           <script>
             async function populate() {{
@@ -132,7 +96,7 @@ class LoanDOM(unittest.IsolatedAsyncioTestCase):
               const slider = document.createElement('div');
               slider.dataset.cy = 'loan-slider';
               for (const [index, edition] of [[3, 2], [2, 0], [0, 0]]) {{
-                const title = works[index].titles.full[0];
+                const title = works[index].titles.full[0] + {json.dumps(" (other)" if mismatch else "")};
                 const cover = works[index].manifestations.all[edition].cover;
                 slider.insertAdjacentHTML('beforeend', `
                   <button type="button" data-cy="loan-slider-work">
@@ -143,9 +107,15 @@ class LoanDOM(unittest.IsolatedAsyncioTestCase):
               }}
               document.querySelector('main').replaceChildren(slider);
             }}
-            setTimeout(populate, {180 if late else 0});
+            setTimeout(populate, {delay});
           </script>"""
-        self.assertEqual(await get_loans(self.page), [
+        return requests, first, second
+
+    async def check_catalogue_profile(self, delay=0, initial=""):
+        requests, first, second = await self.catalogue_profile(delay, initial)
+        books = await get_loans(self.page)
+        self.assertEqual(list(books), [WORK, "work-of:870970-basis:14"])
+        self.assertEqual(list(books.values()), [
             {"id": WORK, "title": "Første bog", "author": "Forfatter", "cover": COVER + first,
              "edition": "870970-basis:" + first},
             {"id": "work-of:870970-basis:14", "title": "Anden bog", "author": "Forfatter",
@@ -158,32 +128,27 @@ class LoanDOM(unittest.IsolatedAsyncioTestCase):
         await self.check_catalogue_profile()
 
     async def test_temporary_empty_slider_before_catalogue_results(self):
-        await self.check_catalogue_profile(late=True)
+        await self.check_catalogue_profile(180, '<div data-cy="loan-slider"><p>Du har ikke lånt noget endnu</p></div>')
 
-    async def test_only_audiobooks_including_offscreen(self):
-        self.html = GUEST + PROFILE
-        self.assertEqual(await get_loans(self.page), [
-            {"id": WORK, "title": "Første bog", "author": "Test Forfatter", "cover": COVER},
-            {"id": "work-of:870970-basis:14", "title": "Anden bog",
-             "author": "Test Forfatter", "cover": COVER},
-        ])
-        self.assertEqual(await self.page.evaluate("clicks"),
-                         ["loan-slider-work", "global-sheet-close-button"] * 4)
-
-    async def test_direct_links_never_followed(self):
+    async def test_cards_without_catalogue_are_never_opened_or_treated_as_loans(self):
         self.html = f"""<div data-cy="loan-slider">
+          <button type="button" data-cy="loan-slider-work"><span class="sr-only">Vis detaljer</span></button>
           <a data-cy="loan-slider-work" href="{work_url(WORK)}">Titel</a>
-          <a data-cy="loan-slider-work" href="https://example.net/work/{WORK}?type=AUDIO_BOOK_ONLINE">Other</a>
-          <a data-cy="loan-slider-work" href="/work/not-a-work?type=AUDIO_BOOK_ONLINE">Bad</a>
         </div>"""
-        self.assertEqual(await get_loans(self.page), [
-            {"id": WORK, "title": "Titel", "author": "", "cover": ""}])
+        with self.assertRaises(LoanError) as error:
+            await get_loans(self.page)
+        self.assertEqual(error.exception.code, "unmatched")
         self.assertEqual(await self.page.evaluate("clicks"), [])
 
-    async def test_unrecognised_card_is_not_an_empty_shelf(self):
-        self.html = f"""<div data-cy="loan-slider">
-          <a data-cy="loan-slider-work" href="/work/{WORK}">Bog</a>
-        </div>"""
+    async def test_unrelated_catalogue_result_is_not_a_loan(self):
+        await self.catalogue_profile(mismatch=True)
+        with self.assertRaises(LoanError) as error:
+            await get_loans(self.page)
+        self.assertEqual(error.exception.code, "unmatched")
+        self.assertEqual(await self.page.evaluate("clicks"), [])
+
+    async def test_missing_edition_cannot_select_a_different_recording(self):
+        await self.catalogue_profile(missing_pid=True)
         with self.assertRaises(LoanError) as error:
             await get_loans(self.page)
         self.assertEqual(error.exception.code, "unmatched")
@@ -196,25 +161,14 @@ class LoanDOM(unittest.IsolatedAsyncioTestCase):
               <script>history.replaceState(null, "", "/")</script>
               <button data-cy="profile-button" aria-label="Tilgå profilsiden"></button>""")
         await self.page.route("**/user/profile", redirect, times=1)
-        self.html = f"""<button data-cy="profile-button" aria-label="Tilgå profilsiden"></button>
-        <div data-cy="loan-slider">
-          <a data-cy="loan-slider-work" href="{work_url(WORK)}">Titel</a>
-        </div>"""
-        self.assertEqual([book["id"] for book in await get_loans(self.page)], [WORK])
-        self.assertEqual(await self.page.evaluate("clicks"), [])
+        await self.check_catalogue_profile()
 
     async def test_late_profile_overrides_initial_guest(self):
-        self.html = GUEST + f"""<script>setTimeout(() => {{
-          document.body.innerHTML = '<div data-cy="loan-slider"><a data-cy="loan-slider-work" href="{work_url(WORK)}">Titel</a></div>';
-          }}, 5100)</script>"""
-        self.assertEqual([book["id"] for book in await get_loans(self.page)], [WORK])
+        await self.check_catalogue_profile(5100, GUEST)
 
     @patch("loans.HYDRATION_MS", 350)
     async def test_signed_in_during_guest_recheck(self):
-        self.html = GUEST + f"""<script>setTimeout(() => {{
-          document.body.innerHTML = '<div data-cy="loan-slider"><a data-cy="loan-slider-work" href="{work_url(WORK)}">Titel</a></div>';
-          }}, 600)</script>"""
-        self.assertEqual([book["id"] for book in await get_loans(self.page)], [WORK])
+        await self.check_catalogue_profile(600, GUEST)
 
     @patch("loans.HYDRATION_MS", 350)
     async def test_ambiguous_page_does_not_prompt(self):
@@ -228,9 +182,9 @@ class LoanDOM(unittest.IsolatedAsyncioTestCase):
     @patch("loans.HYDRATION_MS", 500)
     async def test_empty_and_logged_out(self):
         self.html = '<div data-cy="loan-slider"><p>Du har ikke lånt noget endnu</p></div>'
-        self.assertEqual(await get_loans(self.page), [])
+        self.assertEqual(await get_loans(self.page), {})
         self.html = GUEST
-        for action in (get_loans(self.page), open_loan(self.page, WORK)):
+        for action in (get_loans(self.page), open_loan(self.page, WORK, "870970-basis:1003", navigated=False, check=AsyncMock())):
             with self.assertRaises(LoanError) as error:
                 await action
             self.assertEqual(error.exception.code, "login")
@@ -243,7 +197,7 @@ class LoanDOM(unittest.IsolatedAsyncioTestCase):
               shadow.innerHTML = '<button aria-label="Afspil">Afspil</button>';
             };
           </script>"""
-        await open_loan(self.page, WORK, "870970-basis:1003")
+        await open_loan(self.page, WORK, "870970-basis:1003", navigated=False, check=AsyncMock())
         self.assertEqual(self.page.url, work_url(WORK) + "&edition=870970-basis%3A1003")
         self.assertEqual(await self.page.evaluate("clicks"), ["work-page-button-logged-in"])
 
@@ -253,7 +207,7 @@ class LoanDOM(unittest.IsolatedAsyncioTestCase):
           <button data-cy="work-page-button-logged-in" aria-label="Prøv lydbog">Prøv lydbog</button>
           <button aria-label="Lyt til lydbog">Lyt til lydbog</button>"""
         with self.assertRaises(LoanError) as error:
-            await open_loan(self.page, WORK)
+            await open_loan(self.page, WORK, "870970-basis:1003", navigated=False, check=AsyncMock())
         self.assertEqual(error.exception.code, "unavailable")
         self.assertEqual(await self.page.evaluate("clicks"), [])
 
@@ -261,7 +215,7 @@ class LoanDOM(unittest.IsolatedAsyncioTestCase):
         self.html = LISTEN + """ onclick="document.querySelector('dialog').showModal()">Lyt til lydbog</button>
           <dialog><button>Åbn igen</button><button>Fjern</button></dialog>"""
         with self.assertRaises(LoanError) as error:
-            await open_loan(self.page, WORK)
+            await open_loan(self.page, WORK, "870970-basis:1003", navigated=False, check=AsyncMock())
         self.assertEqual(error.exception.code, "session")
         self.assertEqual(await self.page.evaluate("clicks"), ["work-page-button-logged-in"])
 

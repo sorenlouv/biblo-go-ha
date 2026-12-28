@@ -6,14 +6,17 @@ import asyncio
 import json
 from datetime import datetime, timezone
 import socket
+import sys
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 TEST_TIMER = "timer.example"
 
 from playback import PlayerFixture, BOOK, OTHER, MINI, NEST
 from channel import Channel
+from main import listen
+from speaker_sync import Reports
 from rescue import Rescue
 from test_cast_watch import source
 import recovery
@@ -85,13 +88,16 @@ class FakeLink:
 
 class Flow(PlayerFixture):
     async def setup_player(self, player=MINI):
-        one, two = socket.socketpair(type=socket.SOCK_DGRAM)
+        # Exercise the app's actual transport on Linux. macOS lacks Unix seqpacket sockets.
+        kind = socket.SOCK_SEQPACKET if sys.platform == "linux" else socket.SOCK_DGRAM
+        one, two = socket.socketpair(type=kind)
         browser, monitor = Channel(one.detach()), Channel(two.detach())
-        self.g = Guard(URI, monitor.send)
+        self.g = Guard(monitor.send)
+        self.reports = Reports(monitor.send)
         self.r = self.s.rescue = Rescue(self.s, browser.send)
         self.link = FakeLink(self.g, player)
         self.player = player
-        listeners = [asyncio.create_task(browser.read(self.r.message)),
+        listeners = [asyncio.create_task(listen(browser, self.s, Mock())),
                      asyncio.create_task(monitor.read(self.g.message))]
 
         async def shutdown():
@@ -143,7 +149,7 @@ class Flow(PlayerFixture):
 
     async def prepare_resume(self, **fields):
         request = dict(action="prepare", intent="resume", output=self.player,
-                       resumeId=self.s.timeline_id, sleepUntil=self.s.sleep_until)
+                       pausedId=self.s.timeline_id, sleepUntil=self.s.sleep_until)
         return json.loads((await self.s.play({**request, **fields})).body)
 
     async def test_physical_tap_keeps_queued_history_only_across_brief_unchanged_pause(self):
@@ -199,6 +205,17 @@ class Flow(PlayerFixture):
             await until(lambda: self.link.calls and not self.r.held)
             self.assertEqual(await self.page.evaluate("played.at(-1)"), 605.25)
 
+    async def test_speaker_play_can_await_confirmation_on_the_same_channel(self):
+        await self.setup_player()
+        await self.hold_speaker()
+        self.assertTrue((await self.prepare_resume())["native"])
+        self.link.state("playing")
+        self.link.cast_state("playing")
+        self.reports.send(self.player, "paused", "playing", time.time())
+        await until(lambda: self.g.session and self.g.session.original)
+        self.assertEqual(await self.page.evaluate("played"), [0, 610.25])
+        self.assertFalse(self.link.calls)
+
     async def test_newer_pause_invalidates_native_echo(self):
         await self.setup_player()
         await self.hold_speaker()
@@ -243,12 +260,11 @@ class Flow(PlayerFixture):
         self.assertIn("ticket", await self.prepare_resume())
         self.assertFalse(self.link.calls)
 
-    async def test_lost_monitor_during_native_play_keeps_relay_alive(self):
+    async def test_cancelled_native_play_rejects_late_speaker_event(self):
         await self.setup_player()
         await self.hold_speaker()
         self.assertTrue((await self.prepare_resume())["native"])
         self.s.intervene()
-        self.s.rescue = None
         await self.event("paused", "playing", MINI)
         self.assertFalse(await self.playing())
 
@@ -313,7 +329,7 @@ class Flow(PlayerFixture):
     async def test_native_rejects_stale_timeline_and_changed_position(self):
         await self.setup_player()
         await self.hold_speaker()
-        self.assertEqual((await self.prepare_resume(resumeId="stale"))["error"], "changed")
+        self.assertEqual((await self.prepare_resume(pausedId="stale"))["error"], "changed")
         await self.move(800)
         await self.s.checkpoint()
         self.assertIn("ticket", await self.prepare_resume())
@@ -447,7 +463,7 @@ class Flow(PlayerFixture):
         with patch.object(recovery, "BACKOFF", (.12,)), patch("rescue.play_if_current", watch_click):
             await self.failure()
             await until(lambda: stamp and not self.r.held)
-            await self.s.speaker_event(dict(player=MINI, before="playing", state="paused", at=stamp))
+            await self.speaker_event(dict(player=MINI, before="playing", state="paused", at=stamp))
         self.assertFalse(await self.playing())
         self.assertEqual(self.saved(), 610.25)
 
@@ -849,7 +865,7 @@ class Flow(PlayerFixture):
                 packet(2,"PLAYING")
             sock.reply(msg["id"], result)
         sock.send_json = send
-        link = ha_link.Link(sock, URI, self.g)
+        link = ha_link.Link(sock, self.g, self.reports)
         reader = asyncio.create_task(link.read())
         try:
             await link.start()
@@ -859,7 +875,6 @@ class Flow(PlayerFixture):
             await until(lambda: self.g.session and self.g.session.original)
             with patch.object(recovery,"BACKOFF",(.15,)):
                 transition("a","idle")
-                await self.event("playing","away",MINI)
                 packet(1,"IDLE", idleReason="ERROR")
                 await until(lambda: self.g.session and self.g.session.original and
                             self.g.session.original[0] == source(token="b"))

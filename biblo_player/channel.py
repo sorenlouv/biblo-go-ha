@@ -8,11 +8,13 @@ import socket
 import sys
 import time
 
-from bridge import PLAYERS
+from settings import PLAYERS
+from speaker_sync import STATES
 
-PACING = {"begin_pcm", "hold_pcm", "hold_mp3", "flow_pcm", "end_pcm"}
+PACING = {"begin_pcm", "hold_pcm", "hold_mp3", "flow_pcm", "end_pcm", "lead_pcm"}
 SIGNALS = {"check", "checked", "seek", "seeked", "done", "committed", "cancel", "error",
-           "stall", "stalled", "defer", "cleared", "matched", "unmatched", "proceed", "listening", "started", "skip", "waiting", "unmeasured"} | PACING
+           "stall", "stalled", "defer", "cleared", "matched", "unmatched", "proceed", "listening",
+           "started", "skip", "waiting", "unmeasured"} | (PACING - {"lead_pcm"})
 MAX_PACKET = 1024  # One bounded UTF-8 catalogue title, timing and framing.
 TITLE_LIMIT = 200
 # Both processes must allow the same bounded time for a slow Cast start.
@@ -50,19 +52,25 @@ def unpack(packet):
     if not isinstance(data, list) or len(data) != 4:
         return None
     stamp, verb, key, value = data
+    ttl = 10 if verb == "speaker" else 1
+    fresh = type(stamp) in (float, int) and 0 <= stamp <= time.monotonic() <= stamp + ttl
+    if verb == "speaker":
+        if (fresh and key in PLAYERS and isinstance(value, list) and len(value) == 3
+                and value[0] in (*STATES, "snapshot") and value[1] in STATES
+                and type(value[2]) in (int, float) and time.time() - 10 <= value[2] <= time.time() + 2):
+            return verb, key, dict(player=key, before=value[0], state=value[1], at=value[2])
+        return None
     if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{24}", key):
         return None
     if verb == "title":
         # A late or invalid display hint must not even cancel recovery.
-        if (type(stamp) in (float, int) and 0 <= stamp <= time.monotonic() <= stamp + 1
-                and isinstance(value, list) and len(value) in (2, 3)
-                and (len(value) == 2 or valid_section(value[2], stamp))
+        if (fresh and isinstance(value, list) and len(value) == 3
+                and (value[2] is None or valid_section(value[2], stamp))
                 and value[0] and book_title(value[0]) == value[0]
                 and type(value[1]) in (float, int) and 0 <= value[1] < math.inf):
             return verb, key, value
         return None
-    if (type(stamp) in (float, int) and 0 <= stamp <= time.monotonic() <= stamp + 1
-            and isinstance(verb, str) and (
+    if (fresh and isinstance(verb, str) and (
                 (verb in SIGNALS and value == "") or
                 (verb == "lead_pcm" and type(value) in (float, int) and 0 <= value <= stamp) or
                 (verb in ("paused", "playing", "output") and isinstance(value, str)

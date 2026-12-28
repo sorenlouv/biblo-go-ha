@@ -1,7 +1,6 @@
 """HA ingress remote for one persistent Biblo tab. Start via run.sh."""
 
 import asyncio
-import json
 import logging
 import os
 from pathlib import Path
@@ -12,12 +11,10 @@ import time
 from aiohttp import web
 from playwright.async_api import async_playwright, Error as BrowserError
 
-import bridge
 from channel import Channel, PACING
 from playback_health import report
-from rescue import Rescue
 import catalogue
-from settings import DISPLAY, NATIVE, TARGETS
+from settings import DISPLAY, NATIVE, SOURCE, TARGETS, USERS
 import shelf
 from policy import HEIGHT, WIDTH, LINKS, HOME, allowed, authorized, valid
 
@@ -46,16 +43,10 @@ async def guard(route, request):
 
 
 class Remote:
-    def __init__(self, context):
+    def __init__(self, context, send):
         self.context = context
-        self.controller = shelf
-        self.assets = HERE
-        self.shelf = shelf.Shelf(self)
-        self.requests = 0
+        self.shelf = shelf.Shelf(self, send)
         self.lock = asyncio.Lock()
-        options = json.loads(Path("/tmp/biblo/options.json").read_text())
-        self.users = options["users"]
-        self.source = options["source"]
 
     @property
     def tabs(self):
@@ -83,15 +74,12 @@ class Remote:
     @web.middleware
     async def ingress(self, request, handler):
         user = request.headers.get("X-Remote-User-Name")
-        if not authorized(request.remote, user, self.users):
+        if not authorized(request.remote, user, USERS):
             raise web.HTTPForbidden()
-        self.requests += 1
         try:
             response = await handler(request)
         except BrowserError:
             response = web.json_response({"ok": False}, status=503)
-        finally:
-            self.requests -= 1
         response.headers.update(HEADERS)
         return response
 
@@ -101,7 +89,7 @@ class Remote:
             # The visitor may sign out or change account in GO!.
             self.shelf.clear_library()
         name = {"/": "index.html", "/browser": "browser.html"}.get(request.path, request.path[1:])
-        return web.FileResponse(self.assets / name)
+        return web.FileResponse(HERE / name)
 
     async def frame(self, request):
         async with self.lock:
@@ -118,28 +106,26 @@ class Remote:
         ready = now - data.get("updated_at", 0) < 4 and bool(self.tabs)
         page = self.page if self.tabs else None
         timeline = self.shelf.timeline_id
-        player = await self.controller.player_state(page) if page else {"loaded": False, "playing": False}
+        player = await shelf.player_state(page) if page else {"loaded": False, "playing": False}
         bound = bool(self.tabs and self.page is page and self.shelf.matches(page)
                      and timeline == self.shelf.timeline_id)
         if player["playing"]:
             # Keep GO! transport state for Pause and control logic. The shelf
             # separately displays what has likely reached this specific Nest.
             monitor = self.shelf.rescue
-            mode, position = monitor.display() if bound and monitor else ("unknown", None)
+            mode, position = monitor.display() if bound else ("unknown", None)
             player.update(playout=mode, listenPosition=position, output=self.shelf.link.player)
             if mode == "waiting" and monitor.playout.first is not None:
                 player["startPosition"] = monitor.playout.first
         return web.json_response(dict(ready=ready, **player,
-                                      finished=self.shelf.at_end(player) if bound else self.controller.finished(player),
-                                      signal=active, source=self.source, speakers=DISPLAY,
+                                      finished=self.shelf.at_end(player) if bound else shelf.finished(player),
+                                      signal=active, source=SOURCE, speakers=DISPLAY,
                                       book=self.shelf.current if bound else None,
                                       timelineId=self.shelf.timeline_id if bound else None,
                                       point=self.shelf.last_point if bound else None,
                                       syncError=self.shelf.sync_error, loading=self.shelf.loading,
                                       sleepUntil=self.shelf.sleep_until, saveError=self.shelf.save_error,
-                                      restoreError=self.shelf.restore_error,
-                                      packets=data.get("packets"), dropped=data.get("dropped"),
-                                      peak=data.get("peak")))
+                                      restoreError=self.shelf.restore_error))
 
     @staticmethod
     async def input_data(request):
@@ -204,18 +190,6 @@ class Remote:
                 raise web.HTTPConflict()
             await page.keyboard.insert_text(data["text"])
 
-    async def speaker_event(self, message):
-        await self.shelf.speaker_event(message)
-
-    async def books(self, request):
-        return await self.shelf.books(request)
-
-    async def search(self, request):
-        return await self.shelf.search(request)
-
-    async def play(self, request):
-        return await self.shelf.play(request)
-
     def app(self):
         app = web.Application(middlewares=[self.ingress], client_max_size=2048)
         app.cleanup_ctx.append(catalogue.lifecycle)
@@ -225,10 +199,47 @@ class Remote:
         app.router.add_get("/status", self.status)
         app.router.add_post("/control", self.control)
         app.router.add_post("/speaker", self.speaker)
-        app.router.add_get("/books", self.books)
-        app.router.add_post("/search", self.search)
-        app.router.add_post("/play", self.play)
+        app.router.add_get("/books", self.shelf.books)
+        app.router.add_post("/search", self.shelf.search)
+        app.router.add_post("/play", self.shelf.play)
         return app
+
+
+async def listen(channel, books, pacing):
+    # A speaker tap can await a reply from this same channel. Process taps
+    # in order without blocking the reader that delivers those replies.
+    # SpeakerLink checks the age of each report after acquiring the lock.
+    reports = asyncio.Queue()
+    feed = None
+
+    def receive(verb, key, value):
+        nonlocal feed
+        if verb == "speaker":
+            if books.capture_speaker(value):
+                reports.put_nowait(value)
+        elif verb in PACING or (verb == "cancel" and key == feed):
+            if verb in ("begin_pcm", "lead_pcm"):
+                feed = key
+            elif key == feed and verb in ("cancel", "end_pcm"):
+                feed = None
+            pacing.send(verb, key, value)
+        else:
+            books.rescue.message(verb, key, value)
+
+    async def deliver():
+        while True:
+            await books.speaker_event(await reports.get())
+
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            worker = tasks.create_task(deliver())
+            await channel.read(receive)
+            worker.cancel()
+    except* Exception as errors:
+        # Report the cause here, before the observer reacts to the closed socket.
+        for error in errors.exceptions:
+            print(f"GO! speaker listener failed ({type(error).__name__}).")
+        raise
 
 
 async def run():
@@ -261,7 +272,7 @@ async def run():
         writer, reader = socket.socketpair(type=socket.SOCK_DGRAM)
         pacing = Channel(writer.detach(), hints=True)
         with reader:
-            await start("python3", "-B", "/app/sender.py", "--control", stdin=reader)
+            await start("python3", "-B", "/app/sender.py", stdin=reader)
         async with async_playwright() as pw:
             context = await pw.firefox.launch_persistent_context(
                 "/data/home/profile", headless=False, locale="da-DK",
@@ -273,45 +284,18 @@ async def run():
                     "browser.tabs.warnOnClose": False,
                 })
             context.on("close", lambda *_: stop.set())
-            remote = Remote(context)
+            remote = Remote(context, channel.send)
             await remote.open()
             runner = web.AppRunner(remote.app(), access_log=None)
             await runner.setup()
             await web.TCPSite(runner, "172.30.32.1", 8973).start()
             print("Biblo GO! ready via Supervisor ingress.")
-            remote.shelf.rescue = Rescue(remote.shelf, channel.send)
-            feed = None
-
-            def receive(verb, key, value):
-                nonlocal feed
-                if verb in PACING or verb == "lead_pcm" or (verb == "cancel" and key == feed):
-                    if verb in ("begin_pcm", "lead_pcm"):
-                        feed = key
-                    elif key == feed and verb in ("cancel", "end_pcm"):
-                        feed = None
-                    pacing.send(verb, key, value)
-                else:
-                    remote.shelf.rescue.message(verb, key, value)
-
-            monitor = asyncio.create_task(channel.read(receive))
+            monitor = asyncio.create_task(listen(channel, remote.shelf, pacing))
             warm = asyncio.create_task(remote.shelf.warm())
-            listener = asyncio.create_task(bridge.listen(remote))
             try:
                 while not stop.is_set():
-                    if monitor is not None and monitor.done():
-                        if feed:
-                            pacing.send("end_pcm", feed)
-                        pacing.socket.close()
-                        print("GO! recovery disabled.")
-                        remote.shelf.intervene()
-                        remote.shelf.rescue = None
-                        await asyncio.gather(monitor, return_exceptions=True)
-                        monitor = None
-                    if listener is not None and listener.done():
-                        print("GO! speaker listener unavailable.")
-                        await asyncio.gather(listener, return_exceptions=True)
-                        remote.shelf.sync_error = True
-                        listener = None
+                    if monitor.done():
+                        raise SystemExit("Biblo GO! lost its speaker connection.")
                     if any(p.returncode is not None for p in children):
                         raise RuntimeError("A helper stopped")
                     if not remote.tabs:
@@ -319,19 +303,14 @@ async def run():
                         await remote.open()
                     await remote.shelf.check_timer()
                     monitor_book = remote.shelf.rescue
-                    starting = (monitor_book and monitor_book.tracking()
+                    starting = (monitor_book.tracking()
                                 and time.monotonic() - monitor_book.playout.started < 3)
                     await asyncio.sleep(.3 if starting else 1)
             finally:
                 remote.shelf.intervene()
-                if monitor:
-                    monitor.cancel()
-                    await asyncio.gather(monitor, return_exceptions=True)
+                monitor.cancel()
                 warm.cancel()
-                if listener:
-                    listener.cancel()
-                    await asyncio.gather(listener, return_exceptions=True)
-                await asyncio.gather(warm, return_exceptions=True)
+                await asyncio.gather(monitor, warm, return_exceptions=True)
                 await runner.cleanup()
                 await remote.shelf.checkpoint()
                 await context.close()

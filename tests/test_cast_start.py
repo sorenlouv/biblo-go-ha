@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "biblo_player"))
 from test_cast_watch import AUDIO, MINI, RECEIVER, item, source
 
 MSG = SimpleNamespace(source_id="transport", destination_id="sender")
-from cast_watch import Observer, TARGETS
+from cast_watch import Observer
 import cast_start
 from cast_start import NATIVE
 from channel import unpack
@@ -33,8 +33,8 @@ class CastFixture(unittest.IsolatedAsyncioTestCase):
         self.logs = self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(patch.object(cast_start, "HOLD", 0.025))
         self.sent = []
-        self.g = Guard(URI, lambda *args: self.sent.append(args), pace=lambda *args: self.sent.append(args))
-        self.link = Link(None, URI, self.g)
+        self.g = Guard(lambda *args: self.sent.append(args))
+        self.link = Link(None, self.g, Mock())
         self.link.identity = AsyncMock(return_value=True)
         self.link.refresh = AsyncMock(return_value=True)
         self.o = Observer(AUDIO, self.g.report)
@@ -148,7 +148,7 @@ class Titles(CastFixture):
 
     async def probe(self):
         await self.arm()
-        self.g.message("title", KEY, ["Søen: et eventyr", 0])
+        self.g.message("title", KEY, ["Søen: et eventyr", 0, None])
         await self.wait(lambda: self.calls)
         self.assertEqual(self.calls[0][2], dict(type="GET_STATUS", sessionId="app",
                                                mediaSessionId=72, requestId=100))
@@ -247,7 +247,7 @@ class Titles(CastFixture):
         with patch.object(MSG, "destination_id", "*"):
             await self.packet("playing", request=100)
         await task
-        self.g.message("title", KEY, ["Duplicate", 0])
+        self.g.message("title", KEY, ["Duplicate", 0, None])
         title = "Søen: et eventyr - Biblo GO!"
         data = dict(metadataType=3, albumName="Biblo GO!", title=title, songName=title)
         self.assertEqual(len(self.calls), 2)
@@ -319,7 +319,7 @@ class Titles(CastFixture):
             self.link.identity.return_value = fault != "identity"
             self.link.refresh.return_value = fault != "disconnected"
             self.g.message("title", "b"*24 if fault == "key" else KEY,
-                           ["Bog", time.time() + .2 if fault == "timer" else 0])
+                           ["Bog", time.time() + .2 if fault == "timer" else 0, None])
             if self.g.session.title_task:
                 await self.g.session.title_task
             self.assertFalse(self.calls)

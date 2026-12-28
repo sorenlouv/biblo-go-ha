@@ -1,11 +1,12 @@
 # Biblo GO! til Home Assistant
 
-Den officielle Biblo GO!-app understøtter ikke Chromecast. Det efterlader brugere med Bluetooth streaming hvor deres devices skal være i nærheden af højttaleren de vil afspille fra.
-Med denne Home Assistant app kan du caste lydbøger fra Biblo GO! til Chromecast-kompatible højttalere.
+Den officielle Biblo GO!-app understøtter ikke Chromecast. Med Bluetooth skal din telefon eller computer være i nærheden af højttaleren.
+
+Med denne Home Assistant-app kan du caste lydbøger fra Biblo GO! til Chromecast-kompatible højttalere.
 
 ## Installation
 
-Kræver Home Assistant OS (Core 2026.12 eller nyere), Music Assistant 2.11 eller nyere som app
+Kræver Home Assistant OS (Core 2026.12 eller nyere), den stabile Music Assistant-app (2.11 eller nyere)
 og samme højttaler i integrationerne Music Assistant og Google Cast.
 
 1. Tilføj apparkivet, og installér **Biblo GO!** under **Indstillinger → Apps**.
@@ -14,6 +15,6 @@ og samme højttaler i integrationerne Music Assistant og Google Cast.
 
 2. Vælg din kommune på [biblogo.dk](https://biblogo.dk/), og kopiér adressen på bibliotekets GO!-side.
    Start Biblo GO! i Home Assistant, indsæt adressen, og vælg højttalere.
-3. Vælg **Gem og genstart appen**. Log ind på GO! via personikonet.
+3. Vælg **Gem og genstart appen**. Log ind på GO! via personikonet, og vælg **Til boghylden**.
 
-[Opsætning, adgang og opdatering fra 1.0](biblo_player/DOCS.md)
+[Opsætning og adgang](biblo_player/DOCS.md)

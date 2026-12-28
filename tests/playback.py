@@ -1,11 +1,11 @@
-"""Private, offline end-to-end handoff: stdin, app, Firefox player DOM, SQLite.
+"""Private, offline end-to-end handoff between the observer, app, Firefox player DOM, SQLite.
 
 A fresh browser and Shelf instance stand in for app restart. No HA, library
 account, speaker, network or audio. The fixture mimics GO!'s visible controls.
 """
 import asyncio
 import json
-import os
+import socket
 from pathlib import Path
 import sqlite3
 import sys
@@ -19,7 +19,10 @@ from aiohttp import web
 from playwright.async_api import async_playwright
 
 from bookmarks import Bookmarks
-from bridge import PLAYERS, listen
+from channel import Channel, MAX_PACKET
+from main import listen
+from settings import PLAYERS
+from speaker_sync import Reports
 from shelf import Shelf, player_state
 import timeline
 
@@ -27,6 +30,14 @@ NEST, MINI = PLAYERS
 BOOK = {"id": "work-of:870970-basis:1001", "title": "En bog", "author": "", "cover": ""}
 OTHER = {**BOOK, "id": "work-of:870970-basis:1002"}
 EDITION = "870970-basis:1003"
+OTHER_EDITION = "870970-basis:1004"
+
+
+def library():
+    return {BOOK["id"]: dict(BOOK, edition=EDITION), OTHER["id"]: dict(OTHER, edition=OTHER_EDITION)}
+
+
+
 PLAYER = """
 <div id="player"></div>
 <script>
@@ -62,13 +73,12 @@ class PlayerFixture(unittest.IsolatedAsyncioTestCase):
         self.page = await self.browser.new_page()
         self.remote = Mock(page=self.page, lock=asyncio.Lock(), input_data=AsyncMock(side_effect=lambda body: body),
                            status=AsyncMock(return_value=web.json_response({})))
-        self.s = Shelf(self.remote, Bookmarks(self.path))
-        self.s.cache = [BOOK, OTHER]
-        self.s.editions = {BOOK["id"]: EDITION}
+        self.s = Shelf(self.remote, Mock(), Bookmarks(self.path))
+        self.s.cache = library()
         self.marks = self.s.marks
 
     async def start(self, book=BOOK, output=NEST, duration=7200, *, restart=False):
-        async def open_book(page, *args):
+        async def open_book(page, *args, **kwargs):
             await page.goto("about:blank")
             await page.set_content(PLAYER.replace("7200", str(duration)))
         with patch("loans.open_loan", side_effect=open_book):
@@ -81,8 +91,12 @@ class PlayerFixture(unittest.IsolatedAsyncioTestCase):
     def saved(self):
         return self.marks.load(BOOK["id"], EDITION)["position"]
 
+    async def speaker_event(self, message):
+        if self.s.capture_speaker(message):
+            await self.s.speaker_event(message)
+
     async def event(self, before, state, speaker=NEST, age=0):
-        await self.s.speaker_event(dict(player=speaker, before=before, state=state, at=time.time()-age))
+        await self.speaker_event(dict(player=speaker, before=before, state=state, at=time.time()-age))
 
     async def playing(self):
         return (await player_state(self.page))["playing"]
@@ -263,7 +277,7 @@ class Playback(PlayerFixture):
         self.browser = await self.pw.firefox.launch(headless=True, firefox_user_prefs={"media.volume_scale":"0.0"})
         self.addAsyncCleanup(self.browser.close)
         await self.fresh()
-        self.assertEqual(self.s.points([BOOK])[BOOK["id"]]["position"],503.625)
+        self.assertEqual(self.s.points()[BOOK["id"]]["position"],503.625)
         await self.event("paused", "playing")
         self.assertFalse(self.s.current)
         self.assertEqual((await self.start()).status, 200)
@@ -273,11 +287,11 @@ class Playback(PlayerFixture):
         await self.start(OTHER)
         self.assertEqual(await self.page.evaluate("played"), [0])
         await self.move(262.333)
-        self.s.editions[BOOK["id"]] = "870970-basis:1111"
+        self.s.cache[BOOK["id"]]["edition"] = "870970-basis:1111"
         await self.start()
-        self.assertEqual(self.marks.load(OTHER["id"],None)["position"],262.333)
+        self.assertEqual(self.marks.load(OTHER["id"], OTHER_EDITION)["position"],262.333)
         self.assertEqual(await self.page.evaluate("played"), [0])
-        self.s.editions[BOOK["id"]] = EDITION
+        self.s.cache[BOOK["id"]]["edition"] = EDITION
         response = await self.start(duration=2500)
         self.assertEqual(json.loads(response.body)["error"], "restore")
         self.assertFalse(await self.playing())
@@ -297,6 +311,8 @@ class Playback(PlayerFixture):
         await self.start()
         await self.event("playing", "away")
         await self.event("away", "playing")
+        # No Cast error follows the loss. Let the recovery hold finish.
+        await asyncio.wait_for(self.s.rescue.task, 4)
         self.assertFalse(await self.playing())
         await self.start()
         self.s.link.confirmed -= 60
@@ -305,26 +321,32 @@ class Playback(PlayerFixture):
         self.assertFalse(await self.playing())
         self.assertEqual(self.saved(),104.25)
 
-    async def test_actual_stdin_pipe_and_malformed_messages(self):
+    async def test_speaker_reports_and_playback_share_one_channel(self):
         await self.start()
         await self.move(987)
-        read, write = os.pipe()
-        with os.fdopen(read,"rb") as pipe, os.fdopen(write,"wb",buffering=0) as writer:
-            task = asyncio.create_task(listen(self.s, pipe))
-            writer.write(b'bad\n{}\n' + b'x'*5000 + b'\n')
-            def send(old,new):
-                msg = dict(player=NEST, before=old, state=new, at=time.time())
-                writer.write(json.dumps(msg).encode()+b'\n')
-            send("playing","paused")
+        left, right = socket.socketpair(type=socket.SOCK_DGRAM)
+        browser, observer = Channel(left.detach()), Channel(right.detach())
+        self.addCleanup(observer.socket.close)
+        reports = Reports(observer.send)
+        pacing = Mock()
+        task = asyncio.create_task(listen(browser, self.s, pacing))
+        try:
+            for packet in (b"bad", b"{}", b"x"*(MAX_PACKET+1)):
+                observer.socket.send(packet)
+            reports.send(NEST, "playing", "paused", time.time())
             async with asyncio.timeout(4):
                 while not self.s.link.held:
                     await asyncio.sleep(.025)
             self.assertFalse(await self.playing())
-            self.assertEqual(self.saved(),987)
-            send("paused","playing")
-            writer.close()
-            await asyncio.wait_for(task,4)
-        self.assertTrue(await self.playing())
+            self.assertEqual(self.saved(), 987)
+            reports.send(NEST, "paused", "playing", time.time())
+            async with asyncio.timeout(4):
+                while not await self.playing():
+                    await asyncio.sleep(.025)
+            pacing.send.assert_not_called()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def test_delayed_reconnect_cannot_outlive_a_newer_command_or_expiry(self):
         await self.start()
@@ -354,23 +376,33 @@ class Playback(PlayerFixture):
         await self.start()
         await self.move(55)
         await self.event("playing", "paused")
-        await self.s.play({"action":"prepare","output":NEST})
+        await self.s.play({"action":"prepare","intent":"resume","output":NEST})
         await self.event("paused", "playing")
         self.assertFalse(await self.playing())
         self.assertEqual(self.saved(),55)
         opened = asyncio.Event()
         release = asyncio.Event()
-        async def open_book(page, *args):
+        async def open_book(page, *args, **kwargs):
             opened.set()
             await release.wait()
             await page.goto("about:blank")
             await page.set_content(PLAYER)
-        with patch("loans.open_loan", side_effect=open_book):
-            start = asyncio.create_task(self.s.play({"action":"loan","id":OTHER["id"],"output":NEST}))
+        async def send(receive):
+            # One now-irrelevant event arrives just before the new book
+            # takes the browser lock. A subsequent Pause must bypass it.
+            async with self.remote.lock:
+                start = asyncio.create_task(self.s.play(dict(action="loan", id=OTHER["id"], output=NEST)))
+                await asyncio.sleep(0)
+                receive("speaker", NEST, dict(player=NEST, before="away", state="playing", at=time.time()))
+                await asyncio.sleep(0)
             await asyncio.wait_for(opened.wait(), 2)
-            await asyncio.wait_for(self.event("playing", "paused"), 1)
+            receive("speaker", NEST, dict(player=NEST, before="playing", state="paused", at=time.time()))
+            self.assertTrue(self.s.pending.held)
             release.set()
             self.assertEqual((await start).status, 200)
+
+        with patch("loans.open_loan", side_effect=open_book):
+            await listen(Mock(read=send), self.s, Mock())
         self.assertFalse(await self.playing())
         self.assertEqual(await self.page.evaluate("played"), [])
         await self.event("paused","playing")
@@ -469,7 +501,7 @@ class Playback(PlayerFixture):
         await self.s.check_timer()
         await self.s.play({"action":"pause"})
         self.assertEqual(self.saved(),105)
-        self.assertIsNone(self.marks.load(BOOK["id"],None))
+        self.assertIsNone(self.s.mark_key())
 
 
 if __name__ == "__main__":

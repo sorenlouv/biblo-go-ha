@@ -25,8 +25,6 @@ from zeroconf import IPVersion, ServiceStateChange
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
 
 from playback_health import HISTORY_SECONDS
-
-
 from settings import FAST, LABELS, ORIGIN, TARGETS
 
 SERVICE = "_googlecast._tcp.local."
@@ -160,14 +158,9 @@ class Observer(BaseController):
                 return
             if time.monotonic() - stamp > 1:
                 self.report(self.player, "away", "", ())
-            elif state == "paused" and request:
-                self.report(self.player, state, url, session, None, None, request)
-            elif start:
-                self.report(self.player, state, url, session, delay, stamp)
-            elif delay is not None:
-                self.report(self.player, state, url, session, delay)
             else:
-                self.report(self.player, state, url, session)
+                self.report(self.player, state, url, session, delay, stamp if start else None,
+                            request if state == "paused" else None)
 
         if not self.closed:
             self.loop.call_soon_threadsafe(deliver)
@@ -461,7 +454,7 @@ def observe(player, host, report):
     return observer, cc
 
 
-async def watch(report, devices=None):
+async def watch(report, devices):
     """Observe only configured UUIDs. Retire a socket if its mDNS binding changes."""
     zc = AsyncZeroconf(ip_version=IPVersion.V4Only)
     live = {}
@@ -475,8 +468,7 @@ async def watch(report, devices=None):
 
     async def retire(player):
         _, observer, cc = live.pop(player)
-        if devices is not None:
-            devices.pop(player, None)
+        devices.pop(player, None)
         observer.closed = True
         report(observer.player, "away", "", ())
         try:
@@ -496,8 +488,7 @@ async def watch(report, devices=None):
                 await retire(player)
             if target and player not in live:
                 live[player] = (target, *observe(player, target, report))
-                if devices is not None:
-                    devices[player] = live[player][1]
+                devices[player] = live[player][1]
 
     browser = AsyncServiceBrowser(zc.zeroconf, SERVICE, handlers=[on_service])
     try:

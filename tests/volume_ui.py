@@ -35,6 +35,8 @@ window.hass = document.querySelector("home-assistant").hass = {
 
 
 def start(browser, width, states, source, theme="light", *, playback=None, on_play=None):
+    if playback is not None:
+        playback["speakers"] = DISPLAY
     page = browser.new_page(viewport={"width": width, "height": 700}, is_mobile=True, has_touch=True,
                             user_agent="Android Home Assistant/2026.12", color_scheme=theme)
     page.set_default_timeout(4000)
@@ -48,7 +50,7 @@ def start(browser, width, states, source, theme="light", *, playback=None, on_pl
         if path == PANEL:
             return route.fulfill(body=PARENT, content_type="text/html")
         if path == "/remote/books":
-            return route.fulfill(json={"books": [BOOK]})
+            return route.fulfill(json={"books":[BOOK], "points":{}, "speakers":DISPLAY, "source":source})
         if path == "/remote/speaker":
             keys = ("player", "cast", "ma_id", "cast_uuid")
             return route.fulfill(json={"matched": any(route.request.post_data_json == {k: s[k] for k in keys}
@@ -57,7 +59,7 @@ def start(browser, width, states, source, theme="light", *, playback=None, on_pl
             return route.fulfill(json=on_play(route.request.post_data_json))
         if path == "/remote/status":
             if playback:
-                return route.fulfill(json={**playback, "speakers": DISPLAY})
+                return route.fulfill(json=playback)
             return route.fulfill(json=dict(speakers=DISPLAY, loaded=True, playing=True, source=source,
                                            position=100, duration=3600, book=BOOK))
         if path in ["/remote/", "/remote/shelf.css", "/remote/speakers.js",
@@ -158,6 +160,19 @@ def before_play(browser, width, theme):
     assert not requests and not errors
     page.close()
     print(f"Pre-play volume, switching and stopped book passed at {width}px ({theme})")
+
+
+def missing_speaker_access(browser):
+    requests = []
+    page, frame, errors = start(browser, 412, idle_speakers(), SOURCE,
+                                playback=dict(loaded=False, source=SOURCE), on_play=requests.append)
+    page.evaluate("hass.callWS = undefined")
+    frame.locator(".listen").tap()
+    frame.locator("#notice").wait_for()
+    assert "Ingen adgang til højttalere" in frame.locator("#notice").inner_text()
+    assert frame.locator("#picker").is_hidden()
+    assert not (errors or requests or page.evaluate("calls.length"))
+    page.close()
 
 
 def quick_start(browser, outcome):
@@ -332,6 +347,7 @@ if __name__ == "__main__":
             opening(browser, size, theme)
             smoke(browser, size, theme)
         opening(browser, 980, "dark")
+        missing_speaker_access(browser)
         for outcome in ("ok", "rejected", "switch", "timeout"):
             quick_start(browser, outcome)
         browser.close()

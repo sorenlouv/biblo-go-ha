@@ -1,4 +1,4 @@
-"""Fresh Speaker A selection, simulated monitor and HA bridge, offline Firefox and real bookmarks."""
+"""Fresh Speaker A selection, simulated observer and HA, offline Firefox and real bookmarks."""
 import asyncio
 import json
 import sys
@@ -41,7 +41,7 @@ class StagedBook(PlayerFixture):
         return await self.s.play(dict(action="loan", output=NEST, id=BOOK["id"], ticket=reply["ticket"]))
 
     async def pause(self, stamp):
-        await self.s.speaker_event(dict(player=NEST, state="paused", before="playing", at=stamp))
+        await self.speaker_event(dict(player=NEST, state="paused", before="playing", at=stamp))
 
     async def test_detached_until_verified_then_commit_once(self):
         self.s.sleep_until = deadline = time.time() + 30
@@ -67,7 +67,7 @@ class StagedBook(PlayerFixture):
         self.assertTrue(all(v == key for verb, _, v in self.sent if verb == "playing"))
         self.assertEqual(self.sent[-2], ("arm", self.r.key, NEST))
         self.assertNotEqual(self.r.key, key)
-        self.assertEqual(self.sent[-1], ("title", self.r.key, [BOOK["title"], deadline]))
+        self.assertEqual(self.sent[-1], ("title", self.r.key, [BOOK["title"], deadline, None]))
         self.assertEqual((await self.redeem(reply)).status, 409)
 
     async def test_fresh_book_can_preload_but_never_click_before_authorization(self):
@@ -130,7 +130,7 @@ class StagedBook(PlayerFixture):
             await self.s.play(dict(action="resume", output=NEST))
             await self.s.play(dict(action="seek", output=NEST, position=50,
                                    timelineId=self.s.timeline_id))
-        self.assertEqual([v for verb, _, v in self.sent if verb == "title"], [[BOOK["title"], 0]])
+        self.assertEqual([v for verb, _, v in self.sent if verb == "title"], [[BOOK["title"], 0, None]])
         self.assertEqual(self.saved(), 50)
         self.assertTrue(await self.playing())
 
@@ -211,18 +211,16 @@ class StagedBook(PlayerFixture):
     async def test_sync_initial_source_before_play(self):
         reply = await self.prepare()
         key = reply["stage"]
-        # Switching the source while idle produces away -> away.
         reports = [
             dict(player=NEST, before=before, state=state, at=time.time())
-            for before, state in [("away", "away"), ("away", "playing"),
-                                  ("playing", "paused"), ("paused", "playing")]
+            for before, state in [("away", "playing"), ("playing", "paused"), ("paused", "playing")]
         ]
-        await self.s.speaker_event(reports[0])
-        self.r.message("staging", key, reports[2]["at"])
+        await self.speaker_event(reports[0])
+        self.r.message("staging", key, reports[1]["at"])
         self.assertIn(("proceed", key, ""), self.sent)
         self.r.message("started", key)
         for msg in reports[1:]:
-            await self.s.speaker_event(msg)
+            await self.speaker_event(msg)
         self.assertEqual((await self.redeem(reply)).status, 200)
 
     async def test_no_load_until_guard_is_registered_and_no_binding_after_stop(self):
@@ -261,13 +259,13 @@ class StagedBook(PlayerFixture):
         from datetime import datetime, timezone
         from types import SimpleNamespace
         from channel import Channel
-        from recovery_flow import FakeLink, Guard, NATIVE, URI, pair, source, until
+        from recovery_flow import FakeLink, Guard, NATIVE, pair, source, until
 
         # macOS lacks Unix seqpacket. Keep packet boundaries there too.
         left, right = socket.socketpair(type=socket.SOCK_DGRAM if sys.platform == "darwin" else socket.SOCK_SEQPACKET)
         browser, monitor = Channel(left.detach()), Channel(right.detach())
         self.r = self.s.rescue = Rescue(self.s, browser.send)
-        g = Guard(URI, monitor.send)
+        g = Guard(monitor.send)
         readers = [asyncio.create_task(browser.read(self.r.message)),
                    asyncio.create_task(monitor.read(g.message))]
         actions = []
@@ -293,7 +291,7 @@ class StagedBook(PlayerFixture):
             g.report(NEST, state, url, sid, None, time.monotonic() if before == "away" else None, ack)
             for name, row in pair(NEST, url, state).items():
                 g.update(name, dict(row, last_updated=stamp.isoformat()), stamp.timestamp())
-            await self.s.speaker_event(dict(player=NEST, before=before, state=state, at=stamp.timestamp()))
+            await self.speaker_event(dict(player=NEST, before=before, state=state, at=stamp.timestamp()))
 
         try:
             self.s.sleep_until = deadline = time.time() + 60
@@ -355,8 +353,6 @@ class StagedBook(PlayerFixture):
     async def test_explicit_idle_fast_output_request_only(self):
         for args in (dict(stage=False), dict(output=MINI), dict(stage=1)):
             self.assertNotIn("stage", await self.prepare(**args))
-        self.s.rescue = None
-        self.assertNotIn("stage", await self.prepare())
         self.assertFalse(self.sent)
 
 

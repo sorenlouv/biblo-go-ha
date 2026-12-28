@@ -3,7 +3,7 @@ import asyncio
 import secrets
 import time
 
-from bridge import PLAYERS
+from settings import PLAYERS
 from channel import READY_TIMEOUT, RECOVERY_TIMEOUT, book_title, valid_section
 from playback_health import Playout, Progress, fresh, report
 import timeline
@@ -100,7 +100,7 @@ class Rescue:
         if not self.tracking() or not (title := book_title(self.book.get("title"))):
             return
         key, page = self.key, self.page
-        value = [title, self.s.sleep_until or 0]
+        section = None
         try:
             # Use GO!'s actual slider, including its initial rewind. As in
             # Playout, silence withheld or added by the sender shifts the
@@ -111,19 +111,19 @@ class Rescue:
             data = report()
             offset = data.get("offset")
             wire = tick + offset if type(offset) in (float, int) else None
-            section = [point["position"], point["duration"], wire, data.get("feed")]
-            if (valid_section(section, tick) and 0 <= time.time() - data["updated_at"] < 1
+            timing = [point["position"], point["duration"], wire, data.get("feed")]
+            if (valid_section(timing, tick) and 0 <= time.time() - data["updated_at"] < 1
                     and (not self.s.last_point or timeline.same_duration(
                         point["duration"], self.s.last_point["duration"]))):
-                value.append(section)
+                section = timing
         except Exception:
             # Missing timing must never lose a title or interrupt a book.
             pass
-        if timing_only and len(value) == 2:
+        if timing_only and section is None:
             return
         if (key == self.key and self.tracking() and self.s.matches(page)
                 and self.s.remote.page is page and self.binding[0] == self.s.timeline_id):
-            self.send("title", key, value)
+            self.send("title", key, [title, self.s.sleep_until or 0, section])
 
     async def confirm(self, state, grace=0, *, binding=None):
         until = time.monotonic() + grace
@@ -207,7 +207,7 @@ class Rescue:
                 self.hold()
 
     def hold(self, *, stalled=False):
-        # The existing HA relay's generic away and the Cast error may arrive
+        # The speaker's away report and the Cast error may arrive
         # in either order. Pause exactly once. Away alone cannot trigger Play.
         if self.key and not self.held:
             self.output_probe = None

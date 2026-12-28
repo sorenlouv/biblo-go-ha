@@ -67,12 +67,13 @@ class Results(unittest.TestCase):
 
 class Search(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_queries_rejected_before_fetching(self):
-        with patch.object(catalogue, "ClientSession") as client:
-            for args in [("", 0), ("   ", 0), ("a" * 121, 0), ("Hello\n", 0), (False, 0),
-                         ("bog", -1), ("bog", 10001), ("bog", True), ("bog", "0")]:
-                with self.assertRaises(ValueError):
-                    await catalogue.search(*args)
-            client.assert_not_called()
+        session = MagicMock()
+        for args in [("", 0), ("   ", 0), ("a" * 121, 0), ("Hello\n", 0), (False, 0),
+                     ("bog", -1), ("bog", 10001), ("bog", True), ("bog", "0")]:
+            with self.assertRaises(ValueError):
+                await catalogue.search(session, *args)
+        session.get.assert_not_called()
+        session.post.assert_not_called()
 
     async def test_warm_anonymous_client_and_compact_utf8(self):
         session = MagicMock()
@@ -83,12 +84,13 @@ class Search(unittest.IsolatedAsyncioTestCase):
         reply.status, reply.json = 200, AsyncMock(return_value=page())
         with patch.object(catalogue, "ClientSession") as client:
             client.return_value.__aenter__.return_value = session
-            async with aclosing(catalogue.lifecycle(None)) as lifespan:
+            app = {}
+            async with aclosing(catalogue.lifecycle(app)) as lifespan:
                 await anext(lifespan)
-                await catalogue.search("Æsel")
+                await catalogue.search(app[catalogue.CLIENT], "Æsel")
                 session.cookie_jar = [True]
-                await catalogue.search("Æsel", 12)
-            self.assertIsNone(catalogue._public)
+                await catalogue.search(app[catalogue.CLIENT], "Æsel", 12)
+            client.return_value.__aexit__.assert_awaited_once()
             client.assert_called_once()
             session.get.assert_called_once()
             self.assertEqual(session.post.call_count, 2)
@@ -117,7 +119,7 @@ class Search(unittest.IsolatedAsyncioTestCase):
     async def test_bad_upstream_response_is_not_an_empty_search(self):
         with patch.object(catalogue, "_fetch", return_value={"errors": [{"message": "failed"}]}):
             with self.assertRaises(catalogue.CatalogueError):
-                await catalogue.search("Lydbog")
+                await catalogue.search(MagicMock(), "Lydbog")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ from unittest.mock import patch
 TEST_TIMER = "timer.example"
 
 import recovery_flow
-from recovery_flow import MINI, NEST, NATIVE, until
+from recovery_flow import MINI, NEST, until
 from playback import PlayerFixture
 import recovery
 import timeline
@@ -180,7 +180,7 @@ class Freeze(PlayerFixture):
         await self.freeze()
         stamp = time.time()
         await self.clicked()
-        await asyncio.wait_for(self.s.speaker_event(dict(player=NEST, at=stamp, before="playing",
+        await asyncio.wait_for(self.speaker_event(dict(player=NEST, at=stamp, before="playing",
                                                         state="paused")), 1.5)
         await self.race_settled()
         self.assertEqual(self.saved(), 610.25)

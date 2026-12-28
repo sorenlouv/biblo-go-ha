@@ -6,7 +6,6 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
 
 import yaml
 
@@ -26,7 +25,7 @@ class Settings(unittest.TestCase):
         config = yaml.safe_load((APP / "config.yaml").read_text())
         self.assertEqual(config["slug"], APP.name)
         self.assertEqual(config["options"], {"users": [], "speakers": [], "setup": False})
-        self.assertEqual(set(config["schema"]), set(FIXTURE) | {"setup"})
+        self.assertEqual(set(config["schema"]), set(FIXTURE))
         self.assertNotIn("stdin", config)
         self.assertTrue(runner.setup_mode(config["options"]))
         self.assertTrue(runner.setup_mode({**FIXTURE, "setup": True}))
@@ -61,12 +60,8 @@ class Settings(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 settings.validate(opts)
 
-    def test_no_identity_in_display_config_or_user_in_shared_env(self):
+    def test_no_identity_in_display_config(self):
         settings.validate(FIXTURE)
-        with patch.object(Path, "read_text", return_value=json.dumps(FIXTURE)):
-            source, shared = runner.source()
-        self.assertEqual(source, FIXTURE["source"])
-        self.assertEqual(set(json.loads(shared)), {"ma_origin", "speakers", "go_host"})
         self.assertEqual(settings.DISPLAY["origin"], FIXTURE["ma_origin"])
         for output in settings.DISPLAY["outputs"]:
             self.assertNotIn("ma_id", output)
@@ -77,13 +72,13 @@ class Settings(unittest.TestCase):
         opts = {**FIXTURE, "speakers":[first], "go_host":"go.example.dk"}
         settings.validate(opts)
         code = """
-import bridge, cast_start, policy, recovery, settings
-assert len(bridge.PLAYERS) == 1
+import cast_start, policy, recovery, settings
+assert len(settings.PLAYERS) == 1
 assert not settings.TIMERS and settings.FAST is None
 assert policy.allowed('https://go.example.dk/',True)
 assert not policy.allowed('https://go.other.dk/',True)
 assert policy.allowed('https://example.dk/',True)
-assert not cast_start.Startup.eligible(recovery.Guard("source", print))
+assert not cast_start.Startup.eligible(recovery.Guard(print))
 assert not 'BIBLO_CONFIG' in __import__('os').environ
 """
         subprocess.run([sys.executable, "-B", "-c", code], cwd=APP, check=True,

@@ -53,9 +53,11 @@ def validate(opts):
             fast = True
 
 
-# The launcher passes only validated, non-credential fields. Build-time
+# Each process gets only its own settings from the launcher. Build-time
 # imports have no configured outputs and cannot initiate playback.
 _config = json.loads(os.environ.pop("BIBLO_CONFIG", "{}"))
+USERS = _config.get("users", [])
+SOURCE = _config.get("source", "")
 GO_HOST = _config.get("go_host", "go.invalid")
 LIBRARY_HOST = GO_HOST.replace("go.", "", 1)
 ORIGIN = _config.get("ma_origin", "")

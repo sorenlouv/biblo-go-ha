@@ -2,7 +2,6 @@
 from collections import deque
 import json
 import math
-import os
 from pathlib import Path
 import re
 import sys
@@ -11,7 +10,7 @@ import time
 from channel import STALL_SECONDS
 from timeline import same_duration
 
-SIGNAL = Path(os.environ.get("VBAN_STATUS", "/dev/shm/signal.json"))
+SIGNAL = Path("/dev/shm/signal.json")
 MAX_GAP = 3
 HISTORY_SECONDS = 40
 # Meter publication and Cast updates are asynchronous around a pause.
@@ -74,17 +73,15 @@ class Playout:
                 or not 0 <= pos <= duration):
             self._reset()
             return
-        if not isinstance(data, dict) or not fresh(data, now):
+        if not isinstance(data, dict) or not fresh(data, now) or data.get("feed") is None:
             first = self.first
             self._reset()
             self.first = pos if first is None else first
             return
-        # A legacy sender supplies neither field. Never mix a new offset
-        # with an old stream's history, even on a very short pause.
-        feed, offset = data.get("feed"), data.get("offset", 0)
-        if ("feed" in data or "offset" in data) and (
-                not isinstance(feed, str) or not re.fullmatch("[0-9a-f]{24}", feed)
-                or type(data.get("offset")) not in (float, int)
+        # Only a measured feed can locate words on the receiver clock.
+        feed, offset = data.get("feed"), data.get("offset")
+        if (not isinstance(feed, str) or not re.fullmatch("[0-9a-f]{24}", feed)
+                or type(offset) not in (float, int)
                 or not -tick <= offset <= HISTORY_SECONDS):
             self._reset()
             return

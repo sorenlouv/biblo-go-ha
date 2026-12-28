@@ -9,7 +9,7 @@ import json
 import re
 from urllib.parse import quote
 
-from aiohttp import ClientError, ClientSession, ClientTimeout
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
 
 from policy import HOME
 
@@ -94,19 +94,14 @@ def _results(payload, offset):
     return {"books": books, "next": following if more else None}
 
 
-# One app per process. This anonymous public client never sees a Firefox cookie.
-_public = None
+# The anonymous catalogue client never sees a Firefox cookie.
+CLIENT = web.AppKey("catalogue", ClientSession)
 
 
 async def lifecycle(app):
-    """Reuse the public search connection across requests in the HA app."""
-    global _public
     async with ClientSession(timeout=ClientTimeout(total=7)) as session:
-        _public = session
-        try:
-            yield
-        finally:
-            _public = None
+        app[CLIENT] = session
+        yield
 
 
 async def _fetch(session, body):
@@ -128,7 +123,7 @@ async def _fetch(session, body):
             return await response.json(content_type=None)
 
 
-async def search(query: str, offset: int = 0):
+async def search(session, query: str, offset: int = 0):
     """Fetch one public page. Invalid input raises ValueError, GO! failures CatalogueError."""
     if (not isinstance(query, str) or not query.isprintable() or not query.strip()
             or len(query) > 120 or type(offset) is not int or not 0 <= offset <= 10000):
@@ -141,9 +136,6 @@ async def search(query: str, offset: int = 0):
                       ensure_ascii=False, separators=(",", ":")).encode()
     try:
         async with asyncio.timeout(10):
-            if _public is not None:
-                return _results(await _fetch(_public, body), offset)
-            async with ClientSession(timeout=ClientTimeout(total=7)) as session:
-                return _results(await _fetch(session, body), offset)
+            return _results(await _fetch(session, body), offset)
     except (TimeoutError, ClientError, KeyError, AttributeError, TypeError, ValueError):
         raise CatalogueError() from None

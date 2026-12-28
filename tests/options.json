@@ -1,4 +1,5 @@
 {
+  "setup": false,
   "users": ["demo"],
   "go_host": "www.go.example.dk",
   "ma_origin": "http://192.0.2.10:8097",

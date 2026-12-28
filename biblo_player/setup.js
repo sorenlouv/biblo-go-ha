@@ -240,7 +240,7 @@ async function setup() {
   check(hass?.user?.is_admin && hass.user.id, denied);
   const user = await (await fetch("identity")).json();
   check(user.id === hass.user.id && user.username, denied);
-  const slug = window.parent.location.pathname.match(/^\/(?:(?:app|hassio\/ingress)\/)?((?:[a-f0-9]{8}|local)_biblo_player)(?:\/|$)/)?.[1];
+  const slug = window.parent.location.pathname.match(/^\/(?:app\/)?((?:[a-f0-9]{8}|local)_biblo_player)(?:\/|$)/)?.[1];
   check(slug, denied);
   const supervisor = (action, data) => hass.callWS({
     type:"supervisor/api", endpoint:"/addons/" + slug + "/" + action,

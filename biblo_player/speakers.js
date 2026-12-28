@@ -10,11 +10,11 @@ class Speakers {
     this.source = null;
   }
 
-  configure(config) {
-    if (!config) return;
-    this.outputs = new Map(config.outputs.map(item => [item.player, item]));
-    this.origin = config.origin;
-    if (this.id !== "manual" && !this.outputs.has(this.id)) this.id = null;
+  configure({speakers, source}) {
+    this.outputs = new Map(speakers.outputs.map(item => [item.player, item]));
+    this.origin = speakers.origin;
+    this.source = source;
+    if (!this.outputs.has(this.id)) this.id = null;
   }
 
   get hass() {
@@ -26,11 +26,10 @@ class Speakers {
   }
 
   get available() {
-    return this.outputs.size > 0 && !!this.hass?.callService && /^vban_receiver--[a-zA-Z0-9]+:\/\/audio_source\/main$/.test(this.source);
+    return this.outputs.size > 0 && !!this.hass?.callService && !!this.hass.callWS && /^vban_receiver--[a-zA-Z0-9]+:\/\/audio_source\/main$/.test(this.source);
   }
 
   get name() {
-    if (this.id === "manual") return "Music Assistant";
     return this.outputs.get(this.id)?.label || "Vælg højttaler";
   }
 
@@ -146,7 +145,7 @@ class Speakers {
     return null;
   }
 
-  async waitFor(state, limit, confirmed = () => true, staged = false) {
+  async waitFor(state, limit, confirmed, staged = false) {
     const until = Date.now() + limit;
     let pausedAt;
     while (Date.now() < until) {
@@ -184,7 +183,6 @@ class Speakers {
   }
 
   async connect(prepare, current = () => true) {
-    if (this.id === "manual") return false;
     const output = this.id;
     const player = this.check(output);
     const conflict = this.conflict();
@@ -214,24 +212,24 @@ class Speakers {
     const stage = !!fast && !document.hidden &&
       idle(player.state) && idle(receiver?.state);
     const start = Date.now();
-    const prepared = prepare && await prepare(!!target, stage);
+    const prepared = await prepare(!!target, stage);
     const verify = () => {
       if (!current() || output !== this.id) throw new Error("cancel");
       this.check(output);
       const t = timer();
       if (this.hass.connected === false || this.hass.connection?.connected === false ||
-          this.conflict() || (prepared?.sleepUntil && Date.now() >= prepared.sleepUntil * 1000) ||
+          this.conflict() || (prepared.sleepUntil && Date.now() >= prepared.sleepUntil * 1000) ||
           sleep !== t?.last_updated ||
           (target && timerId && t?.state !== "idle" &&
             !(t?.state === "active" && Date.parse(t.attributes.finishes_at) > Date.now())))
         throw new Error("changed");
     };
-    if (prepare) await this.verifyIdentity(unchanged);
+    await this.verifyIdentity(unchanged);
     verify();
     if (target && this.target(16384)?.stream !== target.stream) throw new Error("changed");
-    if (prepared?.stage !== undefined && (!stage || document.hidden || prepared.native || prepared.reuse ||
+    if (prepared.stage !== undefined && (!stage || document.hidden || prepared.native || prepared.reuse ||
         typeof prepared.stage !== "string" || !/^[0-9a-f]{24}$/.test(prepared.stage))) throw new Error("changed");
-    if (prepared?.native || prepared?.reuse) {
+    if (prepared.native || prepared.reuse) {
       if (!target || document.hidden || Date.now() - start > 2000) throw new Error("changed");
       await this.resume(target, () => current() && this.id === output);
       if (prepared.reuse) await this.verifyIdentity();
@@ -243,7 +241,7 @@ class Speakers {
     // Arm the new book only once startup transients have settled.
     await this.hass.callService("media_player", "play_media", {
       entity_id: this.id, media_content_type: "music", media_content_id: this.source,
-      ...(prepared?.stage ? {extra:{biblo_start:prepared.stage}} : {}),
+      ...(prepared.stage ? {extra:{biblo_start:prepared.stage}} : {}),
     });
     // Both players can buffer or briefly pause during the final registry check.
     const ready = async () => {
@@ -260,9 +258,9 @@ class Speakers {
         throw new Error("changed");
       return !target || !!this.target(16384);
     };
-    if (prepare && !await this.waitFor("playing", 15000, ready, !!prepared?.stage)) {
+    if (!await this.waitFor("playing", 15000, ready, !!prepared.stage)) {
       verify();
-      if (prepared?.stage) throw new Error("changed");
+      if (prepared.stage) throw new Error("changed");
       if (!target) await this.stop();
       throw new Error("speaker");
     }
@@ -270,7 +268,7 @@ class Speakers {
   }
 
   async pause() {
-    if (this.id === "manual" || !this.id) return;
+    if (!this.id) return;
     const player = this.check(this.id);
     if (!this.isLive(player) || player.state === "paused") return;
     await this.verifyIdentity();
@@ -296,7 +294,7 @@ class Speakers {
   }
 
   async stop() {
-    if (this.id === "manual" || !this.id) return;
+    if (!this.id) return;
     const player = this.check(this.id);
     if (!this.isLive(player)) return;
     await this.verifyIdentity();

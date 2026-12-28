@@ -11,9 +11,10 @@ from unittest.mock import patch, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "biblo_player"))
 import runner
-from bridge import PLAYERS
+from settings import PLAYERS
 from channel import Channel, MAX_PACKET, book_title, unpack
 
+OPTIONS = json.loads(Path(__file__).with_name("options.json").read_text())
 KEY = "a"*24
 
 
@@ -24,28 +25,22 @@ class Isolation(unittest.IsolatedAsyncioTestCase):
 
         async def spawn(*args, **kwargs):
             launches.append((args, kwargs))
-            fd, *extra = kwargs["pass_fds"]
+            fd, = kwargs["pass_fds"]
             self.assertEqual(str(fd), kwargs["env"]["GUARD_FD"])
             os.fstat(fd)
             closed = asyncio.Event()
             child = Mock(returncode=None, terminate=closed.set, wait=closed.wait)
             if args[-1].endswith("main.py"):
-                self.assertEqual(extra, [])
-                self.assertEqual(os.read(kwargs["stdin"].fileno(), 1), b"x")
                 stops[0]()
-            else:
-                self.assertEqual(extra, [int(kwargs["env"]["SPEAKER_FD"])])
-                os.write(extra[0], b"x")
             return child
 
         pair = socket.socketpair(type=socket.SOCK_DGRAM)
         loop = asyncio.get_running_loop()
         with (patch.object(socket, "socketpair", return_value=pair),
               patch.object(loop, "add_signal_handler", side_effect=lambda sig, cb: stops.append(cb)),
-              patch.object(runner, "source", return_value=("source", "{}")),
               patch.object(asyncio, "create_subprocess_exec", side_effect=spawn),
               patch.dict(os.environ, {"SUPERVISOR_TOKEN":"test-only", "UNRELATED":"unrelated"})):
-            await runner.run()
+            await runner.run(OPTIONS)
         (monitor, opts), (browser, web) = launches
         self.assertIn("--reuid=observer", monitor)
         self.assertIn("--reuid=biblo", browser)
@@ -54,8 +49,11 @@ class Isolation(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("UNRELATED", web["env"])
         self.assertNotIn("test-only", str(browser))
         self.assertNotIn("test-only", str(monitor))
-        self.assertTrue(web["stdin"].closed)
-        self.assertNotIn("SPEAKER_FD", web["env"])
+        self.assertEqual(web["stdin"], asyncio.subprocess.DEVNULL)
+        shared = {k: OPTIONS[k] for k in ("ma_origin", "source", "speakers")}
+        self.assertEqual(json.loads(opts["env"]["BIBLO_CONFIG"]), shared)
+        self.assertEqual(json.loads(web["env"]["BIBLO_CONFIG"]),
+                         dict(shared, users=OPTIONS["users"], go_host=OPTIONS["go_host"]))
         self.assertEqual(opts["stdin"], asyncio.subprocess.DEVNULL)
         self.assertNotEqual(opts["pass_fds"], web["pass_fds"])
         self.assertTrue(all(sock.fileno() < 0 for sock in pair))
@@ -73,19 +71,18 @@ class Isolation(unittest.IsolatedAsyncioTestCase):
                         exited = asyncio.Event()
                         exited.set()
                         return Mock(returncode=1, wait=exited.wait)
-                    self.assertEqual(kwargs["stdin"].read(), b"")
+                    self.assertEqual(kwargs["stdin"], asyncio.subprocess.DEVNULL)
                     return player
 
                 pair = socket.socketpair(type=socket.SOCK_DGRAM)
                 loop = asyncio.get_running_loop()
                 with (patch.object(socket, "socketpair", return_value=pair),
                       patch.object(loop, "add_signal_handler"),
-                      patch.object(runner, "source", return_value=("source", "{}")),
                       patch.object(asyncio, "create_subprocess_exec", side_effect=spawn) as launch,
                       patch.dict(os.environ, {"SUPERVISOR_TOKEN":"test-only"}),
                       self.assertRaisesRegex(SystemExit, "speaker monitor") as error):
                     async with asyncio.timeout(1):
-                        await runner.run()
+                        await runner.run(OPTIONS)
                 self.assertIn("restart", str(error.exception).lower())
                 self.assertNotIn("sensitive", str(error.exception))
                 self.assertTrue(all(sock.fileno() < 0 for sock in pair))
@@ -108,14 +105,11 @@ class Isolation(unittest.IsolatedAsyncioTestCase):
             finally:
                 stopped.set()
 
-        async def denied(token, source, sink, reports):
+        async def denied(token, sink, reports):
             await observing.wait()
             # ha_link.watch returns permanently when access is denied.
 
-        read, write = os.pipe()
-        self.addCleanup(os.close, read)
-        env = {"SUPERVISOR_TOKEN":"test-only", "GUARD_FD":str(reader.detach()),
-               "SPEAKER_FD":str(write), "BIBLO_SOURCE":"source"}
+        env = {"SUPERVISOR_TOKEN":"test-only", "GUARD_FD":str(reader.detach())}
         mocks = {"ha_link":Mock(watch=denied), "cast_watch":Mock(watch=watch_cast), "recovery":Mock()}
         with patch.dict(sys.modules, mocks), patch.dict(os.environ, env):
             sys.modules.pop("guard", None)
@@ -175,10 +169,10 @@ class Isolation(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(book_title(raw), "")
         title = book_title("🌙" * 300)
         self.assertTrue(title.endswith("…"))
-        channel.send("title", KEY, [title, 0])
+        channel.send("title", KEY, [title, 0, None])
         payload = peer.recv(MAX_PACKET + 1)
         self.assertLessEqual(len(payload), MAX_PACKET)
-        self.assertEqual(unpack(payload), ("title", KEY, [title, 0]))
+        self.assertEqual(unpack(payload), ("title", KEY, [title, 0, None]))
         point = [298, 5510, time.monotonic(), "e"*24]
         channel.send("title", KEY, [title, time.time()+60, point])
         packet = peer.recv(MAX_PACKET+1)
@@ -192,13 +186,24 @@ class Isolation(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(unpack(peer.recv(MAX_PACKET)))
         with patch.object(channel, "socket") as full:
             full.send.side_effect = BlockingIOError()
-            channel.send("title", KEY, [title, 0])
+            channel.send("title", KEY, [title, 0, None])
         channel.send("cancel", KEY)
         self.assertEqual(unpack(peer.recv(MAX_PACKET)), ("cancel", KEY, ""))
-        for invalid in (["x"*201, 0], ["bog", -1], ["bog", True], ["bog", float("inf")],
-                        ["a\nb", 0], ["", 0], [1, 0], ["bog"], {}):
+        for invalid in (["x"*201, 0, None], ["bog", -1, None], ["bog", True, None], ["bog", float("inf"), None],
+                        ["a\nb", 0, None], ["", 0, None], [1, 0, None], ["bog", 0], ["bog"], {}):
             self.assertIsNone(unpack(json.dumps([time.monotonic(), "title", KEY, invalid])))
-        self.assertIsNone(unpack(json.dumps([time.monotonic()-2, "title", KEY, ["bog", 0]])))
+        self.assertIsNone(unpack(json.dumps([time.monotonic()-2, "title", KEY, ["bog", 0, None]])))
+
+    def test_only_fresh_speaker_reports_for_configured_outputs_reach_the_player(self):
+        stamp, player, at = time.monotonic(), PLAYERS[0], time.time()
+        report = ["paused", "playing", at]
+        valid = json.dumps([stamp, "speaker", player, report])
+        self.assertEqual(unpack(valid), ("speaker", player, dict(player=player, before="paused", state="playing", at=at)))
+        for key, value in (("other", report), (player, {}), (player, report[:2]),
+                           (player, ["paused", "playing", at-11]), (player, ["snapshot", "unknown", at]),
+                           (player, ["unexpected", "playing", at]), (player, ["paused", "playing", True])):
+            self.assertIsNone(unpack(json.dumps([stamp, "speaker", key, value])))
+        self.assertIsNone(unpack(json.dumps([stamp-12, "speaker", player, report])))
 
     def test_bad_input_never_authorizes_a_command(self):
         for payload in (b"invalid", b"\xff", b"[]", b"null", b"[1,2,3]", b"{}", b"[0,1,{},2]"):

@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Send the private Biblo sink to Music Assistant. Run with python3 sender.py."""
+"""Send the private Biblo sink to Music Assistant. The player passes a pacing socket on stdin."""
 
-import ipaddress
 import json
 import os
-from pathlib import Path
 import select
 import signal
 import socket
@@ -14,6 +12,7 @@ import sys
 import time
 
 from channel import MAX_PACKET, unpack
+from playback_health import SIGNAL
 
 
 # VB-Audio's VBAN Protocol, revision 13, pp. 6–10. One packet holds 256
@@ -93,11 +92,9 @@ class Pacer:
             yield pcm
 
 
-def header(name):
-    if not name.isascii() or not name.isalnum() or len(name) > 16:
-        raise ValueError("VBAN_STREAM must be 1–16 ASCII letters or digits")
-    # 16 = 44.1 kHz, sample and channel counts start at zero, 1 = S16LE.
-    return struct.pack("<4sBBBB16s", b"VBAN", 16, FRAMES - 1, 1, 1, name.encode())
+# VBAN frequency code 16 = 44.1 kHz. Frame and channel counts start at zero.
+HEADERS = {n: struct.pack("<4sBBBB16s", b"VBAN", 16, n // 4 - 1, 1, 1, b"Biblo")
+           for n in (len(HEARTBEAT), len(MP3_BEAT), PCM.size)}
 
 
 def blocks(pipe):
@@ -114,21 +111,18 @@ def blocks(pipe):
     raise TimeoutError("PulseAudio monitor stalled")
 
 
-def relay(source, udp, address, prefix, status, control=None):
-    packets = dropped = peak = sequence = 0
+def relay(source, udp, address, status, control):
+    packets = dropped = sequence = 0
     pacer = Pacer()
-    headers = {n: prefix[:5] + bytes([n // 4 - 1]) + prefix[6:]
-               for n in (len(HEARTBEAT), len(MP3_BEAT), PCM.size)}
     last_signal_at = None
     next_report = 0
     mode = None
     for pcm in source:
         now = time.monotonic()
-        if control is not None:
-            pacer.receive(control, now)
+        pacer.receive(control, now)
         sent = 0
         for block in pacer.frames(pcm, now):
-            head = headers[len(block)]
+            head = HEADERS[len(block)]
             packet = head + struct.pack("<I", sequence & 0xFFFFFFFF) + block
             sequence += 1
             try:
@@ -141,46 +135,32 @@ def relay(source, udp, address, prefix, status, control=None):
         if pacer.feed:
             pacer.offset += sent - FRAMES
         level = max(map(abs, PCM.unpack(pcm)))
-        peak = max(peak, level)
         if level > 64:  # Ignore silence and low-level resampling noise.
             last_signal_at = time.time()
         current = pacer.feed, bool(pacer.reserve), now < pacer.until
         if now >= next_report or current != mode:
             mode = current
             report = dict(updated_at=time.time(), packets=packets, dropped=dropped,
-                          peak=peak, last_signal_at=last_signal_at)
-            if control is not None:
-                # None is intentionally different from a legacy, continuously
-                # paced sender. A monitor restart lost its offset history.
-                report.update(feed=pacer.feed, offset=pacer.offset / RATE)
+                          last_signal_at=last_signal_at, feed=pacer.feed, offset=pacer.offset / RATE)
             tmp = status.with_suffix(".tmp")
             tmp.write_text(json.dumps(report))
             tmp.replace(status)
-            next_report, peak = now + (.15 if control is not None else 1), 0
+            next_report = now + .15
 
 
 def main():
-    host = ipaddress.IPv4Address(os.environ.get("VBAN_HOST", "127.0.0.1"))
-    port = int(os.environ.get("VBAN_PORT", "6980"))
-    if not host.is_private or host.is_unspecified or not 1 <= port <= 65535:
-        raise ValueError("Expected a local Music Assistant IPv4 address and UDP port")
-    prefix = header(os.environ.get("VBAN_STREAM", "Biblo"))
-    status = Path(os.environ.get("VBAN_STATUS", "/tmp/signal.json"))
     server = os.environ.get("PULSE_SERVER", "")
     if not server.startswith(("unix:/", "/")) or len(server.split()) != 1:
         raise ValueError("Set PULSE_SERVER to the private PulseAudio socket")
     command = ["parec", f"--server={server}", "--device=biblo.monitor", "--raw",
                "--rate=44100", "--format=s16le", "--channels=2", "--latency-msec=10"]
-    control = None
-    if sys.argv[1:] == ["--control"]:
-        control = socket.socket(fileno=0)
+    with socket.socket(fileno=0) as control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         control.setblocking(False)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         udp.setblocking(False)
         while True:
             with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as capture:
                 try:
-                    relay(blocks(capture.stdout), udp, (str(host), port), prefix, status, control)
+                    relay(blocks(capture.stdout), udp, ("127.0.0.1", 6980), SIGNAL, control)
                 except TimeoutError:
                     pass
                 finally:

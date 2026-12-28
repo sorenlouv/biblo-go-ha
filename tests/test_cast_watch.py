@@ -120,8 +120,8 @@ class Packets(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertEqual([x[1] for x in self.events], ["playing", "buffering", "error", "away"])
         session = self.events[0][3]
-        self.assertEqual(self.events[2], (MINI, "error", source(), session))
-        self.assertEqual(self.events[-1], (MINI, "away", "", ()))
+        self.assertEqual(self.events[2][:4], (MINI, "error", source(), session))
+        self.assertEqual(self.events[-1][:4], (MINI, "away", "", ()))
 
     async def test_title_only_on_established_source_and_with_album_marker(self):
         named = item(title="En bog - Biblo GO!")
@@ -171,7 +171,7 @@ class Packets(unittest.IsolatedAsyncioTestCase):
         self.watch.channel_disconnected()
         self.watch.new_cast_status(SimpleNamespace(**{**RECEIVER, "app_id":"other"}))
         await asyncio.sleep(0)
-        self.assertEqual(self.events[-1], (MINI, "away", "", ()))
+        self.assertEqual(self.events[-1][:4], (MINI, "away", "", ()))
         self.assertIsNone(self.watch.rejoin)
 
     async def test_a_reopened_channel_on_the_same_socket_gets_a_fresh_binding(self):
@@ -191,8 +191,8 @@ class Packets(unittest.IsolatedAsyncioTestCase):
         self.event("PLAYING", currentTime=0, playbackRate=1)
         self.event("PAUSED", currentTime=1)
         await asyncio.sleep(0)
-        self.assertEqual([len(x) for x in self.events], [4, 5, 4])
-        self.assertGreaterEqual(self.events[1][-1], 0)
+        self.assertEqual([x[4] is not None for x in self.events], [False, True, False])
+        self.assertGreaterEqual(self.events[1][4], 0)
 
     async def test_reserve_timestamp_only_on_first_near_zero_real_wav(self):
         self.event("IDLE", extendedStatus={"playerState": "LOADING",
@@ -203,8 +203,8 @@ class Packets(unittest.IsolatedAsyncioTestCase):
         self.event("PLAYING", 2, currentTime=0)
         self.event("PLAYING", 3, currentTime=12, media=item(source(fmt="wav", token="b")))
         await asyncio.sleep(0)
-        self.assertEqual([len(x) for x in self.events], [4, 6, 6, 4, 5, 4])
-        self.assertGreater(self.events[2][-1], self.events[1][-1])
+        self.assertEqual([x[5] is not None for x in self.events], [False, True, True, False, False, False])
+        self.assertGreater(self.events[2][5], self.events[1][5])
 
     async def test_fresh_load_after_failure(self):
         self.event("PLAYING", media=item())
@@ -393,7 +393,7 @@ class Discovery(unittest.IsolatedAsyncioTestCase):
                 patch.object(cast, "observe", side_effect=observe), \
                 patch.object(cast, "asyncio", wraps=asyncio) as api:
             api.Event.return_value = Change()
-            task = asyncio.create_task(cast.watch(report))
+            task = asyncio.create_task(cast.watch(report, {}))
             await asyncio.wait_for(waiting.wait(), 1)
             handler = discover.call_args.kwargs["handlers"][0]
 
@@ -499,7 +499,7 @@ class Discovery(unittest.IsolatedAsyncioTestCase):
                 patch.object(cast, "AsyncServiceBrowser", side_effect=discover), \
                 patch.object(cast, "resolve", AsyncMock(return_value=(MINI, "192.0.2.20"))), \
                 patch.object(cast, "Chromecast", return_value=cc):
-            task = asyncio.create_task(cast.watch(Mock()))
+            task = asyncio.create_task(cast.watch(Mock(), {}))
             await asyncio.wait_for(ready.wait(), 1)
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):

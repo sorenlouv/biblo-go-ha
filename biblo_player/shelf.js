@@ -26,7 +26,7 @@ const errors = {
 };
 let points = {}, books = [], results = [], nextPage = null, searchMode = false, query = "";
 let libraryError = "", fetching = false, searching = false, command = null;
-let poll, searchDelay, searchController, lastState, revision = 0, pending, notifyTimer;
+let poll, searchDelay, searchController, lastState, revision = 0, notifyTimer;
 let fastUntil = 0;
 
 const volume = new Volume(speakers, () => (!command || command.action === "seek") &&
@@ -192,16 +192,15 @@ async function library(force = false) {
     const data = await api(force ? "books?refresh=1" : "books");
     // Cover taps already have an output picker if the initial GO! browser
     // status read is still in flight.
-    speakers.configure(data.speakers);
-    if (data.source) speakers.source = data.source;
+    speakers.configure(data);
     books = data.books;
-    points = data.points || {};
+    points = data.points;
     libraryError = "";
     if (data.refresh) {
       render();
       const updated = await api("books?refresh=1");
       books = updated.books;
-      points = updated.points || {};
+      points = updated.points;
     }
   } catch (error) {
     if (error.message === "login") { books = []; points = {}; }
@@ -269,11 +268,10 @@ $("#examples").onclick = event => {
 $("#more").onclick = () => search(nextPage);
 
 function choose(after) {
-  pending = after;
+  if (!speakers.available) return notice("Ingen adgang til højttalere. Åbn Biblo GO! igen i Home Assistant.");
   const choices = $("#outputs");
   choices.replaceChildren();
-  const items = speakers.available ? speakers.outputs : [["manual", {label:"Jeg har valgt Biblo GO! i Music Assistant"}]];
-  for (const [id, {label}] of items) {
+  for (const [id, {label}] of speakers.outputs) {
     const button = document.createElement("button");
     button.append(icon("speaker"), label);
     button.onclick = () => {
@@ -285,8 +283,7 @@ function choose(after) {
       speakers.id = id;
       showPlayer();
       $("#picker").close();
-      pending?.();
-      pending = null;
+      after?.();
     };
     choices.append(button);
   }
@@ -448,8 +445,7 @@ function update(data) {
     }
   }
   lastState = data;
-  speakers.configure(data.speakers);
-  speakers.source = data.source;
+  speakers.configure(data);
   showPlayer();
   if (changed) markPlaying();
 }
@@ -505,20 +501,19 @@ async function run(action, book, options = {}) {
         (action === "resume" || (["loan","preview"].includes(action) &&
           book?.id === lastState.book?.id && lastState.book?.sample === (action === "preview")));
       const result = await speakers.connect(async (paused, stage) => {
-        const resumeId = paused && same ? timeline : undefined;
-        const standbyId = paused && !same && !lastState?.playing &&
-          ["loan","preview"].includes(action) ? timeline : undefined;
+        const pausedId = paused && !lastState?.playing &&
+          (same || ["loan","preview"].includes(action)) ? timeline : undefined;
         const reply = await api("play", {action:"prepare", output, intent:action, id:book?.id,
-          resumeId, standbyId, stage:stage || undefined, sleepUntil:lastState?.sleepUntil});
+          pausedId, stage:stage || undefined, sleepUntil:lastState?.sleepUntil});
         if (!current()) throw new Error("cancel");
-        if ((reply.native ? !resumeId : !reply.ticket) || (reply.reuse && !(standbyId || resumeId)))
+        if ((reply.native ? !same || !pausedId : !reply.ticket) || (reply.reuse && !pausedId))
           throw new Error("changed");
         ticket = reply.ticket;
         return reply;
       }, current);
       if (!current()) return;
       if (result === "native") {
-        // The HA relay owns the one GO! click, even if the phone leaves.
+        // The player resumes GO! on the speaker report, even if the phone leaves.
         const until = Date.now() + 3000;
         while (current() && Date.now() < until) {
           const state = await api("status", null, AbortSignal.timeout(2000));

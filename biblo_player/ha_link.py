@@ -6,13 +6,12 @@ service call, on the configured Music Assistant aliases, with a fixed source.
 
 import asyncio
 from datetime import datetime
-import re
 import secrets
 import time
 
 import aiohttp
 
-from settings import FAST, PLAYERS, TIMERS
+from settings import FAST, PLAYERS, SOURCE, TIMERS
 
 ENDPOINT = "ws://supervisor/core/websocket"
 SNAPSHOT_TIMEOUT = 3
@@ -56,11 +55,9 @@ def _targets(data):
 
 
 class Link:
-    def __init__(self, socket, source, sink, reports=None):
+    def __init__(self, socket, sink, reports):
         self.reports = reports
-        if not re.fullmatch(r"vban_receiver--[a-zA-Z0-9]+://audio_source/main", source):
-            raise ValueError("Invalid live source")
-        self.socket, self.source, self.sink = socket, source, sink
+        self.socket, self.sink = socket, sink
         self.user = self.expected = None
         self.number = 0
         self.pending = {}
@@ -127,7 +124,7 @@ class Link:
             reply = await self._request(
                 "call_service", PLAY_TIMEOUT, domain="media_player", service="play_media",
                 service_data={"entity_id": player, "media_content_type": "music",
-                              "media_content_id": self.source, "extra": {"biblo_recovery": tag}},
+                              "media_content_id": SOURCE, "extra": {"biblo_recovery": tag}},
             )
             return reply["success"] if self.online else None
         except (aiohttp.ClientError, OSError):
@@ -145,7 +142,7 @@ class Link:
         if self.expected:
             player, tag = self.expected
             own = (tag is not None and call["domain"] == "media_player" and call["service"] == "play_media"
-                   and targets == {player} and data.get("media_content_id") == self.source
+                   and targets == {player} and data.get("media_content_id") == SOURCE
                    and data.get("media_content_type") == "music"
                    and data.get("extra") == {"biblo_recovery": tag}
                    and event["context"].get("user_id") == self.user)
@@ -153,7 +150,7 @@ class Link:
                 self.expected = player, None  # remain busy until the result
         extra = data.get("extra")
         if (call["domain"] == "media_player" and call["service"] == "play_media"
-                and targets == {FAST} and data.get("media_content_id") == self.source
+                and targets == {FAST} and data.get("media_content_id") == SOURCE
                 and data.get("media_content_type") == "music"
                 and not data.get("announce") and not data.get("enqueue")
                 and isinstance(extra, dict) and list(extra) == ["biblo_start"]):
@@ -178,7 +175,7 @@ class Link:
             self.states.pop(entity, None)
         else:
             self.states[entity] = state
-        if self.reports and event is not None:
+        if event is not None:
             self.reports.changed(entity, old, event.get("old_state"), state, stamp)
         self.sink.update(entity, state, stamp)
 
@@ -229,8 +226,7 @@ class Link:
                     if kind == "get_states" and message["success"]:
                         initial = not self.online
                         self._snapshot(message["result"])
-                        if self.reports:
-                            self.reports.snapshot(self.states, initial=initial)
+                        self.reports.snapshot(self.states, initial=initial)
                     future.set_result(message)
         finally:
             if self.online:
@@ -241,7 +237,7 @@ class Link:
                     future.set_exception(ConnectionError())
 
 
-async def _connect(client, token, source, sink, reports=None):
+async def _connect(client, token, sink, reports):
     async with client.ws_connect(ENDPOINT, heartbeat=20, max_msg_size=32*1024*1024) as socket:
         async with asyncio.timeout(10):
             if (await socket.receive_json())["type"] != "auth_required":
@@ -250,11 +246,11 @@ async def _connect(client, token, source, sink, reports=None):
             if (await socket.receive_json())["type"] != "auth_ok":
                 raise AccessDenied
 
-        link = Link(socket, source, sink, reports)
+        link = Link(socket, sink, reports)
         reader = asyncio.create_task(link.read())
         try:
             await link.start()
-            while reports and not reader.done():
+            while not reader.done():
                 done, _ = await asyncio.wait({reader}, timeout=REPORT_INTERVAL)
                 if not done and reports.active:
                     # Two attempts still fit the player's 50 s deadline. A late
@@ -276,7 +272,7 @@ async def _reject_redirect(*_):
     raise AccessDenied
 
 
-async def watch(token, source, sink, reports=None):
+async def watch(token, sink, reports):
     """Only reconnect observation. Never replay a pending command after a disconnect."""
     if not token:
         print("Biblo recovery: no HA access.")
@@ -290,7 +286,7 @@ async def watch(token, source, sink, reports=None):
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=15), trace_configs=[trace]
             ) as client:
-                await _connect(client, token, source, sink, reports)
+                await _connect(client, token, sink, reports)
         except AccessDenied:
             print("Biblo recovery: HA access denied.")
             return
@@ -303,7 +299,7 @@ async def watch(token, source, sink, reports=None):
             pass
         if time.monotonic() - started > 60:
             delay = 1
-        if reports and reports.active:
+        if reports.active:
             delay = min(delay, 5)
         print(f"Biblo recovery: HA disconnected. Retrying in {delay}s.")
         await asyncio.sleep(delay)

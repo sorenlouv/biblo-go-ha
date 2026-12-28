@@ -8,8 +8,8 @@ import asyncio
 from datetime import datetime
 import time
 
-from settings import FAST, NATIVE as RECEIVERS
-from cast_watch import MA_APP, TARGETS, valid_url
+from settings import FAST, NATIVE as RECEIVERS, TARGETS
+from cast_watch import MA_APP, valid_url
 
 NATIVE = RECEIVERS.get(FAST)
 # The fast output's first Play can last less than half a second before it rebuffers.

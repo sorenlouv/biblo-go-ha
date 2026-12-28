@@ -12,10 +12,10 @@ import re
 import secrets
 import time
 
-from settings import FAST, NATIVE, PLAYERS, TIMERS
+from settings import FAST, LABELS, NATIVE, PLAYERS, SOURCE, TARGETS, TIMERS
 from cast_start import Startup
 from channel import READY_TIMEOUT, RECOVERY_TIMEOUT, STALL_SECONDS
-from cast_watch import LABELS, SUFFIX, TARGETS, biblo_title, valid_url
+from cast_watch import SUFFIX, biblo_title, valid_url
 
 ACTIVE = {"playing", "buffering", "paused"}
 MAX_SKEW = 1.5
@@ -70,10 +70,8 @@ class Session:
 
 
 class Guard:
-    def __init__(self, source, send, *, pace=None):
-        self.source = source
+    def __init__(self, send):
         self.send = send
-        self.pace = pace
         self.start_binding = None
         self.devices = {}
         self.stage = None
@@ -186,8 +184,8 @@ class Guard:
                     or not self.matches(value, "playing") or not self.original_playing(s)
                     or not s.volume[0]):
                 self.send("waiting", key)
-            elif self.delays.get(s.player) is None or self.pace and (
-                    not self.feed or self.rejoined or self.feed[:3] != (s.player, *s.original)):
+            elif (self.delays.get(s.player) is None or not self.feed or self.rejoined
+                  or self.feed[:3] != (s.player, *s.original)):
                 self.send("unmeasured", key)
             else:
                 self.send("delay", key, self.delays[s.player])
@@ -220,8 +218,8 @@ class Guard:
             state, url, sid = self.cast.get(s.player, ("", "", ()))
             if state not in ("playing", "buffering") or not sid or sid[-1] is None:
                 return
-            section = value[2] if len(value) == 3 else None
-            s.title = (value[0] + SUFFIX, value[1], (url, sid), section)
+            title, deadline, section = value
+            s.title = (title + SUFFIX, deadline, (url, sid), section)
             if s.original:
                 self.start_title(s)
         elif verb == "stall" and s.phase == "armed":
@@ -392,8 +390,7 @@ class Guard:
         # Report transport visibility even with no open book or permission to
         # recover. This path can never create a session or send a command.
         raw, url, sid = self.cast.get(player, ("", "", ()))
-        if self.pace:
-            self.observe_feed(player, raw, url, sid)
+        self.observe_feed(player, raw, url, sid)
         if raw == "playing" and self.observed.get(player) != sid:
             snap = self.snapshot(player)
             if snap and snap[:3] == ("playing", "playing", url):
@@ -402,7 +399,7 @@ class Guard:
 
     def end_feed(self):
         if self.feed:
-            self.pace("end_pcm", self.feed[3])
+            self.send("end_pcm", self.feed[3])
             self.feed = None
             self.flow_since = None
             self.rejoined = False
@@ -429,9 +426,9 @@ class Guard:
             start = self.starts.pop(player, None)
             if (not self.stage and player == FAST and url.endswith(".wav") and not self.rejoined
                     and start and start[:2] == (url, sid)):
-                self.pace("lead_pcm", key, start[2])
+                self.send("lead_pcm", key, start[2])
             else:
-                self.pace("begin_pcm", key)
+                self.send("begin_pcm", key)
             self.seen.append(url)
         if self.feed and self.feed[:3] == identity:
             if matches and raw == "playing":
@@ -448,13 +445,13 @@ class Guard:
                     hold = "hold_mp3"
             if hold != self.sparse:
                 self.sparse = hold
-                self.pace(hold or "flow_pcm", self.feed[3])
+                self.send(hold or "flow_pcm", self.feed[3])
 
     def renew_pause(self):
         if self.feed and self.sparse:
             self.observe(self.feed[0])
             if self.sparse:
-                self.pace(self.sparse, self.feed[3])
+                self.send(self.sparse, self.feed[3])
 
     def report(self, player, state, url, session, delay=None, start=None, request=None):
         if player not in PLAYERS:
@@ -497,7 +494,7 @@ class Guard:
             if members - {entity} and (entity in targets or members & targets):
                 return False
             if entity not in targets and state["state"] in ACTIVE and (
-                    a.get("source") == "Biblo GO!" or a.get("media_content_id") == self.source or
+                    a.get("source") == "Biblo GO!" or a.get("media_content_id") == SOURCE or
                     a.get("app_name") == "Music Assistant" and
                     biblo_title(a.get("media_title"), a.get("media_album_name"))):
                 return False
@@ -516,7 +513,7 @@ class Guard:
         # metadata. Absence can only defer readiness, never establish it.
         ma_loading = loading and ma.get("state") in ("idle", "buffering")
         cast_loading = loading and cast.get("state") in ("idle", "buffering")
-        if m.get("media_content_id") != self.source and not (ma_loading and not m.get("media_content_id")):
+        if m.get("media_content_id") != SOURCE and not (ma_loading and not m.get("media_content_id")):
             return None
         if (not biblo_title(c.get("media_title"), c.get("media_album_name"))
                 and not (cast_loading and not c.get("media_title"))):

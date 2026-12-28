@@ -14,6 +14,7 @@ from bookmarks import Bookmarks
 
 WORK = "work-of:123456-basis:012345"
 EDITION = "987654-basis:012345"
+OTHER = "987654-basis:543210"
 POINT = {"position": 7890.125, "duration": 12000.75}
 
 
@@ -26,29 +27,26 @@ class BookmarkTest(unittest.TestCase):
 
     def test_restart_days_later(self):
         self.assertIsNone(self.store.load(WORK, EDITION))
-        self.assertIsNone(self.store.age(WORK, EDITION))
         self.assertFalse(self.path.exists())
         with patch("bookmarks.time.time", return_value=1700000000) as now:
             self.assertTrue(self.store.save(WORK, EDITION, POINT))
             now.return_value += 6 * 86400
             restarted = Bookmarks(self.path)
-            self.assertEqual(restarted.age(WORK, EDITION), 6 * 86400)
             self.assertEqual(restarted.load(WORK, EDITION), POINT)
             earlier = dict(POINT, position=90)
             self.assertTrue(restarted.save(WORK, EDITION, earlier))
-            self.assertEqual(self.store.age(WORK, EDITION), 0)
             self.assertEqual(self.store.load(WORK, EDITION), earlier)
 
     def test_distinct_works_editions_and_clear(self):
-        pairs = [(WORK, EDITION), (WORK, None), (WORK, EDITION + "2"), (WORK + "2", EDITION)]
+        self.assertFalse(self.store.save(WORK, None, POINT))
+        pairs = [(WORK, EDITION), (WORK, OTHER), (WORK + "2", EDITION)]
         for index, pair in enumerate(pairs):
             self.assertTrue(self.store.save(*pair, dict(POINT, position=index)))
         for index, pair in enumerate(pairs):
             self.assertEqual(self.store.load(*pair)["position"], index)
         self.assertTrue(self.store.clear(WORK, EDITION))
         self.assertIsNone(self.store.load(WORK, EDITION))
-        self.assertIsNone(self.store.age(WORK, EDITION))
-        self.assertEqual(self.store.load(WORK, None)["position"], 1)
+        self.assertEqual(self.store.load(WORK, OTHER)["position"], 1)
         self.assertTrue(self.store.clear(WORK, EDITION))
 
     def test_private_file_and_numeric_fields_only(self):
@@ -75,10 +73,10 @@ class BookmarkTest(unittest.TestCase):
             self.assertTrue(self.store.save(WORK, EDITION, POINT))
             now.return_value += 89 * 86400
             self.assertEqual(self.store.load(WORK, EDITION), POINT)
-            self.assertTrue(self.store.save(WORK, None, POINT))
+            self.assertTrue(self.store.save(WORK, OTHER, POINT))
             now.return_value += 86400
             self.assertIsNone(self.store.load(WORK, EDITION))
-            self.assertEqual(self.store.load(WORK, None), POINT)
+            self.assertEqual(self.store.load(WORK, OTHER), POINT)
             with closing(sqlite3.connect(self.path)) as db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM bookmarks").fetchone(), (1,))
 
@@ -92,15 +90,14 @@ class BookmarkTest(unittest.TestCase):
 
     def test_invalid_store_fails_closed(self):
         self.path.write_bytes(b"damaged database")
-        self.assertIsNone(self.store.load(WORK, None))
-        self.assertIsNone(self.store.age(WORK, None))
-        self.assertFalse(self.store.save(WORK, None, POINT))
-        self.assertFalse(self.store.clear(WORK, None))
+        self.assertIsNone(self.store.load(WORK, OTHER))
+        self.assertFalse(self.store.save(WORK, OTHER, POINT))
+        self.assertFalse(self.store.clear(WORK, OTHER))
         self.assertEqual(self.path.read_bytes(), b"damaged database")
 
     def test_refuse_symlink(self):
         target = self.path.with_name("another-file")
         target.touch()
         self.path.symlink_to(target)
-        self.assertFalse(self.store.save(WORK, None, POINT))
+        self.assertFalse(self.store.save(WORK, OTHER, POINT))
         self.assertFalse(target.read_bytes())

@@ -5,7 +5,9 @@ from contextlib import redirect_stdout, suppress
 from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
+import socket
 import sys
+import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -13,6 +15,9 @@ TEST_TIMER = "timer.example"
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "biblo_player"))
 import ha_link
+from channel import Channel, unpack
+from main import listen
+from speaker_sync import Reports, SpeakerLink
 
 SOURCE = "vban_receiver--Example://audio_source/main"
 PLAYER, OTHER = ha_link.PLAYERS
@@ -85,7 +90,7 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
         self.sink.online.side_effect = lambda *_: online.set()
         self.client = Mock()
         self.client.ws_connect.return_value = self.socket
-        self.task = asyncio.create_task(ha_link._connect(self.client, "secret", SOURCE, self.sink))
+        self.task = asyncio.create_task(ha_link._connect(self.client, "secret", self.sink, Mock(active=set())))
         await asyncio.wait_for(online.wait(), 1)
         self.link, self.states = self.sink.online.call_args.args
 
@@ -167,8 +172,6 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await task, not changed)
 
     async def test_one_alias_one_source_one_echo(self):
-        with self.assertRaises(ValueError):
-            ha_link.Link(self.socket, "https://example.invalid/", self.sink)
         self.assertFalse(await self.link.play("media_player.third"))
         task, req = await self.begin(self.link.play(PLAYER))
         self.assertFalse(await self.link.play(OTHER))
@@ -231,7 +234,55 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
 
 
 class ReportsTest(unittest.IsolatedAsyncioTestCase):
-    """The actual HA reader, observer pipe and player, without Supervisor stdin."""
+    """The actual HA reader, shared channel and player."""
+
+    def pair(self):
+        reader, writer = socket.socketpair(type=socket.SOCK_DGRAM)
+        browser, observer = Channel(reader.detach()), Channel(writer.detach())
+        self.addCleanup(browser.socket.close)
+        self.addCleanup(observer.socket.close)
+        return browser, Reports(observer.send)
+
+    async def test_report_burst_while_browser_is_busy(self):
+        browser, reports = self.pair()
+        lock, captured, drained = asyncio.Lock(), asyncio.Event(), asyncio.Event()
+        states = ["paused", "playing"] * 50
+        delivered = []
+
+        def capture(message):
+            captured.set()
+            return True
+
+        async def deliver(message):
+            async with lock:
+                delivered.append(message["state"])
+                if len(delivered) == len(states):
+                    drained.set()
+
+        books = Mock(capture_speaker=capture, speaker_event=deliver)
+        listener = asyncio.create_task(listen(browser, books, Mock()))
+        try:
+            async with lock:
+                for i, state in enumerate(states):
+                    captured.clear()
+                    reports.send(PLAYER, states[i-1], state, time.time())
+                    await asyncio.wait_for(captured.wait(), 1)
+            await asyncio.wait_for(drained.wait(), 1)
+            self.assertEqual(delivered, states)
+            self.assertFalse(listener.done())
+        finally:
+            listener.cancel()
+            await asyncio.gather(listener, return_exceptions=True)
+
+    async def test_listener_reports_only_the_exception_type(self):
+        browser, reports = self.pair()
+        books = Mock()
+        books.capture_speaker.side_effect = ValueError("private book details")
+        reports.send(PLAYER, "paused", "playing", time.time())
+        with redirect_stdout(StringIO()) as log, self.assertRaises(ExceptionGroup):
+            await asyncio.wait_for(listen(browser, books, Mock()), 1)
+        self.assertIn("speaker listener failed (ValueError)", log.getvalue())
+        self.assertNotIn("private book details", log.getvalue())
 
     async def test_one_missed_heartbeat_keeps_session_two_disconnect(self):
         ws = Socket()
@@ -252,7 +303,7 @@ class ReportsTest(unittest.IsolatedAsyncioTestCase):
 
         ws.send_json = respond
         with patch.object(ha_link, "REPORT_INTERVAL", .01), patch.object(ha_link, "REPORT_TIMEOUT", .04):
-            task = asyncio.create_task(ha_link._connect(client, "test-only", SOURCE, sink, reports))
+            task = asyncio.create_task(ha_link._connect(client, "test-only", sink, reports))
             try:
                 await asyncio.wait_for(retry.wait(), 2)
                 sink.offline.assert_not_called()
@@ -268,15 +319,7 @@ class ReportsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(m["type"] == "call_service" for m in ws.sent))
 
     async def test_heartbeat_and_real_edges(self):
-        import os
-        import time
-
-        from bridge import SpeakerLink, listen
-        from speaker_sync import Reports
-
-        read, write = os.pipe()
-        self.addCleanup(os.close, write)
-        reports = Reports(write, SOURCE)
+        browser, reports = self.pair()
         speaker = SpeakerLink()
         speaker.bind(PLAYER)
         messages, commands = [], []
@@ -289,15 +332,14 @@ class ReportsTest(unittest.IsolatedAsyncioTestCase):
                 if action == "pause":
                     speaker.held = True
 
-        pipe = os.fdopen(read, "rb")
-        listener = asyncio.create_task(listen(Mock(speaker_event=receive), pipe))
+        listener = asyncio.create_task(listen(browser, Mock(speaker_event=receive), Mock()))
         client = Mock()
         ws = Socket()
         client.ws_connect.return_value = ws
         linked = asyncio.Event()
         sink = Mock()
         sink.online.side_effect = lambda *_: linked.set()
-        task = asyncio.create_task(ha_link._connect(client, "test-only", SOURCE, sink, reports))
+        task = asyncio.create_task(ha_link._connect(client, "test-only", sink, reports))
 
         async def flush(count):
             async with asyncio.timeout(1):
@@ -324,7 +366,7 @@ class ReportsTest(unittest.IsolatedAsyncioTestCase):
             change("paused")
             await flush(3)
             self.assertEqual(commands, ["pause"])
-            change("buffering")
+            change("buffering", media_content_id=None)
             change("playing")
             await flush(5)
             self.assertEqual(commands, ["pause","resume"])
@@ -337,9 +379,11 @@ class ReportsTest(unittest.IsolatedAsyncioTestCase):
             await flush(7)
             self.assertGreater(speaker.confirmed, before)
             self.assertEqual(messages[5]["before"], "snapshot")
-            change("playing", media_content_id="other")
-            change("playing")
-            await flush(9)
+            for count, content in ((9, None), (11, "other")):
+                change("playing", media_content_id=content)
+                change("playing")
+                await flush(count)
+                self.assertEqual(messages[count-2]["state"], "away")
             self.assertEqual(commands, ["pause", "resume", "detach"])
             self.assertIsNone(speaker.player)
             self.assertNotIn("private", str(messages))
@@ -348,19 +392,9 @@ class ReportsTest(unittest.IsolatedAsyncioTestCase):
             task.cancel()
             listener.cancel()
             await asyncio.gather(task, listener, return_exceptions=True)
-            pipe.close()
 
     async def test_only_uninterrupted_buffering_can_finish_a_resume(self):
-        import json
-        import os
-        import time
-        from bridge import SpeakerLink
-        from speaker_sync import Reports
-
-        read, write = os.pipe()
-        self.addCleanup(os.close, read)
-        self.addCleanup(os.close, write)
-        reports = Reports(write, SOURCE)
+        browser, reports = self.pair()
         speaker = SpeakerLink()
         buffering = row(1, "buffering")
         buffering["attributes"]["source"] = "Biblo GO!"
@@ -373,31 +407,28 @@ class ReportsTest(unittest.IsolatedAsyncioTestCase):
             reports.send(PLAYER, "paused", "buffering", speaker.last + 1)
             reports.snapshot({PLAYER: buffering}, initial=reconnect)
             reports.send(PLAYER, "buffering", "playing", time.time())
-            events = [speaker.accept(json.loads(line)) for line in os.read(read, 4096).splitlines()]
+            events = []
+            while True:
+                try:
+                    events.append(speaker.accept(unpack(browser.socket.recv(1024))[2]))
+                except BlockingIOError:
+                    break
             self.assertEqual(events[-1], None if reconnect else "resume")
             self.assertEqual(speaker.held, reconnect)
 
     async def test_snapshot_does_not_resume_or_accept_a_group(self):
-        import os
-        import json
-        from bridge import SpeakerLink
-        from speaker_sync import Reports
-
-        read, write = os.pipe()
-        self.addCleanup(os.close, write)
-        self.addCleanup(os.close, read)
-        reports = Reports(write, SOURCE)
+        browser, reports = self.pair()
         playing = row(10, "playing")
         playing["attributes"].update(source="Biblo GO!")
         speaker = SpeakerLink()
         speaker.bind(PLAYER)
         speaker.held = True
         reports.snapshot({PLAYER:playing})
-        self.assertIsNone(speaker.accept(json.loads(os.read(read, 4096))))
+        self.assertIsNone(speaker.accept(unpack(browser.socket.recv(1024))[2]))
         self.assertTrue(speaker.held)
         playing["attributes"]["group_members"] = [PLAYER, OTHER]
         reports.snapshot({PLAYER:playing})
-        self.assertEqual(speaker.accept(json.loads(os.read(read, 4096))), "detach")
+        self.assertEqual(speaker.accept(unpack(browser.socket.recv(1024))[2]), "detach")
         self.assertFalse(reports.active)
 
 
@@ -406,7 +437,7 @@ class WatchTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(ha_link, "_connect", side_effect=[OSError()] * 6 + [ha_link.AccessDenied()]), \
                 patch.object(ha_link.asyncio, "sleep", new_callable=AsyncMock) as sleep, \
                 redirect_stdout(StringIO()):
-            await ha_link.watch("test-only", SOURCE, Mock(), Mock(active={PLAYER}))
+            await ha_link.watch("test-only", Mock(), Mock(active={PLAYER}))
         self.assertEqual([c.args[0] for c in sleep.await_args_list], [1, 2, 4, 5, 5, 5])
 
     async def test_backoff_then_denial_ends_loop_without_sensitive_log(self):
@@ -419,7 +450,7 @@ class WatchTest(unittest.IsolatedAsyncioTestCase):
                 patch.object(ha_link.asyncio, "sleep", new_callable=AsyncMock) as sleep, \
                 redirect_stdout(output):
             session.return_value.__aenter__.return_value = client
-            await ha_link.watch("secret", SOURCE, Mock())
+            await ha_link.watch("secret", Mock(), Mock(active=set()))
         self.assertNotIn("secret", output.getvalue())
         self.assertEqual([c.args[0] for c in sleep.await_args_list], [1, 2])
 
@@ -438,7 +469,7 @@ class WatchTest(unittest.IsolatedAsyncioTestCase):
         client = Mock()
         client.ws_connect.return_value = socket
         with self.assertRaises(ha_link.AccessDenied):
-            await ha_link._connect(client, "secret", SOURCE, Mock())
+            await ha_link._connect(client, "secret", Mock(), Mock())
 
 
 if __name__ == "__main__":

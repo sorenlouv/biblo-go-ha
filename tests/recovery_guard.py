@@ -11,6 +11,7 @@ TEST_TIMER = "timer.example"
 
 from recovery_flow import FakeLink, Guard, MINI, NEST, NATIVE, URI, pair, source, until
 import recovery
+from channel import PACING
 
 KEY = "a"*24
 
@@ -18,7 +19,7 @@ KEY = "a"*24
 class Feed(unittest.TestCase):
     def setUp(self):
         self.out = []
-        self.g = Guard(URI, self.fail, pace=lambda *args: self.out.append(args))
+        self.g = Guard(lambda *args: self.out.append(args))
         self.url = source(NEST, "wav")
         self.sid = (1, 2)
         self.logs = self.enterContext(redirect_stdout(io.StringIO()))
@@ -93,7 +94,7 @@ class Feed(unittest.TestCase):
 class Conditions(unittest.IsolatedAsyncioTestCase):
     async def test_ha_rejoin_does_not_combine_old_delay_with_new_feed(self):
         sent = []
-        g = Guard(URI, lambda *args: sent.append(args), pace=lambda *args: None)
+        g = Guard(lambda *args: sent.append(args))
         self.addCleanup(g.offline)
         url = source(NEST, "wav")
         g.online(object(), pair(NEST, url, "playing"))
@@ -115,12 +116,14 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
 
     def init(self):
         self.received = []
-        self.g = Guard(URI, self.receive)
+        self.g = Guard(self.receive)
         self.link = FakeLink(self.g)
         self.g.message("arm", KEY, MINI)
         self.deadline = 0
 
     def receive(self, verb, key, value=""):
+        if verb in PACING:
+            return  # Feed signals are checked separately in Feed.
         self.received.append(verb)
         reply = dict(error="held", stalled="held", check="checked", seek="seeked", resume="done").get(verb)
         if reply:
@@ -159,7 +162,7 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
                 self.g.states[TEST_TIMER] = {"state":"active", "attributes":{"finishes_at":end}}
             if fault == "unknown":
                 del self.g.states[TEST_TIMER]
-            self.g.message("title", KEY, ["Ny lydbog", time.time() + .5 if fault == "book" else 0])
+            self.g.message("title", KEY, ["Ny lydbog", time.time() + .5 if fault == "book" else 0, None])
             self.assertFalse(self.g.session.original)
             self.assertFalse(self.g.session.title_task)
             if fault == "finished":

@@ -1,7 +1,6 @@
 """Synthetic PCM only. Run python3 -m unittest discover -s tests."""
 
 import json
-import os
 from pathlib import Path
 import socket
 import struct
@@ -20,6 +19,8 @@ class SenderTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.status = Path(temp.name) / "signal.json"
+        self.control = Mock()
+        self.control.recv.side_effect = BlockingIOError
 
     def run_stream(self, steps):
         tx, rx = socket.socketpair(type=socket.SOCK_DGRAM)
@@ -39,7 +40,7 @@ class SenderTest(unittest.TestCase):
                 seen.append(json.loads(self.status.read_text()))
 
         with patch("time.monotonic") as clock, patch("sys.stderr"):
-            sender.relay(capture(), udp, ("127.0.0.1", 6980), sender.header("Biblo"), self.status, rx)
+            sender.relay(capture(), udp, ("127.0.0.1", 6980), self.status, rx)
         blocks = []
         for i, call in enumerate(udp.sendto.call_args_list):
             packet = call.args[0]
@@ -119,27 +120,28 @@ class SenderTest(unittest.TestCase):
             receiver.settimeout(1)
             with patch("sender.time.monotonic", side_effect=[1, 2]):
                 sender.relay([signal, silent], udp, receiver.getsockname(),
-                             sender.header("Biblo"), self.status)
+                             self.status, self.control)
             for index, pcm in enumerate((signal, silent)):
                 expected = b"VBAN\x10\xff\x01\x01Biblo" + bytes(11) + index.to_bytes(4, "little")
                 self.assertEqual(receiver.recv(2048), expected + pcm)
         report = json.loads(self.status.read_text())
         self.assertEqual(report["packets"], 2)
         self.assertEqual(report["dropped"], 0)
-        self.assertEqual(report["peak"], 0)
+        self.assertIsNone(report["feed"])
+        self.assertEqual(report["offset"], 0)
         self.assertGreater(report["last_signal_at"], 0)
-        self.assertEqual(set(report), {"packets", "dropped", "last_signal_at", "updated_at", "peak"})
+        self.assertEqual(set(report), {"packets", "dropped", "last_signal_at", "updated_at", "feed", "offset"})
 
     def test_drop_does_not_retry_or_hold_older_audio(self):
         udp = Mock()
         udp.sendto.side_effect = [BlockingIOError(), None]
         with patch("sender.time.monotonic", side_effect=[1, 2]):
             sender.relay([bytes(1024), b"\x00\x80" * 512], udp, ("127.0.0.1", 6980),
-                         sender.header("Biblo"), self.status)
+                         self.status, self.control)
         self.assertEqual(udp.sendto.call_count, 2)
         self.assertEqual(udp.sendto.call_args.args[0][24:28], b"\x01\0\0\0")
         report = json.loads(self.status.read_text())
-        self.assertEqual((report["packets"], report["dropped"], report["peak"]), (1, 1, 32768))
+        self.assertEqual((report["packets"], report["dropped"]), (1, 1))
 
     def test_short_reads_and_truncated_final_frame(self):
         with patch("sender.select.select", return_value=([1], [], [])), \
@@ -153,12 +155,16 @@ class SenderTest(unittest.TestCase):
 
     def test_disconnect_restarts_only_private_monitor(self):
         private = "unix:/run/biblo/pulse"
-        with patch.dict(os.environ, {"PULSE_SERVER": private}, clear=True), \
+        with patch.dict("os.environ", {"PULSE_SERVER": private}, clear=True), \
+                patch("sender.socket.socket") as socket_factory, \
                 patch("sender.subprocess.Popen") as launch, \
-                patch("sender.relay", side_effect=[TimeoutError(), KeyboardInterrupt()]), \
+                patch("sender.relay", side_effect=[TimeoutError(), KeyboardInterrupt()]) as relay, \
                 patch("sender.time.sleep") as retry, patch("sender.sys.stderr"):
             with self.assertRaises(KeyboardInterrupt):
                 sender.main()
+            socket_factory.assert_any_call(fileno=0)
+            for call in relay.call_args_list:
+                self.assertEqual(call.args[2:4], (("127.0.0.1", 6980), Path("/dev/shm/signal.json")))
             self.assertEqual(launch.call_count, 2)
             for args in launch.call_args_list:
                 command = args.args[0]
@@ -168,12 +174,8 @@ class SenderTest(unittest.TestCase):
             self.assertEqual(launch.return_value.__enter__.return_value.kill.call_count, 2)
             retry.assert_called_once_with(2)
 
-    def test_private_source_and_destination(self):
-        for server, host in [("", "127.0.0.1"), ("tcp:example.org", "127.0.0.1"),
-                             ("unix:/tmp/pulse", "203.1.1.1")]:
-            with patch.dict(os.environ, {"PULSE_SERVER": server, "VBAN_HOST": host}, clear=True):
+    def test_requires_private_audio_socket(self):
+        for server in ("", "tcp:example.org", "unix:/tmp/pulse tcp:example.org"):
+            with patch.dict("os.environ", {"PULSE_SERVER": server}, clear=True):
                 with self.assertRaises(ValueError):
                     sender.main()
-        for name in ["", "ø", "x" * 17]:
-            with self.assertRaises(ValueError):
-                sender.header(name)

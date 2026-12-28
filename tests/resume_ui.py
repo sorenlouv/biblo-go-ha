@@ -77,7 +77,7 @@ def warm_start(browser, switch):
     page.wait_for_function("calls.length === 1")
     assert page.evaluate("calls") == [PLAY]
     assert len(requests) == 1
-    assert requests[0]["standbyId" if switch else "resumeId"] == "a" * 24
+    assert requests[0]["pausedId"] == "a" * 24
     page.evaluate("Object.values(hass.states).forEach(s => s.state = 'playing')")
     frame.locator("#toggle[aria-label=Pause]:enabled").wait_for()
     assert [r["action"] for r in requests] == ["prepare", "loan" if switch else "resume"]

@@ -1,6 +1,5 @@
 """First-run UI on the admin-only ingress panel. No HA credentials or writes."""
 
-import json
 from pathlib import Path
 
 from aiohttp import web
@@ -17,13 +16,13 @@ HEADERS = {
 }
 
 
-def application(options):
+def application(users):
     @web.middleware
     async def ingress(request, handler):
         user = request.headers.get("X-Remote-User-Name")
         if (request.remote != "172.30.32.2" or not user
                 or not request.headers.get("X-Remote-User-Id")
-                or (options.get("users") and user not in options["users"])):
+                or (users and user not in users)):
             raise web.HTTPForbidden()
         response = await handler(request)
         response.headers.update(HEADERS)
@@ -43,7 +42,7 @@ def application(options):
         try:
             proposed = await request.json()
             settings.validate(proposed)
-            if proposed["users"] != (options.get("users") or [request.headers["X-Remote-User-Name"]]):
+            if proposed["users"] != (users or [request.headers["X-Remote-User-Name"]]):
                 raise ValueError
         except (KeyError, ValueError, TypeError, AttributeError):
             raise web.HTTPBadRequest() from None
@@ -58,5 +57,4 @@ def application(options):
 
 
 if __name__ == "__main__":
-    options = json.loads(Path("/tmp/biblo/options.json").read_text())
-    web.run_app(application(options), host="172.30.32.1", port=8973, access_log=None, print=None)
+    web.run_app(application(settings.USERS), host="172.30.32.1", port=8973, access_log=None, print=None)

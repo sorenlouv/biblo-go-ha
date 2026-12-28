@@ -14,9 +14,7 @@ RETENTION = 90 * 86400
 
 
 def _key(work_id, edition):
-    if not isinstance(work_id, str) or not work_id.strip():
-        raise ValueError
-    if edition is not None and (not isinstance(edition, str) or not edition.strip()):
+    if not all(isinstance(part, str) and part.strip() for part in (work_id, edition)):
         raise ValueError
     # The file contains neither literal catalogue identifiers nor account details.
     return sha256(json.dumps([work_id, edition]).encode()).digest()
@@ -54,7 +52,7 @@ class Bookmarks:
             db.execute("DELETE FROM bookmarks WHERE saved <= ?", (time.time() - RETENTION,))
             return db.execute(sql, params).fetchone()
 
-    def _read(self, work_id, edition, *, strict=False):
+    def load(self, work_id, edition, *, strict=False):
         try:
             if self.path.exists():
                 row = self._query("SELECT position, duration, saved FROM bookmarks WHERE key = ?",
@@ -62,20 +60,13 @@ class Bookmarks:
                 if row and not (_valid(row[0], row[1]) and type(row[2]) in (int, float)
                                 and math.isfinite(row[2])):
                     raise ValueError
-                return row
+                if row:
+                    return {"position": row[0], "duration": row[1]}
         except (OSError, sqlite3.Error, ValueError):
             if strict:
                 # Playback must distinguish a locked store from a first listen.
                 raise OSError("Bookmark unavailable") from None
         return None
-
-    def load(self, work_id, edition, *, strict=False):
-        row = self._read(work_id, edition, strict=strict)
-        return {"position": row[0], "duration": row[1]} if row else None
-
-    def age(self, work_id, edition):
-        row = self._read(work_id, edition)
-        return max(0, time.time() - row[2]) if row else None
 
     def save(self, work_id, edition, point):
         if not isinstance(point, dict) or not _valid(point.get("position"), point.get("duration")):

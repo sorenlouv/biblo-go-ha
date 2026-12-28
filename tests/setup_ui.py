@@ -214,7 +214,7 @@ class SetupUI(unittest.TestCase):
 
     def test_completion_event_can_precede_poll(self):
         self.progress = self.completion_event = True
-        self.open(panel="/hassio/ingress/" + SLUG)
+        self.open()
         self.fill()
         self.submit()
         expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=7000)
@@ -290,7 +290,7 @@ class SetupUI(unittest.TestCase):
         self.assertEqual(dict(self.requests)["config/providers/save"]["instance_id"], INSTANCE)
         self.assertNotIn(("config/providers/reconfigure", {"instance_id":"vban_receiver--Unknown"}), self.requests)
 
-    def test_migrated_receiver_can_omit_values_equal_to_the_default(self):
+    def test_receiver_form_can_omit_values_equal_to_the_default(self):
         self.receivers = [{"name":"Biblo GO!", "instance_id":INSTANCE}]
         self.defaults = {**RECEIVER, "bind_ip":"0.0.0.0", "vban_stream_name":"Network AUX"}
         self.transport = {k: v if v != self.defaults[k] else None for k, v in RECEIVER.items()}

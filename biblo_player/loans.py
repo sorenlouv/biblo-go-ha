@@ -1,11 +1,10 @@
 """Read GO!'s digital loan cards and open an existing audiobook in its own player.
 
-Selectors follow DPL's LoanSlider, DigitalLoansModal, ModalMaterialHeader and
-WorkPageButtonsLoggedIn. Only book metadata crosses the browser boundary.
+Only book metadata crosses the browser boundary.
 """
 
 import re
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
@@ -21,7 +20,6 @@ _GUEST = 'button[data-cy="profile-button"][aria-label="Login"]'
 HYDRATION_MS = 12000
 _SLIDER = '[data-cy="loan-slider"]'
 _CARD = '[data-cy="loan-slider-work"]'
-_DETAIL = '[data-cy="loan-details-modal"]'
 _DIALOG = '[role="dialog"]:visible, [role="alertdialog"]:visible, dialog[open]:visible'
 _LOGGED_IN = 'button[data-cy="work-page-button-logged-in"]'
 _LISTEN = _LOGGED_IN + '[aria-label="Lyt til lydbog"]:visible'
@@ -40,8 +38,7 @@ class LoanError(Exception):
 # catalogue query. Read only this query on this tab. Never inspect headers,
 # account API responses, provider checkout requests or browser storage.
 def _lookup(response):
-    if (response.url != HOME + "ap-service/fbi" or response.request.method != "POST"
-            or response.status != 200):
+    if response.url != HOME + "ap-service/fbi" or response.request.method != "POST":
         return None
     try:
         body = response.request.post_data_json
@@ -77,6 +74,8 @@ async def _from_catalogue(lookups, cards):
     titles = await cards.evaluate_all("""cards => cards.map(c =>
         c.querySelector('img[alt]')?.alt.trim() || '')""")
     for response, identifiers in reversed(lookups):
+        if response.status != 200:
+            continue
         try:
             data = await response.json()
             if data.get("errors"):
@@ -95,80 +94,22 @@ async def _from_catalogue(lookups, cards):
                         break
                     continue
                 work_id = work["workId"]
-                if not WORK_ID.fullmatch(work_id):
+                pid = edition["pid"]
+                if not WORK_ID.fullmatch(work_id) or not _PID.fullmatch(pid) or work_id in books:
                     break
                 cover = edition.get("cover") or {}
                 books[work_id] = {
-                    "id": work_id, "title": name,
+                    "id": work_id, "edition": pid, "title": name,
                     "author": ", ".join(c["display"] for c in work.get("creators") or []
                                         if c.get("display")),
                     "cover": cover_url((cover.get("small") or {}).get("url")) or
                              cover_url(cover.get("thumbnail")),
                 }
-                pid = edition.get("pid")
-                if isinstance(pid, str) and _PID.fullmatch(pid):
-                    books[work_id]["edition"] = pid
             else:
-                return list(books.values())
+                return books
         except (BrowserError, AttributeError, IndexError, KeyError, TypeError, ValueError):
             continue
-    return None
-
-
-# Avoid reading personal details elsewhere on the profile. A work can have
-# several editions. Use the typed work link from "Dit lån", never its ISBN,
-# the loan ID or the manifestation's PID. The larger image is lazy-loaded.
-_METADATA = """card => {
-    const link = card.matches('a') ? card : card.querySelector('a[href^="/work/"]');
-    if (!link || link.origin !== location.origin) return null;
-    const url = new URL(link.href);
-    if (!url.pathname.startsWith('/work/')) return null;
-    const type = url.searchParams.get('type');
-    if (type !== 'AUDIO_BOOK_ONLINE') return {type};
-    const title = card.querySelector('.text-typo-heading-5')?.textContent ||
-        link.textContent.trim() || card.querySelector('img[alt]')?.alt || '';
-    const author = card.querySelector('p.text-typo-subtitle-sm')?.textContent || '';
-    const srcset = card.querySelector('img[srcset]')?.srcset || '';
-    const cover = srcset.split(',').map(s => s.trim().split(/\\s+/))
-        .find(([, size]) => size === '240w')?.[0] || card.querySelector('img')?.src || '';
-    return {path: url.pathname, edition: url.searchParams.get('edition'), title: title.trim(), author: author.trim(), cover};
-}"""
-
-
-def _book(meta):
-    if not meta or "path" not in meta:
-        return None
-    work_id = unquote(meta["path"].removeprefix("/work/"))
-    if not WORK_ID.fullmatch(work_id) or not meta["title"]:
-        return None
-    book = {"id": work_id, "title": meta["title"], "author": meta["author"].removeprefix("Af "),
-            "cover": cover_url(meta["cover"])}
-    if isinstance(meta.get("edition"), str) and _PID.fullmatch(meta["edition"]):
-        book["edition"] = meta["edition"]
-    return book
-
-
-async def _details(page, card):
-    # The current UI has a button per card, even for offscreen works. Only
-    # this details button may be activated while browsing. Older links need
-    # no clicks. Do not select any of the dialog's loan actions.
-    if await card.evaluate("el => el.matches('a') || !!el.querySelector('a[href]')"):
-        return await card.evaluate(_METADATA)
-    if not await card.evaluate("""el => el.matches('button[type="button"]') &&
-            el.querySelector(':scope > .sr-only')?.textContent.trim() === 'Vis detaljer'"""):
-        raise LoanError()
-    await card.dispatch_event("click")
-    detail = page.locator(_DETAIL)
-    await detail.locator('a[href^="/work/"]').wait_for(state="attached", timeout=5000)
-    meta = await detail.evaluate(_METADATA)
-    dialog = page.locator('[role="dialog"]').filter(has=detail)
-    close = dialog.locator('button[data-cy="global-sheet-close-button"][aria-label="Luk"]')
-    if await close.count():
-        await close.dispatch_event("click")
-    else:
-        await page.keyboard.press("Escape")
-    await detail.wait_for(state="detached", timeout=2000)
-    return meta
+    raise LoanError("unmatched")
 
 
 async def _wait_for_content(page, selector):
@@ -205,38 +146,14 @@ async def _read_profile(page, lookups):
             await cards.first.wait_for(state="attached", timeout=2500)
         except BrowserTimeout:
             if await empty.count() and not lookups:
-                return []
+                return {}
             raise LoanError("unmatched") from None
 
-    books = await _from_catalogue(lookups, cards)
-    if books is not None:
-        return books
-
-    # Compatibility path for GO! versions without a client catalogue query.
-    # Do not let an unrecognised card hide other readable books.
-    found = {}
-    unknown = False
-    for index in range(await cards.count()):
-        try:
-            meta = await _details(page, cards.nth(index))
-            if meta and meta.get("type") in _OTHER_MEDIA:
-                continue
-            book = _book(meta)
-            if book:
-                found[book["id"]] = book
-            else:
-                unknown = True
-        except (LoanError, BrowserTimeout):
-            unknown = True
-            if await page.locator(_DIALOG).count():
-                break
-    if unknown and not found:
-        raise LoanError("unmatched")
-    return list(found.values())
+    return await _from_catalogue(lookups, cards)
 
 
 async def get_loans(page):
-    """Refresh a dedicated, non-player page. Empty list means no audio loans."""
+    """Index current audiobook loans by work ID on a dedicated, non-player page."""
     lookups = []
 
     def catalogue_response(response):
@@ -266,12 +183,12 @@ async def get_loans(page):
 
 def edition_url(book_id, edition):
     url = work_url(book_id)
-    if edition and _PID.fullmatch(edition):
+    if edition:  # Previews have no borrowed edition.
         url += "&edition=" + quote(edition, safe="")
     return url
 
 
-async def open_loan(page, book_id, edition=None, *, navigated=False, check=None):
+async def open_loan(page, book_id, edition, *, navigated, check):
     """Open an explicitly selected existing loan. Caller controls Play/Pause."""
     try:
         url = edition_url(book_id, edition)
@@ -289,8 +206,7 @@ async def open_loan(page, book_id, edition=None, *, navigated=False, check=None)
             raise LoanError("session")
         # DPL only shows this control when an active audiobook loan exists.
         # Neither "Lån", "Prøv", nor a retry/takeover dialog may match.
-        if check:
-            await check()
+        await check()
         # A Playwright auto-waiting click can fire after a later Stop or
         # select a different button following navigation. Check and click
         # exactly once in the same browser turn.

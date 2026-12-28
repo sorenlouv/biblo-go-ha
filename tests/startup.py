@@ -1,13 +1,12 @@
 """Actual GO! control path with offline synthetic loan pages and simulated HA/Cast."""
 import asyncio
 import json
-from pathlib import Path
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from playback import BOOK, EDITION, OTHER, PLAYER, NEST, PlayerFixture
-from recovery_flow import FakeLink, Guard, Rescue, URI, until
+from playback import BOOK, EDITION, OTHER, PLAYER, NEST, PlayerFixture, library
+from recovery_flow import FakeLink, Guard, URI, until
 from main import Remote
 from loans import edition_url
 from shelf import player_state
@@ -23,13 +22,11 @@ class Startup(PlayerFixture):
         await self.page.close()
         context = await self.browser.new_context()
         self.page = await context.new_page()
-        with patch.object(Path, "read_text", return_value=json.dumps(dict(users=[], source=URI))):
-            self.remote = Remote(self.page.context)
+        self.remote = Remote(self.page.context, lambda *args: self.g.message(*args))
         self.remote.input_data = AsyncMock(side_effect=lambda body: body)
         self.s = self.remote.shelf
         self.s.marks = self.marks
-        self.s.cache = [BOOK, OTHER]
-        self.s.editions = {BOOK["id"]: EDITION}
+        self.s.cache = library()
         self.s.refresh_at = time.monotonic()
         self.requests = []
         self.ready = asyncio.Event()
@@ -41,8 +38,7 @@ class Startup(PlayerFixture):
             if not req.request.frame.page.is_closed():
                 await req.fulfill(content_type="text/html; charset=utf-8", body=LISTEN)
         await self.page.context.route("**/*", route)
-        self.g = Guard(URI, lambda *args: self.s.rescue.message(*args))
-        self.s.rescue = Rescue(self.s, self.g.message)
+        self.g = Guard(lambda *args: self.s.rescue.message(*args))
         self.link = FakeLink(self.g, NEST)
         self.addAsyncCleanup(self.cleanup)
 
@@ -66,6 +62,19 @@ class Startup(PlayerFixture):
         self.link.cast_state("paused")
         await self.event("playing", "paused")
         self.assertEqual(self.saved(), 610)
+
+    async def test_stop_while_switching_books_prevents_late_listen_click(self):
+        await self.start()
+        self.ready.clear()
+        starting = asyncio.create_task(self.s.play(dict(action="loan", id=OTHER["id"], output=NEST)))
+        await until(lambda: self.requests)
+        stop = asyncio.create_task(self.s.play(dict(action="stop")))
+        await until(lambda: self.s.cancelled)
+        self.ready.set()
+        result, stopped = await asyncio.gather(starting, stop)
+        self.assertEqual((result.status, stopped.status), (409, 200))
+        self.assertEqual(await self.page.evaluate("clicks"), 0)
+        self.assertEqual(await self.page.evaluate("played"), [])
 
     async def test_preload_during_cast_never_plays_or_changes_active_page(self):
         self.ready.clear()
@@ -101,7 +110,8 @@ class Startup(PlayerFixture):
         async def sample(tick):
             await self.move(300+tick)
             now = 1000+tick
-            meter = dict(updated_at=now, last_signal_at=now-.2, packets=172*tick, dropped=0)
+            meter = dict(updated_at=now, last_signal_at=now-.2, packets=172*tick, dropped=0,
+                         feed=self.g.feed[3], offset=0)
             with patch("rescue.time") as clock, patch("rescue.report", return_value=meter):
                 clock.time.return_value = now
                 clock.monotonic.return_value = start + tick
@@ -114,6 +124,7 @@ class Startup(PlayerFixture):
         self.link.cast_state("playing")
         self.g.report(NEST, "playing", self.link.url, self.link.sid, 23.1)
         self.g.session.active_since -= 2
+        self.g.flow_since = self.g.session.active_since
         for tick in range(3, 25):
             state = await sample(tick)
             self.assertTrue(state["playing"])  # Pause is still the correct action.
@@ -144,7 +155,7 @@ class Startup(PlayerFixture):
 
     async def test_replace_paused_book_without_echoing_old_book(self):
         await self.paused()
-        reply = await self.prepare(OTHER, standbyId=self.s.timeline_id)
+        reply = await self.prepare(OTHER, pausedId=self.s.timeline_id)
         self.assertTrue(reply["reuse"])
         self.link.state("playing")
         self.link.cast_state("playing")
@@ -173,7 +184,7 @@ class Startup(PlayerFixture):
     async def test_timer_expiry_cancels_waiting_switch(self):
         await self.paused()
         self.s.sleep_until = time.time() + 30
-        reply = await self.prepare(OTHER, standbyId=self.s.timeline_id, sleepUntil=self.s.sleep_until)
+        reply = await self.prepare(OTHER, pausedId=self.s.timeline_id, sleepUntil=self.s.sleep_until)
         self.assertTrue(reply["reuse"])
         await self.s.prepared.loading
         self.s.sleep_until = time.time() - 1
@@ -188,7 +199,7 @@ class Startup(PlayerFixture):
         await self.paused()
         self.link.sid = (2,1)
         self.link.cast_state("paused")
-        reply = await self.prepare(OTHER, standbyId=self.s.timeline_id)
+        reply = await self.prepare(OTHER, pausedId=self.s.timeline_id)
         self.assertFalse(reply["reuse"])
         await self.s.prepared.loading
         self.assertFalse(await self.playing())
@@ -196,7 +207,7 @@ class Startup(PlayerFixture):
     async def test_stop_during_navigation_does_not_replace_paused_player(self):
         await self.paused()
         self.ready.clear()
-        reply = await self.prepare(OTHER, standbyId=self.s.timeline_id)
+        reply = await self.prepare(OTHER, pausedId=self.s.timeline_id)
         await until(lambda: self.requests)
         starting = asyncio.create_task(self.redeem(reply, OTHER))
         await asyncio.sleep(.025)
@@ -210,14 +221,13 @@ class Startup(PlayerFixture):
 
     async def test_edition_change_or_takeover_during_load_cannot_click(self):
         for fault in ("edition", "takeover", "login", "expiry"):
-            self.s.cache = [BOOK, OTHER]
-            self.s.editions[BOOK["id"]] = EDITION
+            self.s.cache = library()
             reply = await self.prepare()
             p = self.s.prepared
             await p.loading
             await p.page.locator("button:visible").wait_for()
             if fault == "edition":
-                self.s.editions[BOOK["id"]] = "other"
+                self.s.cache[BOOK["id"]]["edition"] = "other"
             elif fault == "login":
                 self.s.clear_library()
             elif fault == "takeover":
@@ -232,7 +242,7 @@ class Startup(PlayerFixture):
     async def test_five_second_rewind_does_not_reload_current_loan(self):
         await self.paused()
         self.s.paused_at -= 231
-        reply = await self.prepare(resumeId=self.s.timeline_id)
+        reply = await self.prepare(pausedId=self.s.timeline_id)
         self.assertTrue(reply["reuse"])
         self.link.state("playing")
         self.link.cast_state("playing")
@@ -246,7 +256,7 @@ class Startup(PlayerFixture):
         import timeline
         await self.paused()
         self.s.paused_at -= 90
-        reply = await self.prepare(resumeId=self.s.timeline_id)
+        reply = await self.prepare(pausedId=self.s.timeline_id)
         self.link.state("playing")
         self.link.cast_state("playing")
         real = timeline.seek
@@ -264,7 +274,7 @@ class Startup(PlayerFixture):
     async def test_away_while_claim_waits_for_browser_lock(self):
         await self.paused()
         self.s.paused_at -= 90
-        reply = await self.prepare(resumeId=self.s.timeline_id)
+        reply = await self.prepare(pausedId=self.s.timeline_id)
         self.link.state("playing")
         self.link.cast_state("playing")
         async with self.remote.lock:
@@ -282,7 +292,7 @@ class Startup(PlayerFixture):
         status = await self.s.books(type("Req", (), {"query": {}})())
         self.assertEqual(json.loads(status.body)["source"], URI)
         self.assertIn("error", await self.prepare({"id": "unavailable"}))
-        reply = await self.prepare(resumeId=self.s.timeline_id)
+        reply = await self.prepare(pausedId=self.s.timeline_id)
         self.assertFalse(reply["reuse"])
         self.assertFalse(self.requests)
 

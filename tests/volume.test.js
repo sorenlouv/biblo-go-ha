@@ -37,9 +37,8 @@ async function mount(android = true) {
   const window = {parent:{document,location}, frameElement:{checkVisibility:() => env.visible}};
   const {v, speakers} = vm.runInNewContext(code + `
     const speakers = new Speakers();
-    speakers.configure(config);
+    speakers.configure({speakers:config, source:"${source}"});
     speakers.id = "${living}";
-    speakers.source = "${source}";
     const v = new Volume(speakers, () => env.active, level => env.level = level, () => env.failed = true);
     ({v, speakers})`, {
     navigator:{userAgent:android ? "Android Home Assistant/2026.12" : "Android Chrome"},
@@ -55,9 +54,9 @@ async function mount(android = true) {
   return {v, states, hass, speakers, env, document, location, calls, events, button, timers, subscriptions};
 }
 
-test("the sidebar, Apps and legacy ingress routes can own Android volume", async () => {
+test("only the sidebar and Apps routes can own Android volume", async () => {
   const {v, location} = await mount();
-  for (const prefix of ["/", "/app/", "/hassio/ingress/"]) {
+  for (const prefix of ["/", "/app/"]) {
     location.pathname = prefix + "42a19fa3_biblo_player";
     assert.ok(v.foreground());
   }
@@ -137,7 +136,7 @@ test("idle volume follows the selected pair, without claiming Play or Android bu
 
 test("idle volume requires a usable solo pair and never overrides active media", async () => {
   for (const change of [
-    m => m.speakers.id = null, m => m.speakers.id = "manual",
+    m => m.speakers.id = null, m => m.speakers.id = "unknown",
     m => m.hass.connected = false, m => m.hass.connection.connected = false,
     m => delete m.states[audio], m => delete m.states[living],
     m => m.states[audio].state = "unavailable", m => m.states[living].state = "unknown",
@@ -228,7 +227,7 @@ test("once invalid, neither touch nor delayed Android commands can change volume
   for (const invalidate of [
     m => m.env.active = false, m => m.document.hidden = true, m => m.env.visible = false,
     m => m.env.focused = false, m => m.location.pathname = "/lovelace",
-    m => m.hass.connection.connected = false, m => m.speakers.id = "manual",
+    m => m.hass.connection.connected = false, m => m.speakers.id = "unknown",
     m => m.speakers.id = room, m => m.states[living].attributes.group_members = [living,room],
     m => m.states[room] = {state:"idle",attributes:{group_members:[room,living]}},
     m => m.states[room] = structuredClone(m.states[living]), m => delete m.states[audio],

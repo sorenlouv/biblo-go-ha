@@ -12,9 +12,8 @@ from speaker_sync import Reports
 
 async def run():
     channel = Channel(int(os.environ.pop("GUARD_FD")))
-    source = os.environ.pop("BIBLO_SOURCE")
-    guard = Guard(source, channel.send, pace=channel.send)
-    reports = Reports(int(os.environ.pop("SPEAKER_FD")), source)
+    guard = Guard(channel.send)
+    reports = Reports(channel.send)
 
     async def renew():
         while True:
@@ -37,7 +36,7 @@ async def run():
 
     tasks = [asyncio.create_task(coro) for coro in (
         channel.read(guard.message), observe(), renew(),
-        ha_link.watch(os.environ.pop("SUPERVISOR_TOKEN"), source, guard, reports),
+        ha_link.watch(os.environ.pop("SUPERVISOR_TOKEN"), guard, reports),
     )]
     try:
         # ha_link retries transient failures internally. A permanent denial or
@@ -46,7 +45,6 @@ async def run():
         for task in done:
             task.result()
     finally:
-        os.close(reports.fd)
         guard.offline()
         for task in tasks:
             task.cancel()

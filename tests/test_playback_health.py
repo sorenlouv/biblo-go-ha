@@ -20,10 +20,20 @@ class Display(unittest.TestCase):
     def sample(self, tick, *, delay=0, pos=None, signal=None, kind="delay", **changes):
         data = dict(updated_at=100+tick, last_signal_at=100+(tick if signal is None else signal),
                     packets=int(172*(tick+1)), dropped=0)
+        if "feed" not in changes and "offset" not in changes:
+            data.update(feed="a"*24, offset=0)
         state = dict(playing=True, duration=3600, position=300+tick if pos is None else pos)
         self.view.sample(state, {**data, **changes}, 100+tick, tick)
         self.view.output = tick, kind, delay
         return self.view.display(tick)
+
+    def test_start_position_survives_waiting_for_the_first_feed(self):
+        for tick in range(1, 4):
+            self.assertEqual(self.sample(tick, feed=None, offset=0), ("waiting", None))
+        self.assertEqual(self.view.first, 301)
+        self.assertFalse(self.view.confirmed)
+        self.assertEqual(self.sample(4), ("waiting", None))
+        self.assertEqual(self.view.first, 301)
 
     def test_twenty_three_seconds_of_silence_on_a_book_switch(self):
         for tick in range(1, 25):
@@ -167,6 +177,13 @@ class Display(unittest.TestCase):
                                          feed="2"*24, offset=0), ("waiting", None))
         self.assertEqual(self.sample(10, delay=3, feed="2"*24, offset=0), ("ready", 307))
 
+    def test_counters_without_a_feed_and_offset_cannot_establish_playout(self):
+        for tick in range(1, 6):
+            data = dict(updated_at=100+tick, last_signal_at=100+tick, packets=tick, dropped=0)
+            self.view.sample(dict(playing=True, duration=100, position=tick), data, 100+tick, tick)
+        self.assertFalse(self.view.samples)
+        self.assertFalse(self.view.confirmed)
+
     def test_invalid_wire_observations_cannot_reuse_old_ready_state(self):
         bad = ({"feed": "a"*24}, {"offset": 0},
                *({"feed": value, "offset": 0} for value in (None, 42, "a"*23, "A"*24, "g"*24, [])),
@@ -228,7 +245,7 @@ class Source(unittest.TestCase):
                     state = dict(loaded=True, playing=True, position=min(tick, 101), duration=3600)
                     self.assertEqual(self.progress.observe(state, report(), tick, tick), tick == 109)
             with patch("playback_health.SIGNAL", path), patch("sender.time") as clock:
-                sender.relay(blocks(), udp, ("127.0.0.1", 6980), sender.header("Biblo"), path)
+                sender.relay(blocks(), udp, ("127.0.0.1", 6980), path, Mock(recv=Mock(side_effect=BlockingIOError)))
             self.assertEqual(udp.sendto.call_count, 10)
 
     def test_moving_book_and_quiet_passages_for_two_hours(self):

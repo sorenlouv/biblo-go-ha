@@ -31,6 +31,11 @@ function mount({ state = "idle", group = [], allow = false, uri = source } = {})
     states: {[id]: {state, attributes: { group_members: group } }, [castAudio]:cast(state)},
     callService: (...args) => {
       calls.push(args);
+      if (args[1] === "play_media") {
+        const player = args[2].entity_id;
+        hass.states[player] = biblo("playing");
+        hass.states[player === mini ? castMini : castAudio] = cast("playing", player);
+      }
       if (args[1] === "media_pause") {
         const receiver = args[2].entity_id;
         if (![castAudio,castMini].includes(receiver)) throw new Error("VBAN cannot pause");
@@ -43,16 +48,15 @@ function mount({ state = "idle", group = [], allow = false, uri = source } = {})
     api, AbortSignal,
     setTimeout, document:{hidden:false}, window: {parent: {document: {querySelector: () => ({hass})}}, confirm: () => allow},
   });
-  speakers.configure(config);
+  speakers.configure({speakers:config, source:uri});
   speakers.id = id;
-  speakers.source = uri;
   return {calls, speakers, hass};
 }
 
 test("no autoplay, no volume change, only selected MA player", async () => {
   const { calls, speakers } = mount();
   assert.equal(calls.length, 0);
-  await speakers.connect();
+  await speakers.connect(async () => ({ticket:"book"}));
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["media_player", "play_media", {
     entity_id: id, media_content_type: "music", media_content_id: source,
   }]]);
@@ -60,7 +64,7 @@ test("no autoplay, no volume change, only selected MA player", async () => {
 test("rejects offline, grouped and unconfirmed busy speakers", async () => {
   for (const options of [{state: "unavailable"}, {group: [id, "other"]}, {state: "playing"}]) {
     const {calls, speakers} = mount(options);
-    await assert.rejects(speakers.connect());
+    await assert.rejects(speakers.connect(assert.fail));
     assert.equal(calls.length, 0);
   }
 });
@@ -164,7 +168,7 @@ test("a matching Cast stream may rebuffer during a book switch", async () => {
 test("resuming a book on an already connected speaker doesn't recast", async () => {
   const {calls, speakers, hass} = mount({state:"playing"});
   hass.states[id] = biblo("playing");
-  await speakers.connect();
+  await speakers.connect(assert.fail);
   assert.equal(calls.length, 0);
   await speakers.stop();
   assert.equal(calls[0][1], "media_stop");
@@ -185,7 +189,7 @@ test("never stop another source, never wake a second speaker", async () => {
   hass.states[id].attributes.source = "Spotify";
   hass.states[mini] = {state:"playing", attributes:{source:"Biblo GO!"}};
   await speakers.stop();
-  await assert.rejects(speakers.connect(), /other/);
+  await assert.rejects(speakers.connect(assert.fail), /other/);
   assert.equal(calls.length, 0);
 });
 
@@ -213,7 +217,7 @@ test("Mini pauses through native Cast, then resumes through MA without toggling 
   hass.states[castMini] = cast("playing", mini);
   await speakers.pause();
   await speakers.pause();
-  await speakers.connect();
+  await speakers.connect(async () => ({ticket:"book"}));
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
     ["media_player", "media_pause", {entity_id:castMini}],
     ["media_player", "play_media", {entity_id:mini,media_content_type:"music",media_content_id:source}],
@@ -267,7 +271,7 @@ test("detach old book before Cast resume, wait through startup and pause bufferi
       player.state = hass.states[castAudio].state = service === "media_pause" ? "paused" : "playing";
     }, 20);
   };
-  await speakers.connect(async () => { prepared = true; });
+  await speakers.connect(async () => { prepared = true; return {ticket:"book"}; });
   assert.equal(player.state, "playing");
   player.state = "buffering";
   await speakers.pause();
@@ -316,7 +320,7 @@ test("a title suffix cannot claim a different source or bypass the second-room g
                        {media_content_id:"http://192.0.2.10:8097/flow/other"}]) {
     const {calls,speakers,hass,receiver} = pausedPair();
     Object.assign(hass.states[receiver].attributes, named, wrong);
-    await assert.rejects(speakers.connect(), /changed/);
+    await assert.rejects(speakers.connect(assert.fail), /changed/);
     hass.states[id].state = hass.states[receiver].state = "playing";
     await assert.rejects(speakers.pause(), /pause/);
     await assert.rejects(speakers.stop(), /changed/);

@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "biblo_player"))
 from aiohttp import web
@@ -16,10 +16,8 @@ class IngressTest(unittest.IsolatedAsyncioTestCase):
         self.page.evaluate = AsyncMock(return_value=True)
         self.page.keyboard.insert_text = AsyncMock()
         self.page.screenshot = AsyncMock(return_value=b"frame")
-        options = json.dumps({"users": ["owner"], "source": "uri"})
-        with patch.object(Path, "read_text", return_value=options):
-            self.remote = main.Remote(Mock(pages=[self.page]))
-        self.request = Mock(remote="172.30.32.2", headers={"X-Remote-User-Name": "owner"})
+        self.remote = main.Remote(Mock(pages=[self.page]), Mock())
+        self.request = Mock(remote="172.30.32.2", headers={"X-Remote-User-Name": "demo"})
 
     async def test_no_access_by_username_alone(self):
         self.request.remote = "192.0.2.30"

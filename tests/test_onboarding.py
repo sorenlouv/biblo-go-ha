@@ -27,10 +27,11 @@ class FirstRun(unittest.IsolatedAsyncioTestCase):
         _, command, env = execute.call_args.args
         self.assertIn("--reuid=biblo", command)
         self.assertEqual(command[-1], "/app/onboarding.py")
-        self.assertEqual(set(env), {"PATH", "LANG"})
+        self.assertEqual(set(env), {"PATH", "LANG", "BIBLO_CONFIG"})
+        self.assertEqual(json.loads(env["BIBLO_CONFIG"]), {"users": []})
 
-    async def request(self, route, *, peer="172.30.32.2", user="demo", options=None, proposed=None):
-        app = onboarding.application(options or {})
+    async def request(self, route, *, peer="172.30.32.2", user="demo", users=(), proposed=None):
+        app = onboarding.application(users)
         headers = {"X-Remote-User-Name":user, "X-Remote-User-Id":"user", "Content-Type":"application/json"}
         request = make_mocked_request("POST" if proposed else "GET", route, headers=headers,
                                       app=app).clone(remote=peer)
@@ -40,7 +41,7 @@ class FirstRun(unittest.IsolatedAsyncioTestCase):
         return await app._handle(request)
 
     async def test_only_named_ingress_users_and_only_an_existing_user_on_reconfiguration(self):
-        for args in ({"peer":"192.0.2.10"}, {"user":""}, {"options":{"users":["other"]}}):
+        for args in ({"peer":"192.0.2.10"}, {"user":""}, {"users":["other"]}):
             with self.assertRaises(web.HTTPForbidden):
                 await self.request("/identity", **args)
         result = await self.request("/identity")
