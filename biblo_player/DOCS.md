@@ -7,9 +7,9 @@ Vælg Chromecast i Music Assistant. Højttaleren skal også findes i Google Cast
 ## Første start
 
 1. Åbn Biblo GO! i Home Assistant. Indsæt adressen fra bibliotekets GO!-side.
-2. Vælg de ønskede højttalere. Appen viser kun entydige match mellem Music Assistant og Google Cast.
-3. Vælg **Gem og genstart appen**. Appen opretter lydkilden **Biblo GO!** med VBAN Receiver, hvis den mangler.
-4. Log ind via personikonet, og vælg **Mine lån**.
+2. Vælg højttalere der skal afspilles fra
+3. Vælg **Gem og genstart appen**. Appen opretter lydkilden **Biblo GO!**
+4. I Biblo Go HA app'en skal du logge dig ind via personikonet, og vælg **Mine lån**.
 
 Slå **Vis opsætning** (`setup`) til under **Konfiguration**, og genstart appen for at ændre opsætningen.
 
