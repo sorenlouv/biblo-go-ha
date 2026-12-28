@@ -28,7 +28,8 @@ STABLE_PLAYBACK = 1.5
 # fails. Its receiver app closes about ten seconds after going idle.
 QUIET = 1
 # What our own Cast connection may show for the stream an outage ended.
-GONE = ("away", "idle", "error")
+# "disconnected" stays until the reconnected receiver reports its media.
+GONE = ("away", "idle", "error", "disconnected")
 BUDGET = 3
 WINDOW = 600
 SESSION_LIMIT = 5
@@ -562,7 +563,10 @@ class Guard:
         if s.phase == "armed" and self.unreachable(s.player):
             self.lose(s)
             return
-        if raw == "disconnected" or s.rejoining:
+        # After an outage our new Cast connection shows no Biblo session
+        # until the replacement loads. The error path keeps the failed one.
+        stale = s.outage and raw in GONE and not s.fresh_cast
+        if not stale and (raw == "disconnected" or s.rejoining):
             # Either view may buffer first. Only the same stream playing
             # on both sides can restore observation after a channel change.
             s.active_since = None
@@ -585,9 +589,6 @@ class Guard:
                 return
             s.original = url, sid
             self.verified = s.key, s.player, s.original
-        # After an outage our new Cast connection shows no Biblo session
-        # until the replacement loads. The error path keeps the failed one.
-        stale = s.outage and raw in GONE and not s.fresh_cast
         if not snap or (raw in ("paused", "away", "idle") and not stale) or not all(
                 st in ("idle", "playing", "buffering") for st in snap[:2]):
             self.cancel("source or speaker changed")

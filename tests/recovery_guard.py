@@ -781,7 +781,8 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.g.session)
         self.lose(idle=False)
         self.assertEqual(self.received, ["outage"])
-        self.back()
+        # The reconnected receiver may not have reported its media yet.
+        self.back(cast="disconnected")
         await until(lambda: "committed" in self.received)
 
     async def test_outage_gives_up_on_a_busy_muted_or_unobserved_speaker(self):
