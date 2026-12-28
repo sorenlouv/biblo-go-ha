@@ -60,7 +60,10 @@ class SignIn:
     def __init__(self, remote, manual=MANUAL):
         self.remote = remote
         self.shelf = remote.shelf
+        # Keep the existing account-change pause across upgrades. A lost
+        # response after sending a PIN is a stricter, independent stop.
         self.manual = manual
+        self.incomplete = manual.with_name("login-incomplete")
         self.lock = asyncio.Lock()
         self.pending = None
         self.generation = 0
@@ -84,6 +87,20 @@ class SignIn:
                          or shelf.pending or shelf.queue.items or shelf.sleep_until or shelf.rescue.held
                          or shelf.cleanup_pause or shelf.save_error or shelf.link.player))
 
+    def confirmed(self):
+        self.manual.unlink(missing_ok=True)
+        self.incomplete.unlink(missing_ok=True)
+
+    def local_stop(self, owner):
+        if owner not in ("local", "confirmed"):
+            return None
+        if self.incomplete.exists():
+            return "manual"
+        if self.manual.exists():
+            return "account-paused" if owner == "local" else None
+        # An explicit confirmation applies only to the current account pause.
+        return "expired" if owner == "confirmed" else None
+
     async def account(self, *, fresh=False):
         if not fresh and self.shelf.guest_at and time.monotonic() - self.shelf.guest_at < 30:
             return "guest"
@@ -94,7 +111,7 @@ class SignIn:
         except loans.LoanError as error:
             return "guest" if error.code == "login" else "unknown"
         # Also recognize a parent who completed a challenge in GO!.
-        self.manual.unlink(missing_ok=True)
+        self.confirmed()
         return "signed-in"
 
     async def dismiss_own_form(self, owner):
@@ -115,8 +132,8 @@ class SignIn:
                     state = await self.account()
                     if state != "guest":
                         return {"state":state}
-                    if owner == "local" and self.manual.exists():
-                        return {"state":"manual"}
+                    if stop := self.local_stop(owner):
+                        return {"state":stop}
                     return await self.open_form(owner)
             except (BrowserError, OSError, TimeoutError):
                 return {"state":"unknown"}
@@ -175,8 +192,13 @@ class SignIn:
                         return "expired"
                     # A lost response might mean a rejected PIN or a challenge.
                     # Persist the stop *before* submitting, including across updates.
-                    if owner == "local":
+                    if stop := self.local_stop(owner):
+                        return stop
+                    # Older releases understand only the manual stop. Also
+                    # suppress automatic retries after a failed shelf login.
+                    if not self.manual.exists():
                         self.manual.touch(exist_ok=False)
+                    self.incomplete.touch(exist_ok=owner.startswith("ingress:"))
                     if not await attempt.form.evaluate(FORM, {**attempt.branch, **fields}):
                         return "expired"
                     fields.clear()
@@ -186,7 +208,7 @@ class SignIn:
                         return "unknown"
                     # A catalogue outage after a confirmed login must not
                     # permanently suppress sign-in after the next restart.
-                    self.manual.unlink(missing_ok=True)
+                    self.confirmed()
                     self.shelf.invalidate_library()
                     self.generation += 1
                     if await self.account(fresh=True) != "signed-in":

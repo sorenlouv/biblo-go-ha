@@ -62,20 +62,21 @@ async def serve(login, reader, writer):
                     state = await login.account(fresh=True)
                 await send(dict(state=state, build=build(), host=GO_HOST))
                 return
-            if action != b"restore\n":
+            if action not in (b"restore\n", b"confirm\n"):
                 return
-            result = await login.prepare("local")
+            owner = "confirmed" if action == b"confirm\n" else "local"
+            result = await login.prepare(owner)
             ticket = result.get("ticket")
             await send(dict(result, build=build(), host=GO_HOST))
             if ticket:
                 line = await asyncio.wait_for(reader.readline(), 15)
                 if line.endswith(b"\n") and isinstance(fields := json.loads(line), dict):
                     del line
-                    await send(dict(state=await login.submit("local", ticket, fields)))
+                    await send(dict(state=await login.submit(owner, ticket, fields)))
     except Exception:
         # Never log a malformed message, account value or browser exception.
         return
     finally:
         writer.close()
         if ticket:
-            await login.cancel("local", ticket)
+            await login.cancel(owner, ticket)

@@ -68,7 +68,8 @@ En administrator kan oprette undermappen `login` som root med rettighederne
 Den er som standard slået fra og åbner ingen netværksport. Den tilbyder kun
 status, kontrol af login og en enkelt loginhandling til en lokal root-proces.
 Når du åbner GO! i browseren, sætter appen automatisk login på pause, så du
-kan logge ud eller skifte konto. Det kræver et bekræftet login at aktivere
-det igen. Det samme gælder, hvis et automatisk login bliver afbrudt.
+kan logge ud eller skifte konto. Du kan bekræfte dit kontovalg på den
+betroede computer for at logge ind én gang. Hvis et automatisk login
+bliver afbrudt eller afvist, skal du selv logge ind på boghylden.
 Brug kun funktionen, hvis du har tillid til alle apps med root-adgang til mappen.
 Fjern mappen, mens appen er stoppet, for at slå funktionen fra.

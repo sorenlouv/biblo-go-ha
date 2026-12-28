@@ -161,9 +161,12 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             fields = fixture_fields()
             self.assertEqual(await self.login.submit("local", ticket, fields), "unknown")
             self.assertFalse(fields)
-        self.assertTrue(self.block.exists())
+        self.assertTrue(self.login.incomplete.exists())
+        self.assertTrue(self.block.exists())  # Earlier releases respect this too.
         self.login = SignIn(self.remote, self.block)
         self.assertEqual(await self.login.prepare("local"), {"state":"manual"})
+        self.block.touch()  # Even visiting the account view cannot allow another attempt.
+        self.assertEqual(await self.login.prepare("confirmed"), {"state":"manual"})
         self.reject = False
         ticket = await self.ready()
         self.assertEqual(await self.login.submit(USER, ticket, fixture_fields()), "signed-in")
@@ -193,7 +196,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.block.exists())
         self.login = self.remote.signin = SignIn(self.remote, self.block)
         self.remote.shelf.guest_at = time.monotonic()
-        self.assertEqual(await self.login.prepare("local"), {"state":"manual"})
+        self.assertEqual(await self.login.prepare("local"), {"state":"account-paused"})
         self.assertEqual(self.posts, 0)
         self.logged = True  # A parent completed the prompt on GO!.
         self.assertEqual(await self.login.account(fresh=True), "signed-in")
@@ -202,12 +205,52 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             await self.remote.control(self.request({"action":"click","x":10,"y":10}))
         self.assertTrue(self.block.exists())
 
+    async def test_failed_native_submission_leaves_retry_to_the_parent(self):
+        ticket = await self.ready()
+        self.reject = True
+        with patch.object(self.login.pending.page, "wait_for_url", side_effect=TimeoutError):
+            self.assertEqual(await self.login.submit(USER, ticket, fixture_fields()), "unknown")
+        for owner in ("local", "confirmed"):
+            self.assertEqual(await self.login.prepare(owner), {"state":"manual"})
+        self.reject = False
+        ticket = await self.ready()
+        self.assertEqual(await self.login.submit(USER, ticket, fixture_fields()), "signed-in")
+        self.assertFalse(self.login.incomplete.exists())
+        self.assertFalse(self.block.exists())
+
+    async def test_explicit_account_confirmation_only_applies_once_to_a_pause(self):
+        self.assertEqual(await self.login.prepare("confirmed"), {"state":"expired"})
+        self.block.touch()
+        self.assertEqual(await self.login.prepare("local"), {"state":"account-paused"})
+        ticket = await self.ready("confirmed")
+        self.assertEqual(await self.login.submit("local", ticket, fixture_fields()), "expired")
+        self.assertEqual(await self.login.submit("confirmed", ticket, fixture_fields()), "signed-in")
+        self.assertFalse(self.login.incomplete.exists())
+        self.assertFalse(self.block.exists())
+        self.assertEqual(self.posts, 1)
+        self.logged = False
+        self.remote.shelf.guest_at = time.monotonic()
+        self.assertEqual(await self.login.prepare("confirmed"), {"state":"expired"})
+        await self.login.cancel("local", await self.ready("local"))
+        self.assertEqual(self.posts, 1)
+
+    async def test_interrupted_confirmation_blocks_both_clients_after_restart(self):
+        self.block.touch()
+        ticket = await self.ready("confirmed")
+        self.reject = True
+        with patch.object(self.login.pending.page, "wait_for_url", side_effect=TimeoutError):
+            self.assertEqual(await self.login.submit("confirmed", ticket, fixture_fields()), "unknown")
+        self.login = SignIn(self.remote, self.block)
+        for owner in ("local", "confirmed"):
+            self.assertEqual(await self.login.prepare(owner), {"state":"manual"})
+
     async def test_catalogue_outage_after_confirmed_signin_does_not_lock_next_start(self):
         ticket = await self.ready("local")
         with patch.object(loans, "get_loans", side_effect=loans.LoanError("unmatched")):
             self.assertEqual(await self.login.submit("local", ticket, fixture_fields()), "unknown")
         self.assertTrue(self.logged)
         self.assertEqual(self.posts, 1)
+        self.assertFalse(self.login.incomplete.exists())
         self.assertFalse(self.block.exists())
         self.assertEqual(await self.login.account(fresh=True), "signed-in")
 
