@@ -145,3 +145,26 @@ dialog a svg {width:16px}
 }
 
 .saved {display:block;margin-top:3px;color:var(--ink);font-size:13px;font-weight:650}
+
+nav:has(#show-queue[aria-pressed=true]) {position:sticky;top:0;background:var(--paper);z-index:1}
+#show-queue small,.queued {border-radius:20px;background:var(--accent);color:#163d39;font-size:13px;font-weight:750;line-height:24px;min-width:24px}
+.queued {position:absolute;top:9px;left:9px;padding-inline:9px}
+#book-choice h2,#queue li strong {overflow-wrap:anywhere}
+#book-choice>button {display:flex;width:100%;margin-bottom:10px;min-height:48px;border-radius:26px;background:var(--pale)}
+#book-choice #enqueue {background:var(--button);color:white}
+#book-choice #enqueue:disabled {background:none;color:var(--quiet);opacity:1}
+#queue {overflow-anchor:none}
+#queue p {color:var(--quiet)}
+#queue ol {list-style:none;padding:0;margin:0}
+#queue p:not(:empty) {margin:14px 0}
+#queue li {display:flex;align-items:center;border-bottom:1px solid var(--line);padding-block:12px}
+#queue li strong {flex:1;font-size:15px}
+#queue li img,#queue li>svg {width:48px;height:48px;object-fit:contain;border-radius:8px;margin-right:12px}
+#queue li button {width:44px;flex:none}
+@media(max-width:420px) {nav {gap:16px}}
+@media(max-width:355px) {
+  nav {gap:10px}
+  nav button {font-size:15px}
+  #queue li img,#queue li>svg {width:36px;height:36px;margin-right:8px}
+  #queue li strong {font-size:14px}
+}

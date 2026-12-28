@@ -13,6 +13,19 @@ Tilføj højttaleren i både Music Assistant (Chromecast) og Google Cast.
 
 Slå **Vis opsætning** (`setup`) til under **Konfiguration**, og genstart appen for at ændre opsætningen.
 
+## Afspil flere lydbøger i træk
+
+Tryk på en anden lånt bog, mens du lytter. **Føj til kø** lægger den sidst i køen.
+**Afspil nu** skifter straks til bogen og bevarer resten af rækkefølgen.
+Åbn **Kø** for at flytte en bog med pilene eller fjerne den med krydset.
+
+Når bogen slutter, fortsætter den næste på samme højttaler fra sit gemte sted,
+også når telefonen er væk. Sovetimeren gælder for hele køen. Hvis en bog
+ikke kan åbnes, eller højttaleren ikke kan bekræftes, skal du selv vælge en bog igen.
+
+Alle brugere deler køen. Pause bevarer den. Stop, genstart af appen og åbning
+af GO! via personikonet rydder den.
+
 ## Lydstyrke på Android
 
 Skyderen virker uden tilvalg. Til telefonens lydstyrkeknapper findes

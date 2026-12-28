@@ -105,6 +105,81 @@ function cover(book) {
   return image;
 }
 
+let editingQueue = false;
+const choice = $("#book-choice");
+const queueIndex = id => (lastState?.queue || []).findIndex(book => book.id === id);
+
+function selectLoan(book) {
+  if (command || editingQueue || lastState?.loading) return;
+  if (!lastState && speakers.connected) return notice("Henter afspilning… Prøv igen om lidt.");
+  if (!lastState?.canQueue || lastState.book.id === book.id) return play("loan", book);
+  const timeline = lastState.timelineId, index = queueIndex(book.id);
+  $("#selected-title").textContent = book.title;
+  const add = $("#enqueue");
+  add.disabled = index >= 0;
+  if (add.disabled) add.replaceChildren(icon("check"), "Allerede tilføjet til kø");
+  else add.replaceChildren(icon("add"), "Føj til kø");
+  add.onclick = () => {
+    choice.close();
+    editQueue("add", book.id);
+  };
+  $("#play-now").onclick = () => {
+    choice.close();
+    play("loan", book, {fromTimeline:timeline});
+  };
+  choice.showModal();
+  // Never focus Play now by default when the queue action is disabled.
+  if (add.disabled) choice.querySelector("form button").focus();
+}
+
+function showQueue() {
+  const items = lastState?.queue || [];
+  $("#show-queue small").textContent = items.length;
+  if ($("#queue").hidden) return;
+  const list = $("#queue ol");
+  // Keep the remaining rows under the finger even at the bottom of a long queue.
+  list.style.minHeight = scrollY && items.length ? list.offsetHeight + "px" : "";
+  $("#queue p").textContent = lastState?.queueError ? "Den næste bog kunne ikke starte. Vælg en bog på hylden." :
+    items.length ? "" : lastState?.canQueue ? "Køen er tom. Tryk på en anden bog under Mine lån, og vælg Føj til kø." :
+    "Køen er tom. Start en bog under Mine lån, og vælg derefter en anden bog til køen.";
+  const rows = items.map(({id, title}, index) => {
+    const row = document.createElement("li"), name = document.createElement("strong");
+    name.textContent = title;
+    row.append(cover(books.find(book => book.id === id)), name);
+    for (const [action, image, label, disabled] of [
+      ["up", "earlier", "Flyt op", index === 0],
+      ["down", "later", "Flyt ned", index === items.length - 1],
+      ["remove", "remove", "Fjern fra kø", false],
+    ]) {
+      const button = document.createElement("button");
+      button.append(icon(image));
+      button.setAttribute("aria-label", label + " · " + title);
+      button.disabled = disabled || lastState.loading;
+      button.onclick = () => editQueue(action, id);
+      row.append(button);
+    }
+    return row;
+  });
+  list.replaceChildren(...rows);
+}
+
+async function editQueue(action, id) {
+  if (editingQueue || command) return;
+  editingQueue = true;
+  const version = lastState.queueVersion, timelineId = lastState.timelineId;
+  try {
+    const result = await api("queue", {action, id, timelineId, version});
+    if (lastState.queueVersion === version && lastState.timelineId === timelineId)
+      update({...lastState, ...result});
+    if (action === "add") notice("Føjet til køen · Nr. " + result.queue.length);
+  } catch (error) {
+    report(error);
+    sync();
+  } finally {
+    editingQueue = false;
+  }
+}
+
 function makeCard(book, preview) {
   const card = $("#card").content.firstElementChild.cloneNode(true);
   const listen = card.querySelector(".listen");
@@ -128,7 +203,8 @@ function makeCard(book, preview) {
   listen.onclick = card.querySelector(".options button").onclick = () => {
     if (card.classList.contains("current") && lastState?.finished) play("restart", lastState.book);
     else if (card.classList.contains("current") && lastState?.playing) run("pause");
-    else play(card.dataset.kind, book);
+    else if (preview) play("preview", book);
+    else selectLoan(book);
   };
   return card;
 }
@@ -153,9 +229,15 @@ function markPlaying() {
       showPoint(card);
       if (pause) saved.hidden = true;
     }
+    const index = saved ? queueIndex(card.dataset.id) : -1;
+    const queued = card.querySelector(".queued");
+    queued.hidden = index < 0;
+    queued.textContent = index < 0 ? "" : "Nr. " + (index + 1);
     const replay = current && lastState.finished;
     card.classList.toggle("current", current);
-    const action = replay ? "Afspil igen" : pause ? "Pause" : card.dataset.kind === "preview" ? "Prøvelyt" : "Afspil";
+    const choose = saved && !current && lastState?.canQueue;
+    const action = choose ? (index < 0 ? "Vælg" : "Nr. " + (index + 1) + " i kø")
+      : replay ? "Afspil igen" : pause ? "Pause" : card.dataset.kind === "preview" ? "Prøvelyt" : "Afspil";
     card.querySelector(".listen").setAttribute("aria-label", action + " · " + card.querySelector("strong").textContent);
     card.querySelector(".options button").textContent = replay ? "Afspil igen" : pause ? "Pause" : "Prøvelyt";
     card.querySelector(".badge use")
@@ -169,7 +251,8 @@ function render() {
   const cards = list.map(book => makeCard(book, searchMode && !mine.has(book.id)));
   $("#cards").replaceChildren(...cards);
   markPlaying();
-  $("#refresh").hidden = searchMode;
+  showQueue();
+  $("#refresh").hidden = searchMode || !$("#queue").hidden;
   $("#refresh").disabled = fetching;
   $("#refresh").classList.toggle("busy", fetching);
   $("#more").hidden = !searchMode || nextPage === null || searching;
@@ -211,16 +294,25 @@ async function library(force = false) {
   }
 }
 
-function view(search) {
-  searchMode = search;
-  $("#mine").setAttribute("aria-pressed", String(!search));
-  $("#find").setAttribute("aria-pressed", String(search));
-  $("#search").hidden = !search;
-  if (search) $("#query").focus();
+function view() {
+  const queue = location.hash === "#ko";
+  searchMode = location.hash === "#soeg";
+  $("#mine").setAttribute("aria-pressed", String(!queue && !searchMode));
+  $("#find").setAttribute("aria-pressed", String(searchMode));
+  $("#show-queue").setAttribute("aria-pressed", String(queue));
+  $("#library").hidden = queue;
+  $("#queue").hidden = !queue;
+  $("#search").hidden = !searchMode;
+  $("#notice").hidden = true;
+  window.scrollTo(0, 0);
+  if (searchMode) $("#query").focus();
   render();
 }
-$("#mine").onclick = () => view(false);
-$("#find").onclick = $("#discover").onclick = () => view(true);
+$("#mine").onclick = () => { location.hash = "laan"; };
+$("#find").onclick = $("#discover").onclick = () => { location.hash = "soeg"; };
+$("#show-queue").onclick = () => { location.hash = "ko"; };
+window.addEventListener("hashchange", view);
+if (location.hash) view();
 $("#refresh").onclick = () => library(true);
 
 async function search(offset) {
@@ -413,6 +505,7 @@ function showPlayer() {
   const mode = command?.action === "seek" ? "Flytter…"
     : command?.action === "restart" ? "Starter forfra…"
     : busy ? (command?.action === "pause" ? "Pause…" : command?.action === "stop" ? "Stopper…" : "Åbner…")
+    : state.queueError ? "Tjek køen"
     : state.finished ? "Færdig"
     : state.syncError ? "Tjek højttalerforbindelsen"
     : phase === "waiting" ? "Venter på lyd…"
@@ -435,7 +528,9 @@ function showPlayer() {
 
 function update(data) {
   const changed = !lastState || lastState.playing !== data.playing || lastState.loaded !== data.loaded ||
-    lastState.finished !== data.finished ||
+    lastState.finished !== data.finished || lastState.queueVersion !== data.queueVersion ||
+    lastState.canQueue !== data.canQueue || lastState.queueError !== data.queueError ||
+    lastState.loading !== data.loading ||
     lastState.book?.id !== data.book?.id || lastState.book?.sample !== data.book?.sample;
   if (data.book && !data.book.sample && data.duration && !data.loading && !data.restoreError && !data.saveError) {
     if (data.point) points[data.book.id] = data.point;
@@ -444,10 +539,14 @@ function update(data) {
       for (const card of $("#cards").children) if (card.dataset.id === data.book.id) showPoint(card);
     }
   }
+  if (choice.open && (changed || lastState.timelineId !== data.timelineId)) choice.close();
   lastState = data;
   speakers.configure(data);
   showPlayer();
-  if (changed) markPlaying();
+  if (changed) {
+    markPlaying();
+    showQueue();
+  }
 }
 
 async function sync() {
@@ -456,7 +555,8 @@ async function sync() {
   if (document.hidden || command) return;
   try {
     const state = await api("status");
-    if (seq === revision) update(state);
+    if (seq === revision && !(state.timelineId === lastState?.timelineId &&
+        state.queueVersion < lastState?.queueVersion)) update(state);
     return state;
   } catch {
     if (seq === revision) $("#now span").textContent = "Forbinder…";
@@ -468,9 +568,9 @@ async function sync() {
   }
 }
 
-function play(action, book) {
+function play(action, book, options) {
   if (command) return;
-  const start = () => run(action, book);
+  const start = () => run(action, book, options);
   if (!speakers.id) choose(start);
   else start();
 }
@@ -504,7 +604,7 @@ async function run(action, book, options = {}) {
         const pausedId = paused && !lastState?.playing &&
           (same || ["loan","preview"].includes(action)) ? timeline : undefined;
         const reply = await api("play", {action:"prepare", output, intent:action, id:book?.id,
-          pausedId, stage:stage || undefined, sleepUntil:lastState?.sleepUntil});
+          pausedId, stage:stage || undefined, sleepUntil:lastState?.sleepUntil, fromTimeline:options.fromTimeline});
         if (!current()) throw new Error("cancel");
         if ((reply.native ? !same || !pausedId : !reply.ticket) || (reply.reuse && !pausedId))
           throw new Error("changed");

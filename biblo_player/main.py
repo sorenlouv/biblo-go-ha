@@ -119,6 +119,8 @@ class Remote:
                 player["startPosition"] = monitor.playout.first
         return web.json_response(dict(ready=ready, **player,
                                       finished=self.shelf.at_end(player) if bound else shelf.finished(player),
+                                      **self.shelf.queue.status(),
+                                      canQueue=bound and self.shelf.can_queue() and not self.shelf.at_end(player),
                                       signal=active, source=SOURCE, speakers=DISPLAY,
                                       book=self.shelf.current if bound else None,
                                       timelineId=self.shelf.timeline_id if bound else None,
@@ -201,6 +203,7 @@ class Remote:
         app.router.add_post("/speaker", self.speaker)
         app.router.add_get("/books", self.shelf.books)
         app.router.add_post("/search", self.shelf.search)
+        app.router.add_post("/queue", self.shelf.edit_queue)
         app.router.add_post("/play", self.shelf.play)
         return app
 

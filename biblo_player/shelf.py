@@ -17,6 +17,7 @@ import loans
 from settings import DISPLAY, FAST, PLAYERS, SOURCE
 import timeline
 from bookmarks import Bookmarks
+from book_queue import BookQueue
 from speaker_sync import SpeakerLink
 from rescue import Rescue, play_if_current, undo_play
 
@@ -114,6 +115,7 @@ class Shelf:
     def __init__(self, remote, send, bookmarks=None):
         self.remote = remote
         self.cache = {}
+        self.queue = BookQueue()
         self.library_revision = 0
         self.reported = None
         self.refresh_at = 0
@@ -126,15 +128,21 @@ class Shelf:
         self.refresh_lock = asyncio.Lock()
         self.marks = bookmarks or Bookmarks(Path("/data/home/bookmarks.sqlite3"))
         self.rescue = Rescue(self, send)
-        self.link = SpeakerLink()
         self.pending = None
+        self.queue_wait = None
         self.serial = 0
         self.sync_error = False
         self.forget()
         self.loading = False
         self.cancelled = False
 
+    def cancel_queue_wait(self):
+        # Release the browser lock promptly even if a loan page has stalled.
+        if self.queue_wait and not self.queue_wait.expired():
+            self.queue_wait.reschedule(asyncio.get_running_loop().time())
+
     def intervene(self):
+        self.cancel_queue_wait()
         self.serial += 1
         self.discard(self.prepared)
         self.rescue.cancel()
@@ -158,7 +166,9 @@ class Shelf:
         self.link.bind(None)
         self.sleep_until = None
 
-    def forget(self):
+    def forget(self, *, switching=False):
+        if not switching:
+            self.queue.clear()
         if self.rescue.key:
             self.intervene()
         self.cleanup_pause = False
@@ -168,7 +178,7 @@ class Shelf:
         self.timeline_id = secrets.token_hex(12)
         self.sleep_until = None
 
-        self.link.bind(None)
+        self.link = SpeakerLink()
         self.edition = self.bound_page = self.bound_url = None
         self.last_point = self.protect_until = self.paused_at = None
         self.recap = REWIND
@@ -184,8 +194,10 @@ class Shelf:
         return self.paused_at is not None and time.monotonic() - self.paused_at >= 1800
 
     def clear_library(self):
+        self.cancel_queue_wait()
         self.library_revision += 1
         self.cache.clear()
+        self.queue.clear()
         self.guest_at = 0
 
     def visible(self, page):
@@ -308,6 +320,7 @@ class Shelf:
                     raise
                 if err.code == "login":
                     self.cache.clear()
+                    self.queue.clear()
                     self.guest_at = time.monotonic()
                     self.report("needs sign-in")
                 else:
@@ -374,7 +387,29 @@ class Shelf:
             return self.current["id"], self.edition
         return None
 
-    async def record(self, page, state=None, *, force=False):
+    def can_queue(self):
+        return bool(self.mark_key() and self.link.player and not self.completed
+                    and not self.loading and not self.prepared and not self.restore_error)
+
+    async def edit_queue(self, request):
+        # No browser or speaker commands. Reject stale taps from another phone
+        # without interrupting playback, a pending start or recovery.
+        data = await self.remote.input_data(request)
+        action, book_id = data.get("action"), data.get("id")
+        if action not in ("add", "remove", "up", "down") or not isinstance(book_id, str):
+            return fail("queue", 400)
+        if (self.loading or self.prepared or type(data.get("version")) is not int
+                or data["version"] != self.queue.version
+                or self.current and data.get("timelineId") != self.timeline_id):
+            return fail("changed")
+        if action == "add" and (not self.can_queue() or self.current["id"] == book_id
+                                or not self.matches(self.remote.page)):
+            return fail("changed")
+        if not self.queue.edit(action, book_id, self.cache.get(book_id)):
+            return fail("changed")
+        return web.json_response(self.queue.status())
+
+    async def record(self, page, state=None, *, force=False, continuing=False):
         key = self.mark_key()
         if not self.current or page is not self.bound_page or self.restore_error or self.replay_pending:
             return
@@ -392,7 +427,7 @@ class Shelf:
         # Some GO! players reset to zero at the end. Remember the last
         # moving time even between saves, including for unsaved previews.
         at_end = self.at_end(state)
-        if at_end:
+        if at_end and not continuing:
             self.complete()
         elif state["playing"] and pos > 0:
             self.last_seen = {"position": pos, "duration": duration}
@@ -408,7 +443,7 @@ class Shelf:
         if not immediate and time.monotonic() - self.last_write < 5:
             return
         # Do not let a transient zero or repeated Pause/Play erode a checkpoint.
-        if self.last_point and self.protect_until is not None:
+        if not at_end and self.last_point and self.protect_until is not None:
             if self.protect_until - self.recap - 1 <= pos < self.protect_until:
                 return
             self.protect_until = None
@@ -612,6 +647,17 @@ class Shelf:
         self.paused_at = None
         self.was_playing = True
 
+    async def ensure_playing(self, page, check):
+        await page.locator(f'{PAUSE}, {PLAY}:enabled:not([aria-disabled="true"])').first.wait_for(timeout=3000)
+        if check:
+            await check()
+        if not await page.locator(PAUSE).count():
+            await play_if_current(page, self.sleep_until)
+        if self.sleep_until and time.time() >= self.sleep_until:
+            raise InterruptedError
+        if check:
+            await check()
+
     async def resume(self, page, *, fresh=False, restart=False, check=None):
         if self.restore_error or (self.current and not self.matches(page)):
             raise loans.LoanError("restore")
@@ -632,15 +678,7 @@ class Shelf:
         if self.cancelled or self.pending and self.pending.held:
             return
         try:
-            await page.locator(f'{PAUSE}, {PLAY}:enabled:not([aria-disabled="true"])').first.wait_for(timeout=3000)
-            if check:
-                await check()
-            if not await page.locator(PAUSE).count():
-                await play_if_current(page, self.sleep_until)
-            if self.sleep_until and time.time() >= self.sleep_until:
-                raise InterruptedError
-            if check:
-                await check()
+            await self.ensure_playing(page, check)
         except (InterruptedError, loans.LoanError):
             self.cleanup_pause = True
             await undo_play(page)
@@ -706,7 +744,7 @@ class Shelf:
             await previous.close()
         # The sleep timer is a bedtime. It outlives the book, even if this open fails.
         deadline = self.sleep_until
-        self.forget()
+        self.forget(switching=True)
         self.sleep_until = deadline
         if sample:
             if not navigated:
@@ -764,6 +802,8 @@ class Shelf:
                 return fail("changed")
             if state and (not state.get("duration") or data["position"] > state["duration"]):
                 return fail("position", 400)
+        if "fromTimeline" in data and (data["fromTimeline"] != self.timeline_id or not self.can_queue()):
+            return fail("changed")
         if action == "prepare" and self.sleep_until and time.time() >= self.sleep_until:
             return fail("changed")
         if action == "resume" and self.mark_key():
@@ -908,10 +948,13 @@ class Shelf:
                     self.link = self.pending
                     if self.cancelled or self.link.held:
                         await self.pause(self.remote.page)
+                    else:
+                        self.queue.selected(self.current)
                 elif action == "prepare":
                     return await self.prepare(page, data, serial)
                 elif action in ("pause", "stop"):
                     if action == "stop":
+                        self.queue.clear()
                         self.link.bind(None)
                         self.sleep_until = None
                     await self.pause(page)
@@ -955,6 +998,8 @@ class Shelf:
                 self.pending.held = True
             elif event == "detach":
                 self.cancelled = True
+            if event in ("pause", "detach"):
+                self.cancel_queue_wait()
             return False
         return self.link.player == message["player"]
 
@@ -1010,6 +1055,76 @@ class Shelf:
                 self.need_pause = True
                 print("GO! speaker control unavailable.")
 
+    async def advance_queue(self, previous, state):
+        """Continue once on the same live source. Never load or resume a speaker."""
+        item = self.queue.items[0]
+        book_id, edition = item["id"], item["edition"]
+        monitor, binding = self.rescue, self.rescue.binding
+        serial, deadline = self.serial, self.sleep_until
+        page = None
+        self.pending = self.link
+        self.loading = True
+
+        async def check():
+            if (not await monitor.confirm("playing", binding=binding)
+                    or serial != self.serial or self.cancelled or monitor.held
+                    or monitor.key != binding[2] or self.pending.held or self.pending.expired()
+                    or self.pending.player != binding[1] or deadline and time.time() >= deadline
+                    or self.remote.page is not previous or not self.matches(previous)
+                    or not self.queue.items or self.queue.items[0] is not item
+                    or self.current["id"] == book_id or self.loan_edition(book_id) != edition):
+                raise loans.LoanError("changed")
+
+        try:
+            # Finalise the bookmark without retiring the current stream or bedtime.
+            await self.record(previous, state, continuing=True)
+            if self.save_error or not binding or binding[:2] != (self.timeline_id, self.link.player):
+                raise InterruptedError
+            await check()
+            saved = self.marks.load(book_id, edition, strict=True)
+            page = await self.background_page()
+            await check()
+            try:
+                async with asyncio.timeout(min(45, deadline - time.time()) if deadline else 45) as wait:
+                    self.queue_wait = wait
+                    await loans.open_loan(page, book_id, edition, navigated=False, check=check)
+                    await check()
+                    if saved:
+                        await press_pause(page)
+                        if not await timeline.seek(page, saved, rewind=REWIND):
+                            raise loans.LoanError("restore")
+                    await self.ensure_playing(page, check)
+                    if page.url != loans.edition_url(book_id, edition):
+                        raise InterruptedError
+            finally:
+                self.queue_wait = None
+            # Commit without an await. Until here the old, finished book stays
+            # visible and closing the private tab rolls back even a late Play.
+            self.forget(switching=True)
+            self.link, self.sleep_until = self.pending, deadline
+            self.hidden.add(previous)
+            self.hidden.remove(page)
+            self.bound_page, self.bound_url = page, page.url
+            self.current = {**book_fields(self.cache[book_id]), "sample": False}
+            self.edition, self.last_point = edition, saved
+            self.protect_until = saved["position"] if saved else None
+            self.was_playing, self.sync_error = True, False
+            self.queue.selected(self.current)
+            page = None
+        except (BrowserError, loans.LoanError, OSError, TimeoutError, InterruptedError):
+            self.queue.failed = bool(self.queue.items and serial == self.serial
+                                     and not (deadline and time.time() >= deadline))
+            self.complete()
+            return
+        finally:
+            if page is not None:
+                await self.close_background(page)
+            self.pending = None
+            self.loading = self.cancelled = False
+        monitor.arm()
+        await self.close_background(previous)
+        await monitor.publish_title()
+
     async def check_timer(self):
         async with self.remote.lock:
             expired = self.sleep_until and time.time() >= self.sleep_until
@@ -1038,6 +1153,13 @@ class Shelf:
                     if not self.matches(page):
                         return
                     state = await player_state(page)
+                    # Only the regular tick can advance. Pause, Stop, seek,
+                    # recovery and shutdown checkpoints never start a book.
+                    if (self.queue.items and self.can_queue() and self.was_playing
+                            and self.rescue.tracking() and self.at_end(state)
+                            and (finished(state) or self.last_seen)):
+                        await self.advance_queue(page, state)
+                        return
                     await self.record(page, state)
                     if not self.rescue.held:
                         self.rescue.observe(state)

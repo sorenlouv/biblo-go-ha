@@ -22,6 +22,11 @@
     <symbol id="i-pause" viewBox="0 0 24 24"><path stroke-width="4" d="M8 5v14M16 5v14"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect fill="currentColor" x="5" y="5" width="14" height="14" rx="2"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.7 14a9 9 0 0 1-10.8-11A9 9 0 1 0 20.7 14Z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M4 13l5 5L20 6"/></symbol>
+    <symbol id="i-add" viewBox="0 0 24 24"><path d="M3 5h14M3 10h10M3 15h6M17 12v9M12.5 16.5h9"/></symbol>
+    <symbol id="i-earlier" viewBox="0 0 24 24"><path d="M5 15l7-7 7 7"/></symbol>
+    <symbol id="i-later" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></symbol>
+    <symbol id="i-remove" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
     <symbol id="i-up" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
   </svg>
   <header>
@@ -33,25 +38,32 @@
     <nav aria-label="Lydbøger">
       <button id="mine" aria-pressed="true">Mine lån</button>
       <button id="find" aria-pressed="false"><svg><use href="#i-search"/></svg>Søg</button>
+      <button id="show-queue" aria-pressed="false">Kø <small>0</small></button>
       <button id="refresh" title="Opdatér lån" aria-label="Opdatér lån"><svg><use href="#i-refresh"/></svg></button>
     </nav>
-    <section id="search" hidden>
-      <form role="search">
-        <svg><use href="#i-search"/></svg>
-        <input id="query" type="search" autocomplete="off" maxlength="120" placeholder="Titel, serie eller forfatter" aria-label="Søg efter lydbøger">
-      </form>
-      <div id="examples" class="choices">
-        <button>Villads fra Valby</button><button>Sallys far</button><button>Vitello</button><button>Gummi-Tarzan</button>
-      </div>
+    <section id="queue" aria-label="Kø" hidden>
+      <p role="status"></p>
+      <ol></ol>
     </section>
-    <p id="feedback" role="status"></p>
-    <div id="cards"></div>
-    <button id="more" class="pill" hidden>Vis flere</button>
-    <div id="empty" hidden>
-      <svg><use href="#i-phones"/></svg>
-      <h2></h2><p></p>
-      <a href="browser" class="pill">Åbn GO!</a>
-      <button id="discover" class="pill">Find lydbøger</button>
+    <div id="library">
+      <section id="search" hidden>
+        <form role="search">
+          <svg><use href="#i-search"/></svg>
+          <input id="query" type="search" autocomplete="off" maxlength="120" placeholder="Titel, serie eller forfatter" aria-label="Søg efter lydbøger">
+        </form>
+        <div id="examples" class="choices">
+          <button>Villads fra Valby</button><button>Sallys far</button><button>Vitello</button><button>Gummi-Tarzan</button>
+        </div>
+      </section>
+      <p id="feedback" role="status"></p>
+      <div id="cards"></div>
+      <button id="more" class="pill" hidden>Vis flere</button>
+      <div id="empty" hidden>
+        <svg><use href="#i-phones"/></svg>
+        <h2></h2><p></p>
+        <a href="browser" class="pill">Åbn GO!</a>
+        <button id="discover" class="pill">Find lydbøger</button>
+      </div>
     </div>
   </main>
   <div id="notice" role="alert" hidden><span></span><a href="browser">Åbn GO!</a><button aria-label="Luk besked">×</button></div>
@@ -77,6 +89,13 @@
       </div>
     </div>
   </footer>
+  <dialog id="book-choice" aria-labelledby="selected-title">
+    <form method="dialog"><button aria-label="Luk">×</button></form>
+    <h2 id="selected-title"></h2>
+    <button id="enqueue" autofocus></button>
+    <button id="play-now"><svg><use href="#i-play"/></svg>Afspil nu</button>
+    <p>Afspil nu stopper den aktuelle bog og bevarer resten af køen.</p>
+  </dialog>
   <dialog id="confirm-restart" aria-labelledby="restart-heading">
     <h2 id="restart-heading">Start forfra?</h2>
     <p></p>
@@ -101,7 +120,7 @@
   <template id="card">
     <article>
       <button class="listen">
-        <span class="cover"><span class="badge"><svg><use href="#i-play"/></svg></span></span>
+        <span class="cover"><span class="queued" hidden></span><span class="badge"><svg><use href="#i-play"/></svg></span></span>
         <strong></strong><span class="author"></span>
       </button>
       <div class="options"><button>Prøvelyt</button><a target="_blank" rel="noopener noreferrer">Se på GO! <svg><use href="#i-up"/></svg></a></div>

@@ -20,7 +20,7 @@ SAMPLE = """<button aria-label="Prøv lydbog" onclick="window.clicks++">Prøv</b
 <script>window.clicks=0</script>""" + PLAYER.replace('id="player"', 'id="player" hidden')
 
 
-class Startup(PlayerFixture):
+class StartupFixture(PlayerFixture):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         await self.page.close()
@@ -67,6 +67,8 @@ class Startup(PlayerFixture):
         await self.event("playing", "paused")
         self.assertEqual(self.saved(), 610)
 
+
+class Startup(StartupFixture):
     async def test_stop_while_switching_books_prevents_late_listen_click(self):
         await self.start()
         self.ready.clear()
