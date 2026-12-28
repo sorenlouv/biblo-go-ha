@@ -294,6 +294,30 @@ class Playback(PlayerFixture):
             await self.s.check_timer()
             self.assertEqual(self.saved(),64)
 
+    async def test_stop_during_restart_is_no_restore_error_and_keeps_bookmark(self):
+        seek = timeline.seek
+        await self.start()
+        await self.move(610)
+        await self.s.play({"action":"stop"})
+        entered = asyncio.Event()
+        async def delay(*args, **kwargs):
+            entered.set()
+            return await seek(*args, **kwargs)
+        with patch("timeline.seek", side_effect=delay):
+            operation = asyncio.create_task(self.start(restart=True))
+            await asyncio.wait_for(entered.wait(), 3)
+            await self.s.play({"action":"stop"})
+            self.assertEqual(json.loads((await operation).body), {"error":"changed"})
+        self.assertFalse(self.s.restore_error)
+        self.assertFalse(await self.playing())
+        await self.s.check_timer()
+        await self.s.checkpoint()
+        self.assertEqual(self.saved(), 610)
+        # The abandoned move to zero is no new place in the book.
+        self.assertEqual((await self.start()).status, 200)
+        self.assertEqual(await self.page.evaluate("played"), [0, 605])
+        self.assertEqual(self.saved(), 610)
+
     async def test_offline_phone_physical_pause_resume_and_stop(self):
         self.assertEqual((await self.start()).status, 200)
         await self.move(3610.25)
@@ -355,6 +379,7 @@ class Playback(PlayerFixture):
         self.s.cache[BOOK["id"]]["edition"] = EDITION
         response = await self.start(duration=2500)
         self.assertEqual(json.loads(response.body)["error"], "restore")
+        self.assertTrue(self.s.restore_error)
         self.assertFalse(await self.playing())
         await self.s.check_timer()
         await self.s.checkpoint()

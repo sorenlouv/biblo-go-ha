@@ -327,9 +327,15 @@ class Rescue:
                     if s.mark_key():
                         s.protect_until, s.recap = checkpoint["position"], rewind
                         s.restore_error = True
-                    async with asyncio.timeout(5):
-                        if not await timeline.seek(page, checkpoint, rewind=rewind):
-                            raise InterruptedError
+                    try:
+                        async with asyncio.timeout(5):
+                            if not await timeline.seek(page, checkpoint, rewind=rewind):
+                                raise InterruptedError
+                    except asyncio.CancelledError:
+                        # A tap or Stop is no failed seek. The next Play seeks again.
+                        if key != self.key and s.restore_error:
+                            s.restore_error, s.replay_pending = False, True
+                        raise
                     s.restore_error = False
                     self.verify(key)
                     self.send("seeked", key)

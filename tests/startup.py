@@ -15,6 +15,9 @@ from shelf import player_state
 LISTEN = """<button data-cy="work-page-button-logged-in" aria-label="Lyt til lydbog"
     onclick="window.clicks++; document.querySelector('#player').hidden=false">Lyt</button>
 <script>window.clicks=0</script>""" + PLAYER.replace('id="player"', 'id="player" hidden')
+# The test mounts this player itself, once its Stop is waiting.
+SAMPLE = """<button aria-label="Prøv lydbog" onclick="window.clicks++">Prøv</button>
+<script>window.clicks=0</script>""" + PLAYER.replace('id="player"', 'id="player" hidden')
 
 
 class Startup(PlayerFixture):
@@ -76,6 +79,81 @@ class Startup(PlayerFixture):
         self.assertEqual((result.status, stopped.status), (409, 200))
         self.assertEqual(await self.page.evaluate("clicks"), 0)
         self.assertEqual(await self.page.evaluate("played"), [])
+
+    async def interrupt_mounted_loan(self, command):
+        import loans
+        self.marks.save(BOOK["id"], EDITION, {"position": 610, "duration": 7200})
+        reply = await self.prepare()
+        mount, later = loans.open_loan, []
+
+        async def mounted(*args, **kwargs):
+            await mount(*args, **kwargs)
+            serial = self.s.serial
+            later.append(asyncio.create_task(self.s.play(command)))
+            await until(lambda: self.s.serial != serial)
+        with patch("loans.open_loan", side_effect=mounted):
+            result = await self.redeem(reply)
+        self.assertEqual(json.loads(result.body), {"error": "changed"})
+        answer = json.loads((await later[0]).body)
+        self.page = self.remote.page
+        state = json.loads((await self.remote.status(None)).body)
+        self.assertFalse(state["restoreError"])
+        self.assertEqual((state["book"]["id"], state["playing"], state["point"]["position"]),
+                         (BOOK["id"], False, 610))
+        # GO! can load its own place into the player that was never moved.
+        await self.move(42)
+        await self.s.check_timer()
+        await self.s.checkpoint()
+        self.assertEqual(self.saved(), 610)
+        return answer
+
+    async def test_stop_after_player_mounts_is_no_restore_error(self):
+        await self.interrupt_mounted_loan(dict(action="stop", output=NEST))
+        self.assertEqual((await self.redeem(await self.prepare())).status, 200)
+        self.assertEqual(await self.page.evaluate("played"), [605])
+        self.assertEqual(self.saved(), 610)
+
+    async def test_newer_choice_after_player_mounts_is_no_restore_error(self):
+        reply = await self.interrupt_mounted_loan(
+            dict(action="prepare", intent="loan", output=NEST, id=BOOK["id"]))
+        self.assertEqual((await self.redeem(reply)).status, 200)
+        self.assertEqual(await self.page.evaluate("played"), [605])
+        self.assertEqual(self.saved(), 610)
+
+    async def test_stop_while_sample_mounts_is_no_restore_error(self):
+        async def sample(req):
+            await req.fulfill(content_type="text/html; charset=utf-8", body=SAMPLE)
+        url = edition_url(BOOK["id"], None)
+        await self.page.context.route(lambda address: address == url, sample)
+        self.s.suggestions[BOOK["id"]] = BOOK
+        request = dict(action="preview", id=BOOK["id"], output=NEST)
+        reply = await self.prepare(intent="preview")
+        await self.s.prepared.loading
+        page = self.s.prepared.page
+        starting = asyncio.create_task(self.s.play(dict(request, ticket=reply["ticket"])))
+        async with asyncio.timeout(5):
+            while not await page.evaluate("clicks"):
+                await asyncio.sleep(.01)
+        stop = asyncio.create_task(self.s.play(dict(action="stop", output=NEST)))
+        await until(lambda: self.s.cancelled)
+        await page.evaluate("document.querySelector('#player').hidden = false")
+        result, stopped = await asyncio.gather(starting, stop)
+        self.assertEqual((json.loads(result.body), stopped.status), ({"error": "changed"}, 200))
+        state = json.loads(stopped.body)
+        self.assertFalse(state["restoreError"])
+        self.assertEqual((state["book"]["sample"], state["loaded"], state["playing"]), (True, True, False))
+        reply = await self.prepare(intent="preview")
+        self.assertEqual((await self.s.play(dict(request, ticket=reply["ticket"]))).status, 200)
+        self.assertEqual(await page.evaluate("played"), [0])
+
+    async def test_unreachable_saved_point_still_reports_restore_error(self):
+        self.marks.save(BOOK["id"], EDITION, {"position": 610, "duration": 2500})
+        result = await self.redeem(await self.prepare())
+        self.assertEqual(json.loads(result.body), {"error": "restore"})
+        state = json.loads((await self.remote.status(None)).body)
+        self.assertTrue(state["restoreError"])
+        self.assertFalse(state["playing"])
+        self.assertEqual(self.saved(), 610)
 
     async def test_preload_during_cast_never_plays_or_changes_active_page(self):
         self.ready.clear()

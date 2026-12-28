@@ -569,7 +569,12 @@ class Shelf:
         if not self.matches(page) or page is not self.remote.page:
             raise loans.LoanError("restore")
         if check:
-            await check()
+            try:
+                await check()
+            except loans.LoanError:
+                # An abandoned move is no failed one. The saved point stands.
+                self.restore_error, self.replay_pending = False, bool(self.mark_key())
+                raise
         self.completed = False
         self.last_seen = self.protect_until = None
         self.replay_pending = False
@@ -724,8 +729,11 @@ class Shelf:
             try:
                 await check()
             except loans.LoanError:
+                # Stop or a newer choice is no failed restore. Hold the saved
+                # point until the next Play has moved this player to it.
+                self.replay_pending = bool(self.mark_key())
                 await press_pause(page)
-                self.restore_error = True
+                self.paused_at = time.monotonic()
                 raise
         await self.resume(page, fresh=True, restart=restart, check=check)
 

@@ -680,6 +680,12 @@ class Flow(PlayerFixture):
             await asyncio.wait_for(entered.wait(), 5)
             await asyncio.wait_for(self.s.play({"action":"pause"}), 1)
             await self.assert_held()
+        # The tap is no failed seek. A later Play finds the same point again.
+        self.assertFalse(self.s.restore_error)
+        await self.s.checkpoint()
+        self.assertEqual(self.saved(), 610.25)
+        self.assertEqual((await self.start(output=MINI)).status, 200)
+        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
 
     async def test_timer_during_delay(self):
         await self.setup_player()
