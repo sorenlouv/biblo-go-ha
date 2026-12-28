@@ -248,8 +248,14 @@ class Speakers {
       // ticket can start the selection. We do not own a new MA connection.
       return prepared.reuse ? false : "native";
     }
-    // Arm the new book only once startup transients have settled.
-    this.sent = {id:output, until:Date.now() + 15000};
+    // Arm the new book only once startup transients have settled. A load over
+    // a paused book leaves that session showing until the new one reports.
+    const shown = () => [this.hass?.states?.[output]?.state, this.hass?.states?.[output]?.last_changed,
+      this.hass?.states?.[cast]?.attributes?.media_content_id];
+    const before = paused && shown();
+    // A receiver that has dropped the old stream does not show the new one yet.
+    const old = () => !!before && shown().every((now, i) => now === before[i] || i === 2 && now == null);
+    this.sent = {id:output, until:Date.now() + 15000, old};
     await this.hass.callService("media_player", "play_media", {
       entity_id: this.id, media_content_type: "music", media_content_id: this.source,
       ...(prepared.stage ? {extra:{biblo_start:prepared.stage}} : {}),
@@ -312,8 +318,9 @@ class Speakers {
   // A Stop tap can precede the speaker's report of a load this shelf sent, or
   // land while its players still disagree. End that stream once it is ours
   // alone, unless the user acts again first. Never repeat a sent Stop.
-  async stopLate({id, until}, current) {
-    while (current() && id === this.id && Date.now() < until) {
+  async stopLate({id, until, old}, current) {
+    const wanted = () => current() && id === this.id;
+    while (wanted() && Date.now() < until) {
       const attempt = {};
       try {
         if (await this.halt(current, attempt)) return;
@@ -322,6 +329,8 @@ class Speakers {
       }
       await new Promise(resolve => setTimeout(resolve, 120));
     }
+    // The load never showed. The one Stop ends the paused session it was sent over.
+    if (wanted() && old?.()) await this.halt(current).catch(() => {});
   }
 
   async stop(current) {
@@ -339,6 +348,9 @@ class Speakers {
   async halt(current, attempt = {}) {
     const player = this.check(this.id);
     if (!this.isLive(player)) return false;
+    // Stop now would end only the session our outstanding load replaces, and
+    // that load would still start. The watch sends it once the new stream shows.
+    if (current && this.sent?.id === this.id && Date.now() < this.sent.until && this.sent.old?.()) return false;
     await this.verifyIdentity();
     // MA can still say Biblo while Cast is playing a household announcement.
     // Stop GO! locally, but never send Stop into a receiver takeover.

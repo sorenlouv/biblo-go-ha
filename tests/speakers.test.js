@@ -15,9 +15,9 @@ const options = require("./options.json");
 const config = {origin:options.ma_origin, outputs:options.speakers};
 const source = "vban_receiver--Example://audio_source/main";
 
-function cast(state, room = id) {
+function cast(state, room = id, session) {
   return {state, attributes:{app_name:"Music Assistant", app_id:"C35B0678",
-    media_title:"Biblo GO!", media_content_id:stream(room)}};
+    media_title:"Biblo GO!", media_content_id:stream(room, session)}};
 }
 
 function biblo(state) {
@@ -473,8 +473,10 @@ const settled = hass => {
 };
 
 // MA has accepted play_media. The receiver is still launching when Stop arrives.
-async function stopWhileConnecting(options, before) {
+// With over, the load replaces a book that has been paused for a while.
+async function stopWhileConnecting({over, ...options} = {}, before) {
   const {calls, speakers, hass} = mount(options);
+  if (over) Object.assign(hass.states, {[id]:{...biblo("paused"), last_changed:"then"}, [castAudio]:over});
   hass.callService = async (domain, service, args) => { calls.push([service, args.entity_id]); };
   const user = {action:1};
   const start = speakers.connect(async () => ({ticket:"book"}), () => user.action === 1);
@@ -486,9 +488,9 @@ async function stopWhileConnecting(options, before) {
   if (before === settled) return {calls, speakers, hass, user};
   await ticks();
   assert.deepEqual(calls, [["play_media", id]]);
-  const appear = (state = "playing") => {
+  const appear = (state = "playing", session) => {
     hass.states[id] = biblo(state);
-    hass.states[castAudio] = cast(state);
+    hass.states[castAudio] = cast(state, id, session);
   };
   // End the superseded start's own wait, which would otherwise outlive the test.
   const finish = async () => {
@@ -537,6 +539,66 @@ test("Stop that lands while the stream is still appearing ends it once Cast iden
     await finish();
   })));
 
+const fresh = "b".repeat(32);
+const launching = {state:"idle", attributes:{app_name:"Music Assistant", app_id:"C35B0678"}};
+
+for (const [name, over, meanwhile, shows] of [
+  ["a paused book", cast("paused")],
+  ["a paused book whose receiver app has closed", {state:"off", attributes:{}}, launching],
+  // Cast can drop the old session before either player reports the new one,
+  ["a paused book whose old session ends first", cast("paused"), launching],
+  // and can name the new one before MA's entity follows.
+  ["a paused book that Cast replaces first", cast("paused"), null,
+    hass => { hass.states[castAudio] = cast("playing", id, fresh); }],
+  ["a paused book that MA reports paused anew", {state:"off", attributes:{}}, launching,
+    hass => { hass.states[id] = {...biblo("paused"), last_changed:"now"}; }],
+  ["an idle speaker"],
+]) test("Stop during a load over " + name + " waits for the new stream and ends it once", async () => {
+  const {calls, speakers, hass, appear, finish} = await stopWhileConnecting({over});
+  if (meanwhile) {
+    hass.states[castAudio] = meanwhile;
+    await ticks();
+    assert.deepEqual(calls, [["play_media", id]]);
+  }
+  if (shows) shows(hass);
+  else appear("playing", fresh);
+  assert.ok(await until(() => calls.length > 1));
+  await ticks();
+  assert.deepEqual(calls, [["play_media", id], ["media_stop", id]]);
+  assert.equal(speakers.sent, null);
+  await finish();
+});
+
+test("a load over a paused book that never shows gets the one Stop at the load timeout, if still wanted", () =>
+  Promise.all([
+    [() => {}, true],
+    [({user}) => { user.action = 3; }],
+    [({speakers}) => { speakers.id = mini; }],
+    [({hass}) => {
+      hass.states[castAudio] = {state:"playing", attributes:{app_name:"Music Assistant", media_title:"Notice"}};
+    }],
+  ].map(async ([change, stopped]) => {
+    const skew = {ms:0};
+    class Clock extends Date { static now() { return Date.now() + skew.ms; } }
+    const pending = await stopWhileConnecting({over:cast("paused"), globals:{Date:Clock}});
+    change(pending);
+    skew.ms = 15000;
+    if (stopped) assert.ok(await until(() => pending.calls.length > 1));
+    await ticks();
+    assert.deepEqual(pending.calls, [["play_media", id], ...(stopped ? [["media_stop", id]] : [])]);
+    if (stopped) assert.equal(pending.speakers.sent, null);
+    await pending.finish();
+  })));
+
+test("the cleanup Stop of a failed load over a paused book is not held back", async () => {
+  const {calls, speakers, hass} = mount();
+  Object.assign(hass.states, {[id]:biblo("paused"), [castAudio]:{state:"off", attributes:{}}});
+  hass.callService = async (domain, service) => { calls.push(service); };
+  speakers.waitFor = async () => false;
+  await assert.rejects(speakers.connect(async () => ({ticket:"book"})), /speaker/);
+  assert.deepEqual(calls, ["play_media", "media_stop"]);
+});
+
 test("a late Stop that the speaker rejects is never sent again", async () => {
   const {calls, hass, appear, finish} = await stopWhileConnecting();
   hass.callService = async (domain, service, args) => {
@@ -552,8 +614,10 @@ test("a late Stop that the speaker rejects is never sent again", async () => {
 });
 
 test("Stop on a stream that already plays is sent at once, and its failure is shown", async () => {
-  const live = await stopWhileConnecting(undefined, settled);
-  assert.deepEqual(live.calls, [["play_media", id], ["media_stop", id]]);
+  for (const over of [undefined, cast("paused")]) {
+    const live = await stopWhileConnecting({over}, settled);
+    assert.deepEqual(live.calls, [["play_media", id], ["media_stop", id]]);
+  }
 
   const {calls, speakers, hass} = mount();
   hass.callService = async (domain, service, args) => {
@@ -627,13 +691,13 @@ test("a late Stop never reaches another source, app, room or a newer action's st
       appear();
       hass.callWS = msg => { user.action = 3; return entry(msg); };
     },
-  ].map(async change => {
-    const pending = await stopWhileConnecting();
+  ].flatMap(change => [undefined, cast("paused")].map(async over => {
+    const pending = await stopWhileConnecting({over});
     change(pending);
     await ticks();
     assert.deepEqual(pending.calls, [["play_media", id]]);
     await pending.finish();
-  })));
+  }))));
 
 test("only this shelf's unconfirmed start arms a late Stop, and only within the load timeout", async () => {
   const idle = mount();
