@@ -24,6 +24,7 @@ from rescue import Rescue, play_if_current, undo_play
 PLAY = 'button[aria-label="Afspil"]:visible'
 PAUSE = 'button[aria-label="Pause"]:visible'
 REWIND = 5
+END_WINDOW = 6
 # HA noticed a speaker that left the Wi-Fi 13 and 17 s after its audio stopped.
 OUTAGE_REWIND = 25
 QUICK_PAUSE = 60
@@ -154,7 +155,7 @@ class Shelf:
         previous = self.last_seen or self.last_point
         return self.completed or bool(previous and previous["position"] > 0
                 and timeline.same_duration(previous["duration"], state["duration"])
-                and previous["position"] >= previous["duration"] - 6)
+                and previous["position"] >= previous["duration"] - END_WINDOW)
 
     def complete(self, *, switching=False):
         if not self.completed:
@@ -608,9 +609,7 @@ class Shelf:
         self.was_playing = False
         # A failed or unconfirmed move must not leak into a later checkpoint.
         self.restore_error = True
-        async with asyncio.timeout(12):
-            while not (state := await timeline.read(page))["duration"]:
-                await asyncio.sleep(.1)
+        state = await timeline.wait_ready(page)
         duration = state["duration"]
         if (not self.matches(page) or target > duration or
                 self.last_point and not timeline.same_duration(self.last_point["duration"], duration)):
@@ -1121,10 +1120,19 @@ class Shelf:
                     self.queue_wait = wait
                     await check()
                     await loans.open_loan(page, book_id, edition, navigated=False, check=check)
-                    if saved:
+                    target = saved
+                    if not target:
+                        # GO! can remember the last few seconds of a finished
+                        # loan even after the shelf has cleared its bookmark.
+                        # Keep a genuine mid-book position and always honour
+                        # an explicit shelf bookmark, even near the end.
+                        point = await timeline.wait_ready(page)
+                        if point["position"] > 0 and point["duration"] - point["position"] <= END_WINDOW:
+                            target = dict(point, position=0)
+                    if target:
                         await press_pause(page)
                         await check()
-                        if not await timeline.seek(page, saved, rewind=REWIND):
+                        if not await timeline.seek(page, target, rewind=REWIND):
                             raise loans.LoanError("restore")
                     await self.ensure_playing(page, check)
                     if page.url != loans.edition_url(book_id, edition):

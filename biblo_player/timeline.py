@@ -34,6 +34,14 @@ async def read(page):
     return values or {"position": 0.0, "duration": 0.0}
 
 
+async def wait_ready(page):
+    """Wait for GO! to load the recording and enable its transport."""
+    async with asyncio.timeout(12):
+        while not (point := await read(page))["duration"]:
+            await asyncio.sleep(.1)
+        return point
+
+
 # A native setter lets the controlled input observe the change. Remove step
 # rounding just for the events, then restore it. Read back the player-reported
 # time, not the value just assigned. No audio URLs or SDK internals are used.
@@ -75,8 +83,7 @@ async def seek(page, saved, rewind=5):
     try:
         # A freshly mounted player can show its transport before the time bar.
         async with asyncio.timeout(12):
-            while not (await read(page))["duration"]:
-                await asyncio.sleep(.1)
+            await wait_ready(page)
             pause = page.locator('button[aria-label="Pause"]:visible')
             if await pause.count():
                 await pause.first.click(timeout=2000)

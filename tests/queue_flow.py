@@ -109,6 +109,54 @@ class QueueFlow(StartupFixture):
         self.assertFalse(self.s.queue.items)
         await self.edit(status=409)
 
+    async def open_at_library_position(self, position, *, delayed=False):
+        # GO! can restore its own listening position after the transport mounts,
+        # even when the previous listen finished and the shelf has no bookmark.
+        await self.edit()
+        await self.finish()
+        mount = loans.open_loan
+
+        async def open_loan(page, *args, **kwargs):
+            await mount(page, *args, **kwargs)
+            await page.evaluate("""([position, delayed]) => {
+                const ready = () => {
+                    slider.setAttribute('aria-valuenow', position);
+                    toggle.disabled = false;
+                };
+                if (delayed) {
+                    toggle.disabled = true;
+                    setTimeout(ready, 180);
+                } else ready();
+            }""", [position, delayed])
+
+        with patch("loans.open_loan", side_effect=open_loan):
+            await self.s.check_timer()
+
+    async def test_queue_replays_loan_when_library_restores_the_final_seconds(self):
+        await self.open_at_library_position(7197.7, delayed=True)
+        self.assertEqual(self.s.current["id"], OTHER["id"])
+        self.assertEqual(await self.remote.page.evaluate("played"), [0])
+        self.assertFalse(self.s.queue.items or self.link.calls)
+        self.assertEqual(self.s.sleep_until, self.deadline)
+
+    async def test_queue_respects_library_position_mid_book(self):
+        await self.open_at_library_position(5610)
+        self.assertEqual(await self.remote.page.evaluate("played"), [5610])
+
+    async def test_queue_respects_explicit_local_position_even_near_the_end(self):
+        self.marks.save(OTHER["id"], OTHER_EDITION, dict(position=7198, duration=7200))
+        await self.open_at_library_position(7199)
+        self.assertEqual(await self.remote.page.evaluate("played"), [7193])
+
+    async def test_queue_does_not_skip_on_failed_rewind_of_a_finished_loan(self):
+        with patch("timeline.seek", return_value=False):
+            await self.open_at_library_position(7200)
+        self.assertIs(self.remote.page, self.page)
+        self.assertTrue(self.s.queue.failed)
+        self.assertEqual(self.s.queue.items[0]["id"], OTHER["id"])
+        self.assertEqual(self.remote.context.pages, [self.page])
+        self.assertFalse(self.link.calls)
+
     async def test_expired_timer_and_seek_to_end_cannot_advance(self):
         await self.edit()
         await self.finish()
