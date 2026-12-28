@@ -745,7 +745,7 @@ class Guard:
             self.cancel("another speaker or a group")
         elif self.stopped(s) or s.watched == "active" and raw == "away" and linked:
             # We saw the lost stream play on and end without an error: a Stop.
-            self.cancel("stopped on the speaker")
+            self.cancel(f"stopped on the speaker ({self.ending(s)})")
         else:
             # Like the observer, trust an error only on a stream seen playing.
             # Only losing our connection ends what it has watched.
@@ -754,7 +754,7 @@ class Guard:
             elif raw in ("error", "idle") and ours and s.watched:
                 # An idle that gets this far finished by itself.
                 s.watched = "error"
-            elif raw == "disconnected" or not linked:
+            elif raw == "disconnected" or raw == "away" and not linked:
                 s.watched = ""
             if self.quiet(s):
                 s.quiet_since = s.quiet_since or time.monotonic()
@@ -762,6 +762,13 @@ class Guard:
                 self.cancel("speaker changed after it returned")
             else:
                 s.quiet_since = None
+
+    def ending(self, s):
+        # What our own connection saw of the lost stream, for the log.
+        raw = self.cast.get(s.player, ("",))[0]
+        reason = self.reasons.get(s.player) if raw == "idle" else None
+        named = reason if reason in ("ERROR", "FINISHED", *STOPPED) else "unnamed"
+        return f"Cast {raw or 'silent'}{', ' + named if raw == 'idle' else ''}"
 
     def stopped(self, s):
         # Cast names a Stop on the lost stream even if we never saw it play.
@@ -816,7 +823,7 @@ class Guard:
                 return False
             await asyncio.sleep(.05)
         s.back = True
-        print("GO!", LABELS[s.player], "returned.")
+        print("GO!", LABELS[s.player], "returned.", self.ending(s))
         return True
 
     def verify(self, s):

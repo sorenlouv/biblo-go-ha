@@ -655,11 +655,22 @@ class Flow(PlayerFixture):
             if verb == "resume":
                 self.s.sleep_until = time.time() + .3
             return value
-        with patch.object(Rescue, "expect", expiring):
-            await self.slow_go(False, 1.5)
-            await self.clicked()
-            await self.assert_paused_once_go_reacts()
-        self.assertIsNone(self.s.sleep_until)
+        import rescue
+        undo, undoing = rescue.undo_play, asyncio.Event()
+        async def watched(page):
+            undoing.set()
+            await undo(page)
+        for stop in (False, True):
+            with self.subTest(stop=stop), patch.object(Rescue, "expect", expiring), patch("rescue.undo_play", watched):
+                undoing.clear()
+                await self.slow_go(False, 1.5)
+                await self.clicked()
+                if stop:
+                    # A Stop that finds the undo under way waits for it.
+                    await asyncio.wait_for(undoing.wait(), 5)
+                    await self.accepted("stop")
+                await self.assert_paused_once_go_reacts()
+                self.assertIsNone(self.s.sleep_until)
 
     async def test_fast_output_startup_burst_does_not_authorize_seek(self):
         await self.setup_player(NEST)

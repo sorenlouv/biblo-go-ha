@@ -410,6 +410,9 @@ class Rescue:
                             self.verify(key, deadline)
                     except BaseException:
                         s.link.bind(None)
+                        # A later Stop must wait for this undo, never cancel it.
+                        if self.task is asyncio.current_task():
+                            self.task = None
                         await undo_play(page)
                         raise
                     s.paused_at = None

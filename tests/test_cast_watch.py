@@ -224,13 +224,21 @@ class Packets(unittest.IsolatedAsyncioTestCase):
     async def test_fresh_load_after_a_reconnect(self):
         # The stream this load replaces is neither failed nor retired on the new connection.
         fresh = source(token="b")
-        for reason, repeat in (("ERROR", True), ("CANCELLED", False), ("FINISHED", False), (None, False)):
+        # The reason on the load's outer row, then the one the old item repeats.
+        for outer, reason, repeat in (
+                ("ERROR", "ERROR", True), ("ERROR", "CANCELLED", False), ("ERROR", "FINISHED", False),
+                ("ERROR", None, False),
+                # test_fresh_load_after_failure as the receiver sends it: no reason on the outer row.
+                (None, "ERROR", True), (None, None, True), (None, "CANCELLED", False), ("FINISHED", "ERROR", True),
+                # An item Cast says was stopped is never taken for a repeat.
+                ("CANCELLED", "CANCELLED", False), ("INTERRUPTED", "INTERRUPTED", False),
+                ("CANCELLED", "ERROR", False)):
             for loaded in (False, True):
                 self.start()
                 self.event("PLAYING", media=item())
                 self.watch.channel_disconnected()
                 self.start()
-                self.event("IDLE", 1, idleReason="ERROR", extendedStatus={"playerState": "LOADING",
+                self.event("IDLE", 1, idleReason=outer, extendedStatus={"playerState": "LOADING",
                            "mediaSessionId": 2, "media": item(fresh)})
                 if loaded:
                     self.event("PLAYING", 2)

@@ -251,10 +251,16 @@ class Speakers {
     // Arm the new book only once startup transients have settled. A load over
     // a paused book leaves that session showing until the new one reports.
     const shown = () => [this.hass?.states?.[output]?.state, this.hass?.states?.[output]?.last_changed,
-      this.hass?.states?.[cast]?.attributes?.media_content_id];
+      this.hass?.states?.[cast]?.attributes?.media_content_id, this.hass?.states?.[cast]?.state];
     const before = paused && shown();
-    // A receiver that has dropped the old stream does not show the new one yet.
-    const old = () => !!before && shown().every((now, i) => now === before[i] || i === 2 && now == null);
+    // MA can report before Cast has replaced the old stream. A receiver that
+    // has dropped the old stream does not show the new one yet.
+    const old = () => {
+      if (!before) return false;
+      const now = shown();
+      if (before[2] != null && now[2] === before[2] && now[3] === before[3]) return true;
+      return now[0] === before[0] && now[1] === before[1] && (now[2] === before[2] || now[2] == null);
+    };
     this.sent = {id:output, until:Date.now() + 15000, old};
     await this.hass.callService("media_player", "play_media", {
       entity_id: this.id, media_content_type: "music", media_content_id: this.source,

@@ -346,9 +346,13 @@ class Observer(BaseController):
             self.pending = (provisional, url)
             self.armed = False
             # The outer row is the item this load replaces. A connection that
-            # never saw that item fail knows its end from here alone.
-            if type(mid) is int and mid >= 0 and mid != provisional[-1]:
-                self.replaced = (*self.receiver, mid), row.get("idleReason")
+            # never saw that item fail knows its end from here alone. One that
+            # Cast says was stopped is never remembered.
+            old = (*self.receiver, mid)
+            if (type(mid) is int and mid >= 0 and mid != provisional[-1]
+                    and old != self.failed
+                    and row.get("idleReason") not in ("CANCELLED", "INTERRUPTED")):
+                self.replaced = old, row.get("idleReason")
             self.emit("buffering", self.pending)
             return
         if (type(mid) is not int or mid < 0 or
@@ -358,7 +362,8 @@ class Observer(BaseController):
         session = (*self.receiver, mid)
         if session in self.retired:
             return  # late delta from an earlier load
-        if (state == "IDLE" and self.replaced == (session, row.get("idleReason"))
+        if (state == "IDLE" and self.replaced and self.replaced[0] == session
+                and row.get("idleReason") in (self.replaced[1], "ERROR")
                 and (self.pending or self.session != session)):
             return  # The replaced item again. Any other end of it, such as a Stop, is still seen.
         same = self.session == session
@@ -374,7 +379,7 @@ class Observer(BaseController):
         title = metadata.get("title", SOURCE_NAME if prior else None)
         if (not valid_url(self.player, url) or not biblo_title(title, metadata.get("albumName"))
                 or not prior and title != SOURCE_NAME and not (
-                    state in ("PLAYING", "PAUSED", "BUFFERING") and rejoin == (session[1:], url))
+                    state in ("PLAYING", "PAUSED", "BUFFERING", "IDLE") and rejoin == (session[1:], url))
                 or (prior and url != prior)):
             self.clear()
             return

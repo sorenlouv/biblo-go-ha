@@ -552,11 +552,15 @@ for (const [name, over, meanwhile, shows] of [
     hass => { hass.states[castAudio] = cast("playing", id, fresh); }],
   ["a paused book that MA reports paused anew", {state:"off", attributes:{}}, launching,
     hass => { hass.states[id] = {...biblo("paused"), last_changed:"now"}; }],
+  // MA's entity can change while Cast still shows the old paused stream.
+  ["a paused book that MA reports first", cast("paused"),
+    hass => { hass.states[id] = {...biblo("buffering"), last_changed:"now"}; }],
   ["an idle speaker"],
 ]) test("Stop during a load over " + name + " waits for the new stream and ends it once", async () => {
   const {calls, speakers, hass, appear, finish} = await stopWhileConnecting({over});
   if (meanwhile) {
-    hass.states[castAudio] = meanwhile;
+    if (typeof meanwhile === "function") meanwhile(hass);
+    else hass.states[castAudio] = meanwhile;
     await ticks();
     assert.deepEqual(calls, [["play_media", id]]);
   }
@@ -577,6 +581,8 @@ test("a load over a paused book that never shows gets the one Stop at the load t
     [({hass}) => {
       hass.states[castAudio] = {state:"playing", attributes:{app_name:"Music Assistant", media_title:"Notice"}};
     }],
+    // A newer action during the timeout Stop's own identity check.
+    [({hass, user}) => { hass.callWS = msg => { user.action = 3; return entry(msg); }; }],
   ].map(async ([change, stopped]) => {
     const skew = {ms:0};
     class Clock extends Date { static now() { return Date.now() + skew.ms; } }

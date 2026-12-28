@@ -939,18 +939,20 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
                 else:
                     await self.packet("IDLE", idleReason=reason, media=self.old)
                 self.link.state("idle")
-                # Accepted: an ended stream with a book title cannot be bound
-                # again on a new connection, so its reason goes unseen.
-                if resumes or not first and title != TITLES[0]:
+                # The log names how Cast said the stream ended, and nothing else about it.
+                # An error on a stream our own connection saw playing is a confirmed one.
+                ending = "Cast error" if (first, reason) == ("PLAYING", "ERROR") else f"Cast idle, {reason or 'unnamed'}"
+                if resumes:
                     await until(lambda: self.link.calls)
                     await self.loading(reason)
                     await self.started()
                     await until(lambda: "committed" in self.received)
+                    self.assertIn(f"GO! output 2 returned. {ending}\n", self.logs.getvalue())
                     continue
                 self.assertIsNone(self.g.session)
                 await asyncio.sleep(.1)
                 self.assertEqual(self.link.calls, [])
-                self.assertIn("GO! recovery cancelled: stopped on the speaker", self.logs.getvalue())
+                self.assertIn(f"GO! recovery cancelled: stopped on the speaker ({ending})\n", self.logs.getvalue())
 
     async def test_cast_naming_a_stop_during_the_reconnect_is_final(self):
         self.enterContext(patch.object(recovery, "QUIET", .03))
@@ -973,9 +975,14 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(recovery, "QUIET", .03))
         # test_fresh_load_after_failure on a connection that never saw the old stream fail:
         # the first status it gets there, and the old row the receiver sends once more.
-        for title, first, late, reason in itertools.product(TITLES, ("none", "empty", "idle"), ("full", "delta"),
-                                                            ("ERROR", "CANCELLED")):
-            with self.subTest(title=title, first=first, late=late, reason=reason):
+        # The reload's outer row names how the old stream ended, or nothing at all.
+        for title, first, late, (outer, reason) in itertools.product(
+                TITLES, ("none", "empty", "idle"), ("full", "delta"),
+                (("ERROR", "ERROR"), ("ERROR", "CANCELLED"), (None, "ERROR"), (None, None),
+                 (None, "CANCELLED"), ("FINISHED", "ERROR"), ("CANCELLED", "CANCELLED"),
+                 ("INTERRUPTED", "INTERRUPTED"), ("CANCELLED", "ERROR"))):
+            repeat = outer not in recovery.STOPPED and reason in (outer, "ERROR")
+            with self.subTest(title=title, first=first, late=late, outer=outer, reason=reason):
                 self.init()
                 self.clear_logs()
                 await self.wire(title)
@@ -987,12 +994,13 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
                     await self.packet("IDLE", idleReason="ERROR", media=self.old)
                 self.link.state("idle")
                 await until(lambda: self.link.calls)
-                await self.loading("ERROR")
+                await self.loading(outer)
                 again = dict(idleReason=reason, **({"media": self.old} if late == "full" else {}))
                 await self.packet("IDLE", **again)
-                # Any other end of the replaced stream may be a Stop.
-                self.assertEqual(self.g.session is None, reason != "ERROR")
-                if reason != "ERROR":
+                # Any other end of the replaced stream may be a Stop, and so
+                # may any end of one that Cast says was stopped.
+                self.assertEqual(self.g.session is None, not repeat)
+                if not repeat:
                     await self.started()
                     await asyncio.sleep(.1)
                     self.assertNotIn("seek", self.received)
