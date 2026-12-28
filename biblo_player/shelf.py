@@ -737,6 +737,53 @@ class Shelf:
                 raise
         await self.resume(page, fresh=True, restart=restart, check=check)
 
+    async def refusal(self, action, data):
+        """Refuse here what the locked handler would refuse, before the caller intervenes.
+
+        A refused request changes nothing, not even monitoring, a recovery or a waiting ticket.
+        """
+        output, book_id = data.get("output"), data.get("id")
+        intent = data.get("intent") if action == "prepare" else action
+        page = state = None
+        with suppress(BrowserError, TimeoutError):
+            page = self.remote.page
+            if action == "seek" or action == "timer" and data["minutes"]:
+                # Bounded: a valid request must still cancel a recovery promptly.
+                # Without a reading, the locked handler decides as before.
+                async with asyncio.timeout(.5):
+                    state = await player_state(page)
+        # No await below: the caller intervenes on exactly the state checked here.
+        moved = page is not None and not self.matches(page)
+        # As after intervene(): cancelling a held recovery releases its speaker.
+        bound = None if self.rescue.held else self.link.player
+        if action == "timer" and state and not state["loaded"]:
+            return fail("book")
+        if action == "seek":
+            if (self.loading or not self.current or moved or self.restore_error
+                    or data.get("timelineId") != self.timeline_id or bound and output != bound):
+                return fail("changed")
+            if state and (not state.get("duration") or data["position"] > state["duration"]):
+                return fail("position", 400)
+        if action == "prepare" and self.sleep_until and time.time() >= self.sleep_until:
+            return fail("changed")
+        if action == "resume" and self.mark_key():
+            if moved:
+                return fail("refresh")
+            intent, book_id = "loan", self.current["id"]
+        elif action == "resume" and (self.restore_error or self.current and moved):
+            return fail("restore")
+        if intent in ("loan", "preview") or action == "restart":
+            if not isinstance(book_id, str) or not catalogue.WORK_ID.fullmatch(book_id):
+                return fail("book", 400)
+            sample = intent == "preview" or action == "restart" and data["sample"]
+            if book_id not in (self.suggestions if sample else self.cache):
+                return fail("refresh")
+        paused_id = data.get("pausedId")
+        if action == "prepare" and paused_id and (
+                paused_id != self.timeline_id or not self.current
+                or data.get("sleepUntil") != self.sleep_until or bound not in (output, None)):
+            return fail("changed")
+
     async def play(self, request):
         data = await self.remote.input_data(request)
         action = data.get("action")
@@ -746,6 +793,8 @@ class Shelf:
             return fail("action", 400)
         if (starting or action == "prepare" or output is not None) and output not in PLAYERS:
             return fail("speaker", 400)
+        if not starting and action not in ("prepare", "seek", "pause", "stop", "timer"):
+            return fail("action", 400)
         target = data.get("position")
         if action == "seek":
             if type(target) not in (int, float) or not 0 <= target < math.inf:
@@ -754,6 +803,9 @@ class Shelf:
                 return fail("changed")
         if action == "restart" and type(data.get("sample")) is not bool:
             return fail("book", 400)
+        minutes = data.get("minutes")
+        if action == "timer" and (type(minutes) is not int or minutes not in (0, 15, 30, 45, 60)):
+            return fail("timer", 400)
         if action == "prepare" and data.get("pausedId"):
             if self.native and self.native[0] == self.serial and time.monotonic() < self.native[1]:
                 return fail("changed")
@@ -789,6 +841,9 @@ class Shelf:
                 self.discard(p)
                 return fail("changed")
         else:
+            error = await self.refusal(action, data)
+            if error is not None:
+                return error
             self.intervene()
         serial = self.serial
         revision = self.rescue.revision
@@ -861,14 +916,9 @@ class Shelf:
                         self.sleep_until = None
                     await self.pause(page)
                 elif action == "timer":
-                    minutes = data.get("minutes")
-                    if type(minutes) is not int or minutes not in (0, 15, 30, 45, 60):
-                        return fail("timer", 400)
                     if minutes and not (await player_state(page))["loaded"]:
                         return fail("book")
                     self.sleep_until = time.time() + minutes * 60 if minutes else None
-                else:
-                    return fail("action", 400)
             except loans.LoanError as err:
                 return fail(err.code)
             except (BrowserError, TimeoutError):

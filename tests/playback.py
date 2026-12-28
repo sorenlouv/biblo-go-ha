@@ -250,6 +250,93 @@ class Playback(PlayerFixture):
         self.assertEqual(await self.page.evaluate("played"), [0])
         self.assertTrue(await self.playing())
 
+    def refused(self):
+        unknown = "work-of:870970-basis:9999"
+        return [(dict(action="seek", timelineId=self.s.timeline_id, output=NEST, position=7201), 400, "position"),
+                (dict(action="timer", minutes=7), 400, "timer"),
+                (dict(action="dance"), 400, "action"), ({}, 400, "action"),
+                (dict(action="loan", id="nope", output=NEST), 400, "book"),
+                (dict(action="loan", id=unknown, output=NEST), 409, "refresh"),
+                (dict(action="preview", id=OTHER["id"], output=NEST), 409, "refresh"),
+                (dict(action="restart", id=unknown, sample=False, output=NEST), 409, "refresh"),
+                (dict(action="prepare", intent="loan", id="nope", output=NEST), 400, "book"),
+                (dict(action="prepare", intent="preview", id=unknown, output=NEST), 409, "refresh"),
+                (dict(action="prepare", intent="resume", output=NEST, pausedId="stale"), 409, "changed")]
+
+    async def refuse(self, body, status, code):
+        response = await self.s.play(body)
+        self.assertEqual((response.status, json.loads(response.body)["error"]), (status, code))
+
+    async def test_refused_request_leaves_monitoring_and_timer_untouched(self):
+        await self.start()
+        await self.s.play({"action":"timer","minutes":15})
+        monitor = self.s.rescue
+        other = dict(action="seek", timelineId=self.s.timeline_id, output=MINI, position=10), 409, "changed"
+        for case in self.refused() + [other]:
+            with self.subTest(body=case[0]):
+                # Each case starts from an armed monitor, even after an earlier failure.
+                monitor.arm(continuous=True)
+                monitor.send.reset_mock()
+                before = (monitor.key, monitor.revision, monitor.binding, monitor.playout,
+                          self.s.serial, self.s.sleep_until, self.s.timeline_id, self.s.link.player)
+                await self.refuse(*case)
+                self.assertEqual((monitor.key, monitor.revision, monitor.binding, monitor.playout,
+                                  self.s.serial, self.s.sleep_until, self.s.timeline_id,
+                                  self.s.link.player), before)
+                monitor.send.assert_not_called()
+                self.assertTrue(monitor.tracking())
+                self.assertNotEqual(monitor.display()[0], "unknown")
+        self.assertTrue(await self.playing())
+        self.assertEqual(await self.page.evaluate("played"), [0])
+        # A request that is acted on still cancels first and arms again.
+        key, serial = monitor.key, self.s.serial
+        monitor.send.reset_mock()
+        self.assertEqual((await self.seek(800)).status, 200)
+        self.assertEqual(monitor.send.call_args_list[0].args, ("cancel", key))
+        self.assertEqual(monitor.send.call_args_list[-1].args, ("arm", monitor.key, NEST))
+        self.assertNotIn(monitor.key, (None, key))
+        self.assertGreater(self.s.serial, serial)
+        # Cancelling a held recovery releases its speaker, so this seek is honoured as before.
+        monitor.held = True
+        self.assertEqual((await self.seek(10, output=MINI)).status, 200)
+        self.assertEqual(self.saved(), 10)
+        self.assertFalse(await self.playing())
+
+    async def test_unanswered_early_reading_does_not_hold_up_a_seek(self):
+        import shelf
+        await self.start()
+        key, reads = self.s.rescue.key, []
+        async def hung(page):
+            reads.append(page)
+            if len(reads) == 1:
+                await asyncio.sleep(10)
+            return await player_state(page)
+        with patch.object(shelf, "player_state", hung):
+            self.assertEqual((await asyncio.wait_for(self.seek(300), 3)).status, 200)
+        self.assertEqual(self.saved(), 300)
+        self.assertNotIn(self.s.rescue.key, (None, key))
+
+    async def test_refused_request_keeps_a_waiting_ticket(self):
+        # No player is loaded yet, so a sleep timer cannot be honoured.
+        before = self.s.serial, self.s.rescue.revision
+        await self.refuse(dict(action="timer", minutes=15), 409, "book")
+        self.assertEqual((self.s.serial, self.s.rescue.revision), before)
+        self.assertIsNone(self.s.sleep_until)
+        await self.start()
+        await self.move(55)
+        ticket = json.loads((await self.s.play(dict(action="prepare", intent="resume", output=NEST))).body)["ticket"]
+        waiting, serial = self.s.prepared, self.s.serial
+        for case in self.refused():
+            with self.subTest(body=case[0]):
+                # Each case starts with the ticket in place, even after an earlier failure.
+                self.s.prepared = waiting
+                await self.refuse(*case)
+                self.assertIs(self.s.prepared, waiting)
+                self.assertEqual(self.s.serial, serial)
+        self.assertFalse(waiting.expiry.cancelled())
+        self.assertEqual((await self.s.play(dict(action="resume", ticket=ticket, output=NEST))).status, 200)
+        self.assertEqual(await self.page.evaluate("played"), [0, 55])
+
     async def test_failed_seek_or_storage_does_not_replace_checkpoint(self):
         await self.start()
         await self.move(900)

@@ -669,6 +669,42 @@ class Flow(PlayerFixture):
         self.assertEqual(self.link.calls, [])
         self.assertIsNone(self.s.sleep_until)
 
+    async def test_refused_request_cancels_neither_monitoring_nor_recovery(self):
+        await self.setup_player()
+        session, view, deadline = self.g.session, self.r.playout, self.s.sleep_until
+        beyond = dict(action="seek", timelineId=self.s.timeline_id, output=MINI, position=7201)
+        for body in (beyond, dict(action="timer", minutes=7), dict(action="loan", id="nope", output=MINI)):
+            key = self.r.key
+            self.assertEqual((await self.s.play(body)).status, 400)
+            self.assertEqual(self.r.key, key)
+            self.assertTrue(self.r.tracking())
+        await asyncio.sleep(.05)
+        self.assertIs(self.g.session, session)
+        self.assertIs(self.r.playout, view)
+        with patch.object(recovery, "BACKOFF", (.3,)):
+            await self.failure()
+            key = self.r.key
+            self.assertTrue(self.r.held)
+            self.assertEqual((await self.s.play(beyond)).status, 400)
+            self.assertEqual((self.r.key, self.r.held), (key, True))
+            await until(lambda: not self.r.held and self.g.session and self.g.session.phase == "armed")
+        self.assertEqual(len(self.link.calls), 1)
+        self.assertTrue(await self.playing())
+        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+        self.assertEqual(self.s.sleep_until, deadline)
+
+    async def test_valid_seek_during_backoff_still_cancels_recovery(self):
+        await self.setup_player()
+        await self.failure()
+        valid = dict(action="seek", timelineId=self.s.timeline_id, output=MINI, position=900)
+        self.assertEqual((await self.s.play(valid)).status, 200)
+        await until(lambda: self.g.session is None and not self.r.held)
+        await self.s.check_timer()
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(), 900)
+        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(self.link.calls, [])
+
     async def test_intervention_during_seek(self):
         await self.setup_player()
         entered = asyncio.Event()
