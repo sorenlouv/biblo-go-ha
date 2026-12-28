@@ -47,6 +47,8 @@ class SetupUI(unittest.TestCase):
         self.requests = []
         self.errors = []
         self.receivers = []
+        self.progress = False
+        self.completion_event = False
         self.fields = list(RECEIVER)
         self.cast = PAIR["cast_uuid"]
         self.started = False
@@ -80,6 +82,8 @@ class SetupUI(unittest.TestCase):
             self.requests.append((command, args))
             if command in ("config/providers/setup", "config/flows/submit", "config/providers/save", "config/flows/abort"):
                 self.writes.append(command)
+            done = {"type":"finish", "flow_id":"test", "result":{"instance_id":INSTANCE}}
+            working = {"type":"progress", "step_id":"working", "flow_id":"test"}
             responses = {
                 "auth/me":{"role":"admin"},
                 "players/all":[{"player_id":PAIR["ma_id"], "name":"Højttaler",
@@ -88,7 +92,8 @@ class SetupUI(unittest.TestCase):
                 "config/providers":self.receivers,
                 "config/providers/setup":{"type":"form", "step_id":"user", "flow_id":"test",
                                           "entries":[{"key": k} for k in self.fields]},
-                "config/flows/submit":{"type":"finish", "result":{"instance_id":INSTANCE}},
+                "config/flows/submit":working if self.progress else done,
+                "config/flows/get":done,
                 "config/flows/abort":None,
                 "config/providers/save":None,
                 "config/providers/get":{"status":"loaded", "name":"Biblo GO!",
@@ -97,12 +102,16 @@ class SetupUI(unittest.TestCase):
             }
             ws.send(json.dumps({"event":"notification"}))
             ws.send(json.dumps({"message_id":msg["message_id"], "result":responses[command]}))
+            if self.progress and command == "config/flows/submit":
+                ws.send(json.dumps({"event":"setup_flow_updated", "object_id":"other", "data":{"type":"abort"}}))
+                if self.completion_event:
+                    ws.send(json.dumps({"event":"setup_flow_updated", "object_id":"test", "data":done}))
         ws.on_message(respond)
 
     def serve(self, route):
         url = urlsplit(route.request.url)
         assert url.netloc == "local.invalid"
-        if url.path == PANEL:
+        if url.path == self.panel:
             return route.fulfill(content_type="text/html", body=PARENT)
         if url.path == "/favicon.ico":
             return route.abort()
@@ -120,7 +129,8 @@ class SetupUI(unittest.TestCase):
         assert name in ("", "setup.js", "setup.css")
         return route.fulfill(path=APP / (name or "setup.html"), headers=onboarding.HEADERS)
 
-    def open(self, width=320):
+    def open(self, width=320, panel=PANEL):
+        self.panel = panel
         self.page = self.browser.new_page(viewport={"width":width,"height":740})
         self.addCleanup(self.page.close)
         self.page.on("pageerror", lambda err: self.errors.append(str(err)))
@@ -128,7 +138,7 @@ class SetupUI(unittest.TestCase):
         self.page.expose_function("ha", self.ha)
         self.page.route("**/*", self.serve)
         self.page.route_web_socket("**/*", self.on_socket)
-        self.page.goto("https://local.invalid" + PANEL)
+        self.page.goto("https://local.invalid" + panel)
         self.ui = self.page.frame_locator("iframe")
 
     def fill(self):
@@ -168,6 +178,60 @@ class SetupUI(unittest.TestCase):
         self.assertEqual(self.options["users"], ["demo","second"])
         self.assertEqual(self.options["speakers"], [PAIR])
 
+    def test_sidebar_waits_for_slow_receiver_without_resubmitting(self):
+        self.progress = True
+        self.open(panel="/" + SLUG)
+        self.fill()
+        self.submit()
+        expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=7000)
+        self.assertIn(("config/flows/get", {"flow_id":"test"}), self.requests)
+        self.assertEqual(self.writes, ["config/providers/setup","config/flows/submit",
+                                       "config/providers/save","options","restart"])
+
+    def test_completion_event_can_precede_poll(self):
+        self.progress = self.completion_event = True
+        self.open(panel="/hassio/ingress/" + SLUG)
+        self.fill()
+        self.submit()
+        expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=7000)
+        self.assertNotIn("config/flows/get", dict(self.requests))
+        self.assertEqual(self.writes.count("config/flows/submit"), 1)
+
+    def test_reconfigure_requires_explicit_removal_of_unavailable_speaker(self):
+        self.options = {**EXAMPLE, "setup":True}
+        self.receivers = [{"name":"Biblo GO!", "instance_id":INSTANCE}]
+        self.open()
+        remove = self.ui.get_by_role("checkbox", name="Fjern utilgængelige")
+        expect(remove).not_to_be_checked()
+        expect(self.ui.locator("#list")).to_contain_text(EXAMPLE["speakers"][1]["label"])
+        self.submit()
+        self.assertTrue(remove.evaluate("e => e.validity.valueMissing"))
+        self.assertFalse(self.writes)
+        remove.check()
+        self.submit()
+        expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=6000)
+        self.assertEqual(self.options["speakers"], [PAIR])
+        self.assertEqual(self.writes, ["options","restart"])
+
+    def test_cancel_even_when_discovery_failed(self):
+        self.options = {**EXAMPLE, "setup":True}
+        self.cast = None
+        self.open()
+        expect(self.ui.locator("#status")).to_contain_text("Ingen fælles")
+        self.ui.locator("#cancel").click()
+        expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=6000)
+        self.assertEqual(self.options, {**EXAMPLE, "setup":False})
+        self.assertEqual(self.writes, ["options","restart"])
+
+    def test_cancel_cannot_overwrite_concurrent_edits(self):
+        self.options = {**EXAMPLE, "setup":True}
+        self.open()
+        expect(self.ui.locator("#save")).to_be_visible()
+        self.options["users"] = ["demo", "second"]
+        self.ui.locator("#cancel").click()
+        expect(self.ui.locator("#status")).to_contain_text("ændret")
+        self.assertFalse(self.writes)
+
     def test_speaker_missing(self):
         self.cast = "00000000-0000-4000-8000-000000000003"
         self.open()
@@ -186,6 +250,8 @@ class SetupUI(unittest.TestCase):
         self.receivers = [{"name":"Other"}]
         self.open()
         expect(self.ui.locator("#status")).to_contain_text("allerede")
+        expect(self.ui.locator("#status")).to_contain_text("ufuldstændige")
+        expect(self.ui.locator("#cancel")).to_be_hidden()
         self.assertFalse(self.writes)
 
     def test_no_wildcard_defaults_or_untrusted_url(self):

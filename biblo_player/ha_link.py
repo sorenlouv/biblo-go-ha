@@ -17,6 +17,8 @@ from settings import FAST, PLAYERS, TIMERS
 ENDPOINT = "ws://supervisor/core/websocket"
 SNAPSHOT_TIMEOUT = 3
 PLAY_TIMEOUT = 8
+REPORT_INTERVAL = 20
+REPORT_TIMEOUT = 10
 
 
 class AccessDenied(Exception):
@@ -102,12 +104,12 @@ class Link:
                 return False
         return True
 
-    async def refresh(self):
+    async def refresh(self, timeout=SNAPSHOT_TIMEOUT):
         """A round trip also drains earlier service events in this connection's order."""
         if not self.online:
             return False
         try:
-            response = await self._request("get_states", SNAPSHOT_TIMEOUT)
+            response = await self._request("get_states", timeout)
             return self.online and response["success"]
         except (aiohttp.ClientError, OSError):
             return False
@@ -252,9 +254,12 @@ async def _connect(client, token, source, sink, reports=None):
         try:
             await link.start()
             while reports and not reader.done():
-                done, _ = await asyncio.wait({reader}, timeout=20)
-                if not done and reports.active and not await link.refresh():
-                    raise ConnectionError
+                done, _ = await asyncio.wait({reader}, timeout=REPORT_INTERVAL)
+                if not done and reports.active:
+                    # Two attempts still fit the player's 50 s deadline. A late
+                    # heartbeat must not disarm recovery or lose speaker events.
+                    if not await link.refresh(REPORT_TIMEOUT) and not await link.refresh(REPORT_TIMEOUT):
+                        raise ConnectionError
             await reader
         except ConnectionError:
             if reader.done():
@@ -297,6 +302,8 @@ async def watch(token, source, sink, reports=None):
             pass
         if time.monotonic() - started > 60:
             delay = 1
+        if reports and reports.active:
+            delay = min(delay, 5)
         print(f"Biblo recovery: HA disconnected. Retrying in {delay}s.")
         await asyncio.sleep(delay)
         delay = min(delay * 2, 60)

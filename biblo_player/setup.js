@@ -1,6 +1,6 @@
 "use strict";
 
-// All writes use the administrator's existing HA session, only on submit.
+// Writes require an explicit action in the administrator's existing HA session.
 // The setup server receives neither credentials nor the MA ingress address.
 const $ = id => document.getElementById(id);
 const form = document.querySelector("form");
@@ -38,7 +38,7 @@ async function musicAssistant(hass) {
   const url = new URL(info.ingress_url.replace(/\/$/, "") + "/ws", location.origin);
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(url);
-  let sequence = 0, pending;
+  let sequence = 0, pending, flowId, completed;
   function wait(id, timeout) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => fail(), timeout);
@@ -56,9 +56,12 @@ async function musicAssistant(hass) {
   function fail() { finish(false, unavailable); }
   socket.onerror = socket.onclose = fail;
   socket.onmessage = event => {
-    if (!pending) return;
     let message;
     try { message = JSON.parse(event.data); } catch { fail(); return; }
+    // MA removes completed flows before the next flows/get can see them.
+    if (flowId && message?.event === "setup_flow_updated" && message.object_id === flowId &&
+        ["finish", "abort"].includes(message.data?.type)) completed = message.data;
+    if (!pending) return;
     if (!pending.id) {
       finish(!!message?.homeassistant_addon, unavailable);
     } else if (message?.message_id === pending.id) {
@@ -68,9 +71,24 @@ async function musicAssistant(hass) {
   };
   async function call(command, args = {}) {
     check(!pending && socket.readyState === WebSocket.OPEN, unavailable);
+    if (command === "config/flows/submit") flowId = args.flow_id;
     const message_id = String(++sequence);
     socket.send(JSON.stringify({message_id, command, args}));
-    return wait(message_id, command === "config/flows/submit" ? 140000 : 20000);
+    const result = await wait(message_id, command === "config/flows/submit" ? 140000 : 20000);
+    if (command !== "config/flows/submit" || result?.type !== "progress") return result;
+    // The form was accepted. Poll only that flow, never resubmit its values.
+    for (let n = 0; n < 60 && !completed; n++) {
+      await sleep(1000);
+      if (completed) break;
+      try {
+        const step = await call("config/flows/get", {flow_id:flowId});
+        if (step.type !== "progress") return step;
+      } catch (error) {
+        if (!completed) throw error;
+      }
+    }
+    check(completed, "Music Assistant arbejder stadig. Åbn appen igen om et øjeblik.");
+    return completed;
   }
   try {
     await wait(null, 15000);
@@ -87,7 +105,7 @@ async function existing(call) {
   if (!list.length) return null;
   const ours = list.filter(item => item.name === name);
   check(ours.length === 1 && /^vban_receiver--[a-zA-Z0-9]+$/.test(ours[0].instance_id),
-    "Der findes allerede en VBAN-modtager. Kontrollér navn og indstillinger i Music Assistant.");
+    "Der findes allerede en VBAN-modtager. Hvis opsætningen blev afbrudt, skal du fjerne den ufuldstændige modtager i Music Assistant og prøve igen. Behold andre modtagere.");
   return ours[0].instance_id;
 }
 
@@ -174,6 +192,18 @@ function render(pairs, previous) {
     label.append(input, duplicate ? pair.label + " (" + pair.cast + ")" : pair.label);
     $("list").append(label);
   }
+  const missing = previous.filter(old =>
+    !pairs.some(pair => old.ma_id === pair.ma_id && old.cast_uuid === pair.cast_uuid));
+  if (missing.length) {
+    const input = document.createElement("input");
+    input.id = "remove";
+    input.type = "checkbox";
+    input.required = true;
+    const label = document.createElement("label");
+    label.append(input, "Fjern utilgængelige højttalere og deres indstillinger (" +
+      missing.map(old => old.label).join(", ") + ")");
+    $("list").append(label);
+  }
 }
 
 async function setup() {
@@ -182,7 +212,7 @@ async function setup() {
   check(hass?.user?.is_admin && hass.user.id, denied);
   const user = await (await fetch("identity")).json();
   check(user.id === hass.user.id && user.username, denied);
-  const slug = window.parent.location.pathname.match(/^\/(?:app|hassio\/ingress)\/((?:[a-f0-9]{8}|local)_biblo_player)(?:\/|$)/)?.[1];
+  const slug = window.parent.location.pathname.match(/^\/(?:(?:app|hassio\/ingress)\/)?((?:[a-f0-9]{8}|local)_biblo_player)(?:\/|$)/)?.[1];
   check(slug, denied);
   const supervisor = (action, data) => hass.callWS({
     type:"supervisor/api", endpoint:"/addons/" + slug + "/" + action,
@@ -198,56 +228,18 @@ async function setup() {
   const previous = initial.speakers || [];
   const users = initial.users?.length ? initial.users : [user.username];
   check(users.includes(user.username), denied);
-  let pairs, source;
-  const ma = await musicAssistant(hass);
-  try {
-    pairs = await discover(hass, ma.call, previous);
-    source = await existing(ma.call);
-    await streamOrigin(ma.call);
-  } finally { ma.close(); }
-  $("library").value = initial.go_host || "";
-  render(pairs, previous);
-  $("details").textContent = (source ? "Bruger lydkilden Biblo GO! i Music Assistant." :
-    "Opretter lydkilden Biblo GO! i Music Assistant.") +
-    (" Adgang gives til " + users.join(", ") + ".");
-  form.hidden = false;
-  status("");
+  const unchanged = async () => check(hass.user.id === user.id &&
+    JSON.stringify(await current()) === JSON.stringify(initial),
+    "Indstillingerne er ændret. Åbn appen igen.");
 
-  form.onsubmit = async event => {
-    event.preventDefault();
+  async function apply(prepare) {
     if ($("choices").disabled) return;
-    const selections = [...document.querySelectorAll("#list input:checked")].map(input => input.value);
-    const speakers = pairs.filter(pair => selections.includes(pair.player));
+    $("choices").disabled = $("cancel").disabled = $("retry").disabled = true;
     let saved = false;
     try {
-      const go_host = goHost($("library").value);
-      check(speakers.length, "Vælg mindst én højttaler.");
-      $("choices").disabled = true;
       status("Kontrollerer indstillinger…");
-      const unchanged = async () => check(hass.user.id === user.id &&
-        JSON.stringify(await current()) === JSON.stringify(initial),
-        "Indstillingerne er ændret. Åbn appen igen.");
       await unchanged();
-      const session = await musicAssistant(hass);
-      let options;
-      try {
-        const {call} = session;
-        const fresh = await discover(hass, call, previous);
-        check(speakers.every(pair => fresh.some(match => match.player === pair.player &&
-          match.cast === pair.cast && match.ma_id === pair.ma_id && match.cast_uuid === pair.cast_uuid)),
-          "Højttalerne er ændret. Åbn appen igen.");
-        const ma_origin = await streamOrigin(call);
-        check(await existing(call) === source, "Lydkilden er ændret. Åbn appen igen.");
-        options = {users, go_host, speakers, ma_origin, setup:false};
-        // Check the complete configuration before creating anything.
-        const candidate = {...options, source:(source || "vban_receiver--Pending") + "://audio_source/main"};
-        const valid = await fetch("validate", {method:"POST",
-          headers:{"Content-Type":"application/json"}, body:JSON.stringify(candidate)});
-        check(valid.ok && (await valid.json()).valid, "Kontrollér GO!-adressen og højttalerne.");
-        status("Klargør lydkilden i Music Assistant…");
-        source ||= await createSource(call);
-        options.source = await verifySource(call, source);
-      } finally { session.close(); }
+      const options = await prepare();
       await unchanged();
       await supervisor("options", {options});
       saved = true;
@@ -266,8 +258,60 @@ async function setup() {
     } catch (error) {
       status(saved ? "Indstillingerne er gemt. Genstart Biblo GO! under Apps." :
         error instanceof SetupError ? error.message : "Kunne ikke gemme indstillingerne. Åbn appen igen.", true);
-      $("choices").disabled = saved;
+      $("choices").disabled = $("cancel").disabled = $("retry").disabled = saved;
     }
+  }
+
+  let pairs, source, ma;
+  try {
+    ma = await musicAssistant(hass);
+    pairs = await discover(hass, ma.call, previous);
+    source = await existing(ma.call);
+    await streamOrigin(ma.call);
+  } finally {
+    ma?.close();
+    if (initial.setup && previous.length && initial.source && initial.ma_origin && initial.go_host) {
+      $("cancel").hidden = false;
+      $("cancel").onclick = () => apply(() => ({...initial, setup:false}));
+    }
+  }
+  $("library").value = initial.go_host || "";
+  render(pairs, previous);
+  $("details").textContent = (source ? "Bruger lydkilden Biblo GO! i Music Assistant." :
+    "Opretter lydkilden Biblo GO! i Music Assistant.") +
+    (" Adgang gives til " + users.join(", ") + ".");
+  form.hidden = false;
+  status("");
+
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (!form.reportValidity()) return;
+    const selections = [...document.querySelectorAll("#list input:checked")].map(input => input.value);
+    const speakers = pairs.filter(pair => selections.includes(pair.player));
+    apply(async () => {
+      const go_host = goHost($("library").value);
+      check(speakers.length, "Vælg mindst én højttaler.");
+      const session = await musicAssistant(hass);
+      try {
+        const {call} = session;
+        const fresh = await discover(hass, call, previous);
+        check(speakers.every(pair => fresh.some(match => match.player === pair.player &&
+          match.cast === pair.cast && match.ma_id === pair.ma_id && match.cast_uuid === pair.cast_uuid)),
+          "Højttalerne er ændret. Åbn appen igen.");
+        const ma_origin = await streamOrigin(call);
+        check(await existing(call) === source, "Lydkilden er ændret. Åbn appen igen.");
+        const options = {users, go_host, speakers, ma_origin, setup:false};
+        // Check the complete configuration before creating anything.
+        const candidate = {...options, source:(source || "vban_receiver--Pending") + "://audio_source/main"};
+        const valid = await fetch("validate", {method:"POST",
+          headers:{"Content-Type":"application/json"}, body:JSON.stringify(candidate)});
+        check(valid.ok && (await valid.json()).valid, "Kontrollér GO!-adressen og højttalerne.");
+        status("Klargør lydkilden i Music Assistant…");
+        source ||= await createSource(call);
+        options.source = await verifySource(call, source);
+        return options;
+      } finally { session.close(); }
+    });
   };
 }
 

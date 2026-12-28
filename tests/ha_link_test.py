@@ -233,6 +233,40 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
 class ReportsTest(unittest.IsolatedAsyncioTestCase):
     """The actual HA reader, observer pipe and player, without Supervisor stdin."""
 
+    async def test_one_missed_heartbeat_keeps_session_two_disconnect(self):
+        ws = Socket()
+        client, sink, reports = Mock(), Mock(), Mock(active={PLAYER})
+        client.ws_connect.return_value = ws
+        send = ws.send_json
+        retry = asyncio.Event()
+
+        async def respond(message):
+            heartbeat = message["type"] == "get_states" and ws.ready.is_set()
+            await send(message)
+            if heartbeat and not retry.is_set():
+                requests = [m for m in ws.sent if m["type"] == "get_states"]
+                if len(requests) == 3:  # Initial, missed, retry.
+                    ws.reply(requests[1]["id"], [row(3, "paused")])  # late
+                    ws.reply(message["id"], [row(2, "playing")])
+                    retry.set()
+
+        ws.send_json = respond
+        with patch.object(ha_link, "REPORT_INTERVAL", .01), patch.object(ha_link, "REPORT_TIMEOUT", .04):
+            task = asyncio.create_task(ha_link._connect(client, "test-only", SOURCE, sink, reports))
+            try:
+                await asyncio.wait_for(retry.wait(), 2)
+                sink.offline.assert_not_called()
+                with self.assertRaises(ConnectionError):
+                    await asyncio.wait_for(task, 2)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        sink.offline.assert_called_once()
+        self.assertEqual(reports.snapshot.call_count, 2)
+        self.assertEqual(sum(m["type"] == "get_states" for m in ws.sent), 5)
+        self.assertEqual([call.args[1]["state"] for call in sink.update.call_args_list], ["playing"])
+        self.assertFalse(any(m["type"] == "call_service" for m in ws.sent))
+
     async def test_heartbeat_and_real_edges(self):
         import os
         import time
@@ -341,6 +375,13 @@ class ReportsTest(unittest.IsolatedAsyncioTestCase):
 
 
 class WatchTest(unittest.IsolatedAsyncioTestCase):
+    async def test_active_speaker_caps_backoff(self):
+        with patch.object(ha_link, "_connect", side_effect=[OSError()] * 6 + [ha_link.AccessDenied()]), \
+                patch.object(ha_link.asyncio, "sleep", new_callable=AsyncMock) as sleep, \
+                redirect_stdout(StringIO()):
+            await ha_link.watch("test-only", SOURCE, Mock(), Mock(active={PLAYER}))
+        self.assertEqual([c.args[0] for c in sleep.await_args_list], [1, 2, 4, 5, 5, 5])
+
     async def test_backoff_then_denial_ends_loop_without_sensitive_log(self):
         socket = Socket()
         socket.incoming({"type": "auth_invalid", "message": "secret"})

@@ -28,6 +28,7 @@ input, button {font:inherit; border-radius:12px; color:inherit}
 input[type=checkbox] {margin:0; flex:none; width:21px; height:21px; accent-color:var(--action)}
 #details {margin-top:1.1em}
 button {border:0; background:var(--action); color:var(--text); font-weight:700; padding:14px; width:100%; cursor:pointer}
+#cancel {background:transparent; color:var(--ink); margin-top:6px; border:1px solid var(--line)}
 :disabled {opacity:.65; cursor:default}
 :focus-visible {outline:3px solid var(--focus); outline-offset:3px}
 #status {margin-top:1.25em; white-space:pre-line}

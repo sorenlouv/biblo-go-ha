@@ -11,7 +11,7 @@ Vælg Chromecast i Music Assistant. Højttaleren skal også findes i Google Cast
 3. Vælg **Gem og genstart appen**. Appen opretter lydkilden **Biblo GO!** med VBAN Receiver, hvis den mangler.
 4. Log ind via personikonet, og vælg **Mine lån**.
 
-For at ændre opsætningen skal du slå `setup` til under **Konfiguration** og genstarte appen.
+Slå **Vis opsætning** (`setup`) til under **Konfiguration**, og genstart appen for at ændre opsætningen.
 
 ## Opdatering fra 1.0
 
@@ -27,7 +27,8 @@ Skyderen virker uden tilvalg. Til telefonens lydstyrkeknapper findes
 
 Appen bruger værtsnetværket og har administratoradgang til Home Assistants API.
 Brug HTTPS, og behold beskyttelsestilstand. Første opsætning giver din bruger adgang.
-Alle under `users` deler bibliotekskonto, lån og bogmærker.
+Tilføj andre administratorers Home Assistant-brugernavne under **Konfiguration → Brugere** (`users`).
+Alle brugere deler bibliotekskonto, lån og bogmærker.
 
 Bogtitler kan vises på Cast-enheder og i Home Assistants historik.
 Browserprofil og bogmærker indgår ikke i appens backup.

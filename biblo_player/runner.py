@@ -9,10 +9,10 @@ import sys
 
 
 async def run():
-    guard, book = socket.socketpair(type=socket.SOCK_SEQPACKET)
     token = os.environ.pop("SUPERVISOR_TOKEN", "")
     clean = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
     uri, config = source()
+    guard, book = socket.socketpair(type=socket.SOCK_SEQPACKET)
     clean["BIBLO_CONFIG"] = config
     browser = dict(clean, HOME="/data/home", PLAYWRIGHT_BROWSERS_PATH="/opt/browsers",
                    DISPLAY=":99", XDG_RUNTIME_DIR="/tmp/biblo", PULSE_SERVER="unix:/tmp/biblo/audio",
@@ -41,15 +41,17 @@ async def run():
         with os.fdopen(read, "rb") as reports:
             with os.fdopen(write, "wb") as writer:
                 try:
-                    await spawn("observer", dict(clean, SUPERVISOR_TOKEN=token,
-                                BIBLO_SOURCE=uri, SPEAKER_FD=str(writer.fileno())),
-                                guard, "guard.py", asyncio.subprocess.DEVNULL, (writer.fileno(),))
+                    observer_exit = await spawn(
+                        "observer", dict(clean, SUPERVISOR_TOKEN=token,
+                                         BIBLO_SOURCE=uri, SPEAKER_FD=str(writer.fileno())),
+                        guard, "guard.py", asyncio.subprocess.DEVNULL, (writer.fileno(),))
                 except OSError:
-                    guard.close()
-                    print("GO! speaker monitor unavailable.")
+                    raise SystemExit("Biblo GO! could not start the speaker monitor. Restart the app.") from None
             player_exit = await spawn("biblo", browser, book, "main.py", reports)
-        await asyncio.wait((stopping, player_exit), return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait((stopping, player_exit, observer_exit), return_when=asyncio.FIRST_COMPLETED)
         if not stop.is_set():
+            if observer_exit.done():
+                raise SystemExit("Biblo GO! speaker monitor stopped. Check HA API access and restart the app.")
             raise SystemExit(1)
     finally:
         guard.close()
@@ -70,7 +72,7 @@ def source():
         opts = json.loads(Path("/data/options.json").read_text())
         validate(opts)
     except (ValueError, KeyError, TypeError, OSError):
-        raise SystemExit("Check Biblo GO! app settings. See Documentation.") from None
+        raise SystemExit("Check Biblo GO! settings or enable 'setup' and restart the app.") from None
     # Neither the user allowlist nor service credentials belong in the shared environment.
     return opts["source"], json.dumps({k: opts[k] for k in ("go_host", "ma_origin", "speakers")})
 

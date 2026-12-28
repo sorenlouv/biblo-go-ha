@@ -58,5 +58,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(run())
     except Exception:
-        print("GO! recovery monitor failed.")
+        print("GO! speaker monitor failed.")
         raise SystemExit(1) from None

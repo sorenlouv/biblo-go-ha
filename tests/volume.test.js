@@ -54,6 +54,18 @@ async function mount(android = true) {
   return {v, states, hass, speakers, env, document, location, calls, events, button, timers, subscriptions};
 }
 
+test("the sidebar, Apps and legacy ingress routes can own Android volume", async () => {
+  const {v, location} = await mount();
+  for (const prefix of ["/", "/app/", "/hassio/ingress/"]) {
+    location.pathname = prefix + "42a19fa3_biblo_player";
+    assert.ok(v.foreground());
+  }
+  for (const path of ["/another/42a19fa3_biblo_player", "/42a19fa3_biblo_player_other", "/lovelace"]) {
+    location.pathname = path;
+    assert.ok(!v.foreground());
+  }
+});
+
 test("one-point steps and absolute Android volume share one verified Cast target", async () => {
   const {button,env,events,calls,v} = await mount();
   assert.equal(env.level,4);

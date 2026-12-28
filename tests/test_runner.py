@@ -60,12 +60,10 @@ class Isolation(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(opts["pass_fds"], web["pass_fds"])
         self.assertTrue(all(sock.fileno() < 0 for sock in pair))
 
-    async def test_monitor_exit_does_not_stop_player(self):
+    async def test_monitor_failure_stops_app_with_actionable_error(self):
         for spawn_error in (False, True):
             with self.subTest(spawn_error=spawn_error):
-                stopping = []
                 closed = asyncio.Event()
-                ready = asyncio.Event()
                 player = Mock(returncode=None, terminate=Mock(side_effect=closed.set), wait=closed.wait)
 
                 async def spawn(*args, **kwargs):
@@ -76,26 +74,25 @@ class Isolation(unittest.IsolatedAsyncioTestCase):
                         exited.set()
                         return Mock(returncode=1, wait=exited.wait)
                     self.assertEqual(kwargs["stdin"].read(), b"")
-                    ready.set()
                     return player
 
                 pair = socket.socketpair(type=socket.SOCK_DGRAM)
                 loop = asyncio.get_running_loop()
                 with (patch.object(socket, "socketpair", return_value=pair),
-                      patch.object(loop, "add_signal_handler", side_effect=lambda sig, cb: stopping.append(cb)),
+                      patch.object(loop, "add_signal_handler"),
                       patch.object(runner, "source", return_value=("source", "{}")),
-                      patch.object(asyncio, "create_subprocess_exec", side_effect=spawn),
+                      patch.object(asyncio, "create_subprocess_exec", side_effect=spawn) as launch,
                       patch.dict(os.environ, {"SUPERVISOR_TOKEN":"test-only"}),
-                      patch("builtins.print") as output):
-                    task = asyncio.create_task(runner.run())
-                    await asyncio.wait_for(ready.wait(), 1)
-                    await asyncio.sleep(.01)
-                    self.assertFalse(task.done())
-                    self.assertFalse(closed.is_set())
-                    stopping[0]()
-                    await asyncio.wait_for(task, 1)
+                      self.assertRaisesRegex(SystemExit, "speaker monitor") as error):
+                    async with asyncio.timeout(1):
+                        await runner.run()
+                self.assertIn("restart", str(error.exception).lower())
+                self.assertNotIn("sensitive", str(error.exception))
+                self.assertTrue(all(sock.fileno() < 0 for sock in pair))
+                if spawn_error:
+                    launch.assert_awaited_once()
+                else:
                     player.terminate.assert_called_once()
-                    self.assertNotIn("sensitive", str(output.mock_calls))
 
     async def test_ha_denial_ends_observation_and_signals_eof(self):
         # No HA or Cast dependencies needed for this process-lifecycle test.

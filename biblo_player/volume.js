@@ -22,7 +22,7 @@ class Volume {
   foreground() {
     return this.android && !document.hidden && window.parent.document.hasFocus() &&
       window.frameElement?.checkVisibility() &&
-      /^\/(?:app|hassio\/ingress)\/(?:[a-f0-9]{8}|local)_biblo_player(?:\/|$)/.test(window.parent.location.pathname);
+      /^\/(?:(?:app|hassio\/ingress)\/)?(?:[a-f0-9]{8}|local)_biblo_player(?:\/|$)/.test(window.parent.location.pathname);
   }
 
   announce(session, active) {
