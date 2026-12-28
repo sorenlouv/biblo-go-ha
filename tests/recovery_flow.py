@@ -663,6 +663,21 @@ class Flow(PlayerFixture):
             await self.accepted("stop")
             await self.assert_paused_once_go_reacts()
 
+    async def test_recovery_running_out_of_time_after_the_click_pauses_a_slow_go(self):
+        for stop in (False, True):
+            with self.subTest(stop=stop), patch("rescue.RECOVERY_TIMEOUT", 2):
+                await self.slow_go(False, 2.2)
+                await self.clicked()
+                if stop:
+                    # The time then runs out while Stop waits for the undo of the click.
+                    await self.accepted("stop")
+                else:
+                    await until(lambda: self.r.key is None, 8)
+                # The undo itself must pause the book. After Stop no timer tick would.
+                await self.page.wait_for_function("window.started", timeout=5000)
+                self.assertFalse(await self.playing())
+                self.assertEqual(self.saved(), 610.25)
+
     async def test_sleep_timer_expiring_after_the_click_pauses_a_slow_go(self):
         expect = Rescue.expect
         async def expiring(rescue, key, verb, timeout):

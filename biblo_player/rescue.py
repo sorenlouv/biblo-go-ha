@@ -338,7 +338,7 @@ class Rescue:
             outage = cause == "outage"
             rewind = OUTAGE_REWIND if outage else REWIND
             self.send("held", key, s.sleep_until or 0)
-            async with asyncio.timeout(RECOVERY_TIMEOUT + (OUTAGE_LIMIT if outage else 0)):
+            async with asyncio.timeout(RECOVERY_TIMEOUT + (OUTAGE_LIMIT if outage else 0)) as overall:
                 while True:
                     message, _ = await self.inbox.get()
                     self.verify(key)
@@ -414,6 +414,10 @@ class Rescue:
                         # A later Stop must wait for this undo, never cancel it.
                         if self.task is asyncio.current_task():
                             self.task = None
+                        # Nor may recovery's own time limit cut it short. One that has
+                        # already passed cancels nothing more. The undo has its own.
+                        if not overall.expired():
+                            overall.reschedule(None)
                         await undo_play(page)
                         raise
                     s.paused_at = None
