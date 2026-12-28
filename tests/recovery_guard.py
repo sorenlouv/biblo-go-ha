@@ -740,13 +740,18 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
             self.g.update(entity, {"state": "unavailable", "attributes": {}}, time.time())
         self.g.report(MINI, "disconnected", "", ())
 
-    def back(self, state="idle", *, linked=True, cast="away", **attributes):
+    def back(self, state="idle", *, linked=True, cast="away", ours=False, **attributes):
         self.g.devices[MINI] = Mock(connection="c" if linked else None, closed=False)
         states = pair(MINI, self.link.url, state)
         states[NATIVE[MINI]]["attributes"].update(attributes)
         for entity, item in states.items():
             self.g.update(entity, item, time.time())
-        self.g.report(MINI, cast, "", ())
+        # The lost Cast session, seen again through a new connection.
+        self.g.report(MINI, cast, *((self.link.url, (9, *self.link.sid[1:])) if ours else ("", ())))
+
+    def clear_logs(self):
+        self.logs.seek(0)
+        self.logs.truncate()
 
     async def test_outage_holds_until_the_same_speaker_returns_idle(self):
         self.enterContext(patch.object(recovery, "QUIET", .03))
@@ -785,20 +790,102 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
         self.back(cast="disconnected")
         await until(lambda: "committed" in self.received)
 
-    async def test_outage_gives_up_on_a_busy_muted_or_unobserved_speaker(self):
+    async def test_outage_gives_up_on_a_busy_changed_or_unobserved_speaker(self):
         self.enterContext(patch.object(recovery, "QUIET", .03))
         self.enterContext(patch.object(recovery, "OUTAGE_LIMIT", .25))
-        for returned in (dict(state="playing"), dict(is_volume_muted=True), dict(linked=False),
-                         dict(cast="playing"), dict(app_name="Spotify"), None):
+        for returned, reason in (
+                (dict(state="playing"), "speaker did not return: speaker"),
+                (dict(app_name="Spotify"), "speaker did not return: speaker"),
+                (dict(volume_level=.8), "speaker did not return: volume"),
+                (dict(volume_level=0), "speaker did not return: volume"),
+                (dict(linked=False), "speaker did not return: Cast link"),
+                (dict(cast="idle"), "speaker did not return: Cast session"),
+                (dict(cast="error"), "speaker did not return: Cast session"),
+                (None, "speaker did not return: speaker"),
+                (dict(cast="playing"), "another stream on the speaker"),
+                (dict(state="playing", app_name="Spotify"), "another stream on the speaker"),
+                (dict(state="playing", media_content_id="other"), "another stream on the speaker"),
+                (dict(is_volume_muted=True), "speaker muted"),
+                (dict(state="paused"), "paused on the speaker"),
+                (dict(cast="paused", ours=True), "paused on the speaker")):
             with self.subTest(returned=returned):
                 self.init()
+                self.clear_logs()
                 self.lose()
                 if returned:
                     self.back(**returned)
                 await until(lambda: self.g.session is None)
                 self.assertEqual(self.link.calls, [])
                 self.assertEqual(self.received, ["outage", "cancel"])
-                self.assertIn("GO! recovery cancelled: speaker did not return", self.logs.getvalue())
+                self.assertIn("GO! recovery cancelled: " + reason, self.logs.getvalue())
+
+    async def test_a_stop_on_the_returned_speaker_is_not_a_failed_stream(self):
+        self.enterContext(patch.object(recovery, "QUIET", .03))
+        for end in ("idle", "error"):
+            with self.subTest(end=end):
+                self.init()
+                self.clear_logs()
+                self.lose()
+                # The lost stream plays on from the speaker's buffer.
+                self.back("playing", cast="playing", ours=True)
+                await asyncio.sleep(.08)
+                self.assertEqual(self.received, ["outage"])
+                self.back(cast=end, ours=True)
+                if end == "error":
+                    await until(lambda: "committed" in self.received)
+                    continue
+                self.assertIsNone(self.g.session)
+                await asyncio.sleep(.1)
+                self.assertEqual(self.link.calls, [])
+                self.assertIn("GO! recovery cancelled: stopped on the speaker", self.logs.getvalue())
+
+    async def test_a_change_after_the_speaker_returned_cancels_before_play(self):
+        self.enterContext(patch.object(recovery, "QUIET", .03))
+        changes = dict(
+            gone=lambda: self.g.update(MINI, {"state": "unavailable", "attributes": {}}, time.time()),
+            volume=lambda: self.back(volume_level=.8),
+            metadata=lambda: self.back(media_title=None),
+            playing=lambda: self.back(cast="playing", ours=True),
+            unlinked=lambda: self.back(linked=False))
+        for name, change in changes.items():
+            with self.subTest(change=name):
+                self.init()
+                self.clear_logs()
+                checking = asyncio.Event()
+                async def identity(*_):
+                    checking.set()
+                    await asyncio.sleep(.05)
+                    return True
+                self.link.identity = identity
+                self.lose()
+                self.back()
+                await checking.wait()
+                change()
+                self.assertIsNone(self.g.session)
+                await asyncio.sleep(.1)
+                self.assertEqual(self.link.calls, [])
+                self.assertIn("GO! recovery cancelled: speaker changed after it returned", self.logs.getvalue())
+
+    async def test_a_failed_or_stopped_replacement_after_an_outage_is_final(self):
+        self.enterContext(patch.object(recovery, "QUIET", .03))
+        for end, url in (("error", "new"), ("idle", "new"), ("away", ""), ("idle", "other"), ("error", "other")):
+            with self.subTest(end=end, url=url):
+                self.init()
+                self.clear_logs()
+                self.link.ready = False
+                self.lose()
+                self.back()
+                await until(lambda: self.link.calls)
+                await asyncio.sleep(.02)
+                fresh = source(token="c")
+                if url != "other":
+                    self.g.report(MINI, "buffering", fresh, (9, 2))
+                    self.assertIsNotNone(self.g.session)
+                self.g.report(MINI, end, dict(new=fresh, other=source(token="d")).get(url, ""),
+                              (9, 2) if url else ())
+                self.assertIsNone(self.g.session)
+                self.assertEqual(len(self.link.calls), 1)
+                self.assertNotIn("seek", self.received)
 
     async def test_every_intervention_during_an_outage_wins(self):
         self.enterContext(patch.object(recovery, "QUIET", .03))
@@ -810,7 +897,7 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
             timer=lambda: self.g.update(TEST_TIMER, {"state": "active", "attributes": {"finishes_at": soon}},
                                         time.time()),
             finished=lambda: self.g.timer_finished(TEST_TIMER),
-            offline=self.g.offline)
+            offline=None)
         for name in vetoes:
             with self.subTest(veto=name):
                 self.init()
@@ -839,6 +926,7 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
         for name in ("idle", "timer"):
             with self.subTest(before=name):
                 self.init()
+                self.clear_logs()
                 if name == "idle":
                     self.link.state("idle")
                     await asyncio.sleep(.06)
@@ -849,7 +937,7 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.received, ["cancel"])
                 self.assertIn("GO! recovery disarmed: speaker unavailable", self.logs.getvalue())
 
-    async def test_one_outage_per_stream_and_none_during_recovery(self):
+    async def test_no_second_try_on_a_lost_stream_and_no_outage_during_recovery(self):
         self.enterContext(patch.object(recovery, "QUIET", .03))
         self.link.answers = [None]
         self.lose()
@@ -857,6 +945,11 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
         await until(lambda: self.g.session is None)
         self.assertEqual(len(self.link.calls), 1)
         self.assertNotIn("seek", self.received)
+        # The stream that was lost can never arm recovery again.
+        self.g.message("arm", KEY, MINI)
+        self.link.state("playing")
+        self.g.report(MINI, "playing", self.link.url, self.link.sid)
+        self.assertFalse(self.g.session.original)
         self.init()
         self.link.error()
         self.lose(idle=False)

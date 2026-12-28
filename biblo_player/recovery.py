@@ -70,6 +70,10 @@ class Session:
     stalled: bool = False
     outage: bool = False
     lost: float = 0
+    watched: bool = False
+    quiet_since: float | None = None
+    back: bool = False
+    replaced: bool = False
     task: asyncio.Task | None = None
     expiry: asyncio.TimerHandle | None = None
     signals: asyncio.Queue = field(default_factory=asyncio.Queue)
@@ -557,15 +561,17 @@ class Guard:
                 self.cancel("inactive player")
             return
         if s.outage and not s.sent:
-            # Both entities come and go while the speaker rejoins the network.
-            # Only returned(), an explicit veto or a deadline ends this wait.
+            self.await_return(s)
             return
         if s.phase == "armed" and self.unreachable(s.player):
             self.lose(s)
             return
         # After an outage our new Cast connection shows no Biblo session
         # until the replacement loads. The error path keeps the failed one.
-        stale = s.outage and raw in GONE and not s.fresh_cast
+        # Once the replacement shows up, its failure or a Stop is a veto again.
+        if raw in ("playing", "buffering") and url != s.original[0]:
+            s.replaced = True
+        stale = s.outage and raw in GONE and url in ("", s.original[0]) and not s.replaced
         if not stale and (raw == "disconnected" or s.rejoining):
             # Either view may buffer first. Only the same stream playing
             # on both sides can restore observation after a channel change.
@@ -684,9 +690,10 @@ class Guard:
             self.verify(s)
 
     def idle(self, s):
-        if self.snapshot(s.player) != ("idle", "idle", s.original[0], s.volume):
-            return False
-        return self.quiet(s) if s.outage else self.cast.get(s.player) == ("error", *s.original)
+        if s.outage:
+            return self.quiet(s)
+        return (self.snapshot(s.player) == ("idle", "idle", s.original[0], s.volume)
+                and self.cast.get(s.player) == ("error", *s.original))
 
     def unreachable(self, player):
         return any(self.states.get(entity, {}).get("state") == "unavailable"
@@ -708,29 +715,74 @@ class Guard:
         print("GO! lost", LABELS[s.player] + ". Holding the story.")
         self.send("outage", s.key)
 
-    def quiet(self, s):
-        # Our own Cast connection must be back, or the new stream could never
-        # be confirmed. Another app, a group or a mute leaves the book paused.
+    def await_return(self, s):
+        # Both entities come and go while the speaker rejoins the network, so
+        # absence proves nothing. Whatever a person or another source did on
+        # the speaker meanwhile ends the wait for good.
+        raw, url, sid = self.cast.get(s.player, ("", "", ()))
+        ma, cast = (self.states.get(entity, {}) for entity in (s.player, NATIVE[s.player]))
+        c = cast.get("attributes", {})
+        ours = url == s.original[0] and sid[1:] == s.original[1][1:]
+        if "paused" in (raw, ma.get("state"), cast.get("state")):
+            self.cancel("paused on the speaker")
+        elif raw in ACTIVE and not ours or cast.get("state") in ACTIVE and (
+                c.get("app_name") not in (None, "Music Assistant")
+                or c.get("media_content_id") not in (None, s.original[0])):
+            self.cancel("another stream on the speaker")
+        elif c.get("is_volume_muted") is True:
+            self.cancel("speaker muted")
+        elif not self.solo(s.player):
+            self.cancel("another speaker or a group")
+        elif raw == "idle" and s.watched:
+            # We saw the lost stream play on and end without an error: a Stop.
+            self.cancel("stopped on the speaker")
+        else:
+            s.watched = raw in ACTIVE or s.watched and raw == "error"
+            if self.quiet(s):
+                s.quiet_since = s.quiet_since or time.monotonic()
+            elif s.back:
+                self.cancel("speaker changed after it returned")
+            else:
+                s.quiet_since = None
+
+    def missing(self, s):
+        # What still keeps the returned speaker from being ours, silent and
+        # observed. Our own Cast connection must be back, or the new stream
+        # could never be confirmed. A changed volume leaves the book paused.
         snap = self.snapshot(s.player)
         device = self.devices.get(s.player)
-        return bool(snap and snap[:3] == ("idle", "idle", s.original[0])
-                    and device and device.connection and not device.closed
-                    and self.cast.get(s.player, ("",))[0] in GONE)
+        raw, url, sid = self.cast.get(s.player, ("", "", ()))
+        if not snap or snap[:3] != ("idle", "idle", s.original[0]):
+            return "speaker"
+        if snap[3] != s.volume:
+            return "volume"
+        if not (device and device.connection and not device.closed):
+            return "Cast link"
+        # Our connection shows no media, or the lost stream ended. An end we
+        # watched without an error has already cancelled in await_return().
+        ours = url == s.original[0] and sid[1:] == s.original[1][1:]
+        if not (raw in ("away", "disconnected") and not url or raw in ("idle", "error") and ours):
+            return "Cast session"
+        return ""
+
+    def quiet(self, s):
+        return not self.missing(s)
 
     async def returned(self, s):
-        until, since = s.lost + OUTAGE_LIMIT, None
+        until = s.lost + OUTAGE_LIMIT
         while True:
             self.verify(s)
+            self.await_return(s)
+            if self.session is not s:
+                return False
             now = time.monotonic()
-            since = (since or now) if self.quiet(s) else None
-            if since and now - since >= QUIET:
+            if s.quiet_since and now - s.quiet_since >= QUIET:
                 break
             if now >= until:
-                self.cancel("speaker did not return")
+                self.cancel("speaker did not return: " + self.missing(s))
                 return False
             await asyncio.sleep(.05)
-        # A tap on the returned speaker may have changed its volume. Keep it.
-        s.volume = self.snapshot(s.player)[3]
+        s.back = True
         print("GO!", LABELS[s.player], "returned.")
         return True
 
@@ -829,7 +881,8 @@ class Guard:
                     s.original = (s.fresh, s.fresh_cast)
                     s.title = ()
                 self.verified = s.key, s.player, s.original
-                s.stalled = s.outage = False
+                s.stalled = s.outage = s.watched = s.back = s.replaced = False
+                s.quiet_since = None
                 s.playing_since = None
                 s.active_since = time.monotonic()
                 s.phase, s.sent, s.fresh, s.fresh_cast, s.idle_at = "armed", False, "", (), 0

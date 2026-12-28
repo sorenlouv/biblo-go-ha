@@ -394,7 +394,7 @@ class Rescue:
                     self.task = None
                     # The next stream can fail in the same socket read as
                     # 'committed', before this task had a chance to release
-                    # the hold. A new run still requires its own 'error'.
+                    # the hold. A new run still requires its own 'error' or 'outage'.
                     if not self.inbox.empty():
                         self.hold()
                     elif reconnected:
