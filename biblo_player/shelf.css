@@ -78,7 +78,7 @@ body:has(footer:not([hidden])) main {padding-bottom:calc(var(--footer-height, 16
 #notice a {color:var(--accent)}
 #notice button {font-size:24px;width:32px}
 body:has(footer:not([hidden])) #notice {bottom:calc(var(--footer-height, 166px) + 21px + env(safe-area-inset-bottom))}
-footer {position:fixed;bottom:0;inset-inline:0;background:var(--surface);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);box-shadow:0 -4px 26px #14292309}
+footer {position:fixed;z-index:1;bottom:0;inset-inline:0;background:var(--surface);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);box-shadow:0 -4px 26px #14292309}
 #player {padding-block:13px;display:grid;gap:10px 12px;grid-template-columns:minmax(0,1fr) auto}
 .volume-only #player > :not(#volume) {display:none}
 #now {gap:12px}
@@ -147,13 +147,13 @@ dialog a svg {width:16px}
 .saved {display:block;margin-top:3px;color:var(--ink);font-size:13px;font-weight:650}
 
 nav:has(#show-queue[aria-pressed=true]) {position:sticky;top:0;background:var(--paper);z-index:1}
-#show-queue small,.queued {border-radius:20px;background:var(--accent);color:#163d39;font-size:13px;font-weight:750;line-height:24px;min-width:24px}
+#show-queue small,.queued {border-radius:20px;background:var(--accent);color:#163d39;font-size:13px;font-weight:750;line-height:24px;min-width:24px;padding-inline:6px}
 .queued {position:absolute;top:9px;left:9px;padding-inline:9px}
 #book-choice h2,#queue li strong {overflow-wrap:anywhere}
-#book-choice>button {display:flex;width:100%;margin-bottom:10px;min-height:48px;border-radius:26px;background:var(--pale)}
+#book-choice>button {display:flex;padding:8px 16px;width:100%;margin-bottom:10px;min-height:48px;border-radius:26px;background:var(--pale)}
 #book-choice #enqueue {background:var(--button);color:white}
 #book-choice #enqueue:disabled {background:none;color:var(--quiet);opacity:1}
-#queue {overflow-anchor:none}
+#queue {overflow-anchor:none;min-width:0;margin:0;padding:0;border:0}
 #queue p {color:var(--quiet)}
 #queue ol {list-style:none;padding:0;margin:0}
 #queue p:not(:empty) {margin:14px 0}

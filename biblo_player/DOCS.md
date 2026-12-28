@@ -20,8 +20,10 @@ Tryk på en anden lånt bog, mens du lytter. **Føj til kø** lægger den sidst 
 Åbn **Kø** for at flytte en bog med pilene eller fjerne den med krydset.
 
 Når bogen slutter, fortsætter den næste på samme højttaler fra sit gemte sted,
-også når telefonen er væk. Sovetimeren gælder for hele køen. Hvis en bog
-ikke kan åbnes, eller højttaleren ikke kan bekræftes, skal du selv vælge en bog igen.
+også når telefonen er væk. Sovetimeren gælder for hele køen. Hvis du ser
+**Tjek køen**, kan du åbne **Kø** og trykke på **Afspil næste bog**.
+Du kan først fjerne en bog eller ændre rækkefølgen. Når du opdaterer dine lån,
+forsvinder afleverede og udløbne lån fra køen.
 
 Alle brugere deler køen. Pause bevarer den. Stop, genstart af appen og åbning
 af GO! via personikonet rydder den.

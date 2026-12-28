@@ -36,6 +36,7 @@ def exercise(browser, width, theme):
     page, frame, errors = start(browser, width, speakers(), SOURCE, theme, playback=state, on_play=play)
     page.route("**/remote/queue", edit)
     frame.evaluate("items => {books=items; render()}", loans)
+    history = frame.evaluate("window.history.length")
     footer = frame.locator("footer").bounding_box()
     count = frame.locator("#show-queue small")
     first = frame.locator("article[data-id='2'] .listen")
@@ -64,9 +65,15 @@ def exercise(browser, width, theme):
     assert queue.evaluate("e => e.scrollWidth <= e.clientWidth")
     assert queue.get_by_role("button", name="Flyt op").first.is_disabled()
     assert queue.get_by_role("button", name="Flyt ned").last.is_disabled()
-    queue.get_by_role("button", name="Flyt op").last.tap()
+    move = queue.get_by_role("button", name="Flyt op").last
+    if width == 768:
+        move.press("Enter")
+    else:
+        move.tap()
     frame.wait_for_function("!editingQueue && lastState.queueVersion === 3")
     assert queue.locator("li strong").first.inner_text() == THIRD["title"]
+    if width == 768:
+        assert queue.locator("li").first.locator("button:focus:enabled").count() == 1
     frame.locator("#mine").tap()
     assert not calls and not page.evaluate("calls.length")
     assert frame.locator("footer").bounding_box() == footer
@@ -109,6 +116,45 @@ def exercise(browser, width, theme):
     assert frame.evaluate("scrollY") == y
     assert remove.last.bounding_box() == previous
     assert frame.locator("footer").bounding_box() == footer
+    frame.evaluate("scrollTo(0,0)")
+    frame.wait_for_function("!document.querySelector('#queue ol').style.minHeight")
+    assert frame.evaluate("window.history.length") == history
+    assert not errors
+    page.close()
+
+
+def missed_handoff(browser):
+    state = dict(loaded=True, playing=True, source=SOURCE, book=BOOK, duration=3600, output=MA,
+                 timelineId="original", position=3598, point=dict(position=3598, duration=3600),
+                 queue=[SECOND, THIRD], queueVersion=2, canQueue=True)
+    calls = []
+
+    def play(body):
+        calls.append(body)
+        state.update(book=THIRD, playing=True, finished=False, canQueue=True, queueError=False,
+                     queue=[], queueVersion=4, timelineId="last")
+        return state
+
+    page, frame, errors = start(browser, 390, speakers(), SOURCE, playback=state, on_play=play)
+    frame.wait_for_function("!fetching")
+    frame.evaluate("update", state)
+    frame.evaluate("items => {books=items; render()}", [BOOK, SECOND, THIRD])
+    assert frame.evaluate("points['1'].position") == 3598
+    state.update(book=SECOND, timelineId="next", queue=[THIRD], queueVersion=3, point=None)
+    frame.evaluate("update", state)
+    frame.wait_for_function("!points['1']")
+    assert frame.locator("article[data-id='1'] .saved").is_hidden()
+    state.update(playing=False, finished=True, canQueue=False, queueError=True)
+    frame.evaluate("update", state)
+    frame.locator("#show-queue").tap()
+    retry = frame.locator("#retry-queue")
+    assert retry.inner_text() == "Afspil næste bog"
+    assert not calls and not page.evaluate("calls.length")
+    retry.tap()
+    frame.wait_for_function("!command && lastState.timelineId === 'last'")
+    assert retry.is_hidden()
+    assert calls == [dict(action="loan", id="3", sample=False, output=MA, fromTimeline="next")]
+    assert not page.evaluate("calls.length")
     assert not errors
     page.close()
 
@@ -119,4 +165,5 @@ if __name__ == "__main__":
         for size, theme in [(320, "light"), (390, "dark"), (768, "light")]:
             exercise(browser, size, theme)
             print(f"Queue controls passed at {size}px ({theme})")
+        missed_handoff(browser)
         browser.close()

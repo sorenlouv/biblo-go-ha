@@ -38,13 +38,14 @@
     <nav aria-label="Lydbøger">
       <button id="mine" aria-pressed="true">Mine lån</button>
       <button id="find" aria-pressed="false"><svg><use href="#i-search"/></svg>Søg</button>
-      <button id="show-queue" aria-pressed="false">Kø <small>0</small></button>
+      <button id="show-queue" aria-pressed="false">Kø <small hidden></small></button>
       <button id="refresh" title="Opdatér lån" aria-label="Opdatér lån"><svg><use href="#i-refresh"/></svg></button>
     </nav>
-    <section id="queue" aria-label="Kø" hidden>
+    <fieldset id="queue" aria-label="Kø" hidden>
       <p role="status"></p>
+      <button id="retry-queue" class="pill" hidden></button>
       <ol></ol>
-    </section>
+    </fieldset>
     <div id="library">
       <section id="search" hidden>
         <form role="search">

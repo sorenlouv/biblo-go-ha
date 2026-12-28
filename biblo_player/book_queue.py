@@ -18,6 +18,19 @@ class BookQueue:
             self.version += 1
         self.failed = False
 
+    def reconcile(self, loans):
+        """Drop returned loans and tell the player if the next book changed."""
+        # Only a successful refresh establishes which editions are still loans.
+        kept = [b for b in self.items if loans.get(b["id"], {}).get("edition") == b["edition"]]
+        if len(kept) == len(self.items):
+            return False
+        changed = not kept or kept[0] is not self.items[0]
+        if not kept:
+            self.failed = False
+        self.items = kept
+        self.version += 1
+        return changed
+
     def selected(self, book):
         self.failed = False
         if book and not book["sample"]:
@@ -37,6 +50,8 @@ class BookQueue:
         else:
             return False
         self.version += 1
-        if not self.items or index == 0 or action == "up" and index == 1:
+        # If playback stopped at a failed handoff, the next loan still needs
+        # a manual start even after removing or moving the first item.
+        if not self.items:
             self.failed = False
         return True

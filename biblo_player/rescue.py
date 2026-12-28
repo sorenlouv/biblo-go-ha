@@ -53,16 +53,22 @@ class Rescue:
         self.binding = self.probe = None
         self.playout = self.output_probe = None
         self.held = False
+        self.detached = False
         self.stalled = False
         self.revision = 0
 
     def cancel(self):
         # Runs before taking the browser lock, even during a seek.
         self.revision += 1
+        self.s.cancel_queue_wait()
         if self.key:
             self.send("cancel", self.key)
         # A concurrent cancellation must never swallow the original away.
         # check_timer retries Pause independently even if our task has not run.
+        if self.detached:
+            # The speaker left the source without a matching Cast failure.
+            self.s.queue.clear()
+            self.detached = False
         if self.held:
             self.s.cleanup_pause = True
             self.s.link.bind(None)
@@ -204,14 +210,17 @@ class Rescue:
         elif verb in ("error", "outage", "check", "seek", "resume", "committed"):
             self.inbox.put_nowait((verb, value))
             if verb in ("error", "outage"):
+                self.detached = False
                 self.hold()
 
-    def hold(self, *, stalled=False):
+    def hold(self, *, stalled=False, detached=False):
         # The speaker's away report and the Cast error may arrive
         # in either order. Pause exactly once. Away alone cannot trigger Play.
         if self.key and not self.held:
+            self.s.cancel_queue_wait()
             self.output_probe = None
             self.held = True
+            self.detached = detached
             self.stalled = stalled
             if not stalled:
                 self.s.link.bind(None)

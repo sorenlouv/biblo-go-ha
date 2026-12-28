@@ -3,11 +3,12 @@ import asyncio
 import json
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from playback import BOOK, EDITION, OTHER, OTHER_EDITION, NEST
 from recovery_flow import until
 from startup import StartupFixture
+import loans
 from loans import edition_url
 
 THIRD = dict(BOOK, id="work-of:870970-basis:1005", title="Tredje", edition="870970-basis:1006")
@@ -40,7 +41,7 @@ class QueueFlow(StartupFixture):
     async def test_edits_never_touch_the_stream_or_its_guard(self):
         key = self.s.rescue.key
         await self.edit(book=BOOK, status=409)
-        await self.edit(id="unknown", status=409)
+        self.assertEqual(await self.edit(id="unknown", status=409), {"error": "refresh"})
         await self.edit(timelineId="stale", status=409)
         await self.edit()
         await self.edit(status=409)
@@ -136,6 +137,149 @@ class QueueFlow(StartupFixture):
         self.assertFalse(self.s.completed)
         self.assertTrue(self.s.queue.items)
 
+    async def test_disarmed_guard_waits_for_explicit_retry_and_keeps_bedtime(self):
+        await self.edit()
+        await self.edit(book=THIRD)
+        await self.finish()
+        self.g.offline()
+        await self.s.check_timer()
+        state = json.loads((await self.remote.status(None)).body)
+        self.assertTrue(state["queueError"])
+        self.assertTrue(state["finished"])
+        self.assertEqual(self.s.sleep_until, self.deadline)
+        retry = dict(action="loan", output=NEST, id=THIRD["id"], fromTimeline=self.s.timeline_id)
+        self.assertEqual((await self.s.play(retry)).status, 409)
+        await self.edit("remove")
+        self.assertEqual((await self.s.play(dict(retry, fromTimeline="stale"))).status, 409)
+        self.assertFalse(self.requests or self.link.calls)
+        self.assertEqual((await self.s.play(retry)).status, 200)
+        self.assertEqual(self.s.current["id"], THIRD["id"])
+        self.assertFalse(self.s.queue.failed or self.s.queue.items)
+        self.assertEqual(self.s.sleep_until, self.deadline)
+
+    async def test_buffering_can_settle_on_the_same_receiver(self):
+        await self.edit()
+        await self.finish()
+        self.link.cast_state("buffering")
+        asyncio.get_running_loop().call_later(.15, self.link.cast_state, "playing")
+        await self.s.check_timer()
+        self.assertEqual(self.s.current["id"], OTHER["id"])
+        self.assertFalse(self.s.queue.failed or self.link.calls)
+
+    async def test_stop_supersedes_play_now_waiting_on_the_browser(self):
+        await self.edit()
+        serial = self.s.serial
+        async with self.remote.lock:
+            play = asyncio.create_task(self.s.play(dict(action="loan", id=OTHER["id"], output=NEST,
+                                                        fromTimeline=self.s.timeline_id)))
+            await until(lambda: self.s.serial > serial)
+            stop = asyncio.create_task(self.s.play(dict(action="stop")))
+            await until(lambda: self.s.serial > serial + 1)
+        result, stopped = await asyncio.gather(play, stop)
+        self.assertEqual(result.status, 409)
+        self.assertEqual(stopped.status, 200)
+        self.assertFalse(self.requests or self.link.calls)
+        self.assertFalse(await self.playing())
+
+    async def test_speaker_pause_during_play_now_keeps_only_the_following_loan(self):
+        await self.edit()
+        await self.edit(book=THIRD)
+        mount = loans.open_loan
+
+        async def pause_on_mount(*args, **kwargs):
+            await mount(*args, **kwargs)
+            await self.event("playing", "paused")
+
+        with patch("loans.open_loan", side_effect=pause_on_mount):
+            result = await self.s.play(dict(action="loan", id=OTHER["id"], output=NEST,
+                                            fromTimeline=self.s.timeline_id))
+        self.assertEqual(result.status, 200)
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.s.current["id"], OTHER["id"])
+        self.assertEqual([x["id"] for x in self.s.queue.items], [THIRD["id"]])
+        await self.event("paused", "playing")
+        self.assertTrue(await self.playing())
+        await self.finish()
+        await self.s.check_timer()
+        self.assertEqual(self.s.current["id"], THIRD["id"])
+
+    async def test_quick_resume_can_end_at_zero_before_next_tick(self):
+        await self.edit()
+        await self.move(7199)
+        await self.event("playing", "paused")
+        await self.event("paused", "playing")
+        await self.page.evaluate("toggle.click()")
+        await self.move(0)
+        await self.s.check_timer()
+        self.assertEqual(self.s.current["id"], OTHER["id"])
+
+    async def test_refresh_reconciles_exact_editions_without_touching_playback(self):
+        await self.edit()
+        await self.edit(book=THIRD)
+        version = self.s.queue.version
+        with patch("loans.get_loans", side_effect=loans.LoanError()):
+            with self.assertRaises(loans.LoanError):
+                await self.s.library(force=True)
+        self.assertEqual(self.s.queue.version, version)
+        updated = {**self.s.cache, OTHER["id"]: dict(OTHER, edition="another")}
+        with patch("loans.get_loans", return_value=updated):
+            await self.s.library(force=True)
+        self.assertEqual(len(self.s.queue.items), 1)
+        self.assertEqual(self.s.queue.items[0]["id"], THIRD["id"])
+        self.assertGreater(self.s.queue.version, version)
+        self.assertTrue(await self.playing())
+        self.assertFalse(self.link.calls)
+
+    async def test_return_during_handoff_cancels_the_load_without_skipping_ahead(self):
+        await self.edit()
+        await self.edit(book=THIRD)
+        await self.finish()
+        self.ready.clear()
+        ticking = asyncio.create_task(self.s.check_timer())
+        await until(lambda: self.requests)
+        updated = {key: book for key, book in self.s.cache.items() if key != OTHER["id"]}
+        with patch("loans.get_loans", return_value=updated):
+            await self.s.library(force=True)
+        await asyncio.wait_for(ticking, 2)
+        self.ready.set()
+        self.assertEqual(self.remote.context.pages, [self.page])
+        self.assertEqual([x["id"] for x in self.s.queue.items], [THIRD["id"]])
+        self.assertTrue(self.s.queue.failed)
+        self.assertEqual(len(self.requests), 1)
+        self.assertFalse(await self.playing())
+
+    async def test_stop_on_speaker_ends_queue_even_if_away_report_arrives_first(self):
+        await self.edit()
+        await self.event("playing", "away")
+        self.g.report(NEST, "idle", self.link.url, self.link.sid)
+        await until(lambda: not self.s.rescue.key)
+        await self.s.check_timer()
+        self.assertFalse(self.s.queue.items)
+        self.assertFalse(await self.playing())
+
+    async def test_away_followed_by_confirmed_failure_retains_queue(self):
+        await self.edit()
+        await self.event("playing", "away")
+        self.link.error()
+        await until(lambda: not self.s.rescue.detached)
+        self.assertTrue(self.s.queue.items)
+        self.assertTrue(self.s.rescue.held)
+
+    async def test_new_selection_during_handoff_inherits_bedtime(self):
+        await self.edit()
+        await self.finish()
+        self.ready.clear()
+        ticking = asyncio.create_task(self.s.check_timer())
+        await until(lambda: self.requests)
+        response = await asyncio.wait_for(self.start(THIRD), 3)
+        await ticking
+        self.ready.set()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.s.current["id"], THIRD["id"])
+        self.assertEqual(self.s.sleep_until, self.deadline)
+        points = json.loads((await self.s.books(Mock(query={"points": "1"}))).body)
+        self.assertNotIn(BOOK["id"], points["points"])
+
     async def test_unavailable_first_item_stays_in_place_without_retry_or_skip(self):
         await self.edit()
         await self.edit(book=THIRD)
@@ -144,6 +288,7 @@ class QueueFlow(StartupFixture):
         for _ in range(3):
             await self.s.check_timer()
         self.assertTrue(self.s.queue.failed)
+        self.assertEqual(self.s.sleep_until, self.deadline)
         self.assertEqual(len(self.s.queue.items), 2)
         self.assertTrue(self.s.completed)
         self.assertIsNone(self.s.rescue.key)
@@ -176,6 +321,34 @@ class QueueFlow(StartupFixture):
         self.assertIs(self.remote.page, self.page)
         self.assertFalse(await self.playing())
         self.assertFalse(self.link.calls)
+        self.assertFalse(self.s.queue.failed)
+
+    async def cancelled_after_mount(self, cancel):
+        await self.edit()
+        await self.finish()
+        mounted = asyncio.Event()
+        mount = loans.open_loan
+
+        async def stalled(*args, **kwargs):
+            await mount(*args, **kwargs)
+            await args[0].evaluate("toggle.click()")
+            mounted.set()
+            await asyncio.Event().wait()
+
+        with patch("loans.open_loan", side_effect=stalled):
+            ticking = asyncio.create_task(self.s.check_timer())
+            await asyncio.wait_for(mounted.wait(), 3)
+            cancel()
+            await asyncio.wait_for(ticking, 1)
+        self.assertEqual(self.remote.context.pages, [self.page])
+        self.assertFalse(self.link.calls or self.s.rescue.key)
+        self.assertFalse(await self.playing())
+
+    async def test_external_command_aborts_stalled_player_after_listen(self):
+        await self.cancelled_after_mount(lambda: self.g.command("media_stop", {NEST}, False, time.time()))
+
+    async def test_cast_error_aborts_stalled_player_after_listen(self):
+        await self.cancelled_after_mount(self.link.error)
 
     async def test_bedtime_while_loading_ends_the_wait(self):
         await self.edit()

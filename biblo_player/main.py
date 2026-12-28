@@ -117,10 +117,10 @@ class Remote:
             player.update(playout=mode, listenPosition=position, output=self.shelf.link.player)
             if mode == "waiting" and monitor.playout.first is not None:
                 player["startPosition"] = monitor.playout.first
-        return web.json_response(dict(ready=ready, **player,
-                                      finished=self.shelf.at_end(player) if bound else shelf.finished(player),
+        finished = self.shelf.at_end(player) if bound else shelf.finished(player)
+        can_queue = bound and player["loaded"] and not finished and self.shelf.can_queue()
+        return web.json_response(dict(ready=ready, **player, finished=finished, canQueue=can_queue,
                                       **self.shelf.queue.status(),
-                                      canQueue=bound and self.shelf.can_queue() and not self.shelf.at_end(player),
                                       signal=active, source=SOURCE, speakers=DISPLAY,
                                       book=self.shelf.current if bound else None,
                                       timelineId=self.shelf.timeline_id if bound else None,

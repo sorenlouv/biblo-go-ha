@@ -135,11 +135,20 @@ function selectLoan(book) {
 function showQueue() {
   const items = lastState?.queue || [];
   $("#show-queue small").textContent = items.length;
+  $("#show-queue small").hidden = !items.length;
   if ($("#queue").hidden) return;
   const list = $("#queue ol");
   // Keep the remaining rows under the finger even at the bottom of a long queue.
   list.style.minHeight = scrollY && items.length ? list.offsetHeight + "px" : "";
-  $("#queue p").textContent = lastState?.queueError ? "Den næste bog kunne ikke starte. Vælg en bog på hylden." :
+  const retry = $("#retry-queue");
+  retry.hidden = !lastState?.queueError || !items.length;
+  if (!retry.hidden) {
+    const next = books.find(book => book.id === items[0].id);
+    retry.disabled = fetching || lastState.loading;
+    retry.textContent = next ? "Afspil næste bog" : "Opdatér lån";
+    retry.onclick = () => next ? play("loan", next, {fromTimeline:lastState.timelineId}) : library(true);
+  }
+  $("#queue p").textContent = lastState?.queueError ? "Den næste bog kunne ikke starte automatisk." :
     items.length ? "" : lastState?.canQueue ? "Køen er tom. Tryk på en anden bog under Mine lån, og vælg Føj til kø." :
     "Køen er tom. Start en bog under Mine lån, og vælg derefter en anden bog til køen.";
   const rows = items.map(({id, title}, index) => {
@@ -153,6 +162,7 @@ function showQueue() {
     ]) {
       const button = document.createElement("button");
       button.append(icon(image));
+      button.dataset.action = action;
       button.setAttribute("aria-label", label + " · " + title);
       button.disabled = disabled || lastState.loading;
       button.onclick = () => editQueue(action, id);
@@ -163,20 +173,35 @@ function showQueue() {
   list.replaceChildren(...rows);
 }
 
+window.addEventListener("scroll", () => {
+  if (!scrollY) $("#queue ol").style.minHeight = "";
+}, {passive:true});
+
 async function editQueue(action, id) {
   if (editingQueue || command) return;
-  editingQueue = true;
+  const queue = $("#queue"), index = queueIndex(id);
+  const focused = queue.contains(document.activeElement);
+  editingQueue = queue.disabled = true;
   const version = lastState.queueVersion, timelineId = lastState.timelineId;
   try {
     const result = await api("queue", {action, id, timelineId, version});
     if (lastState.queueVersion === version && lastState.timelineId === timelineId)
       update({...lastState, ...result});
-    if (action === "add") notice("Føjet til køen · Nr. " + result.queue.length);
+    if (action === "add" && lastState.timelineId === timelineId &&
+        lastState.queueVersion === result.queueVersion && queueIndex(id) >= 0)
+      notice("Føjet til køen · Nr. " + (queueIndex(id) + 1));
   } catch (error) {
     report(error);
     sync();
   } finally {
-    editingQueue = false;
+    editingQueue = queue.disabled = false;
+    if (focused && !queue.hidden && document.activeElement === document.body) {
+      const rows = $("#queue ol").children;
+      const row = rows[queueIndex(id)] || rows[Math.min(index, rows.length - 1)];
+      const target = row?.querySelector('[data-action="' + action + '"]:enabled') ||
+        row?.querySelector("button:enabled") || $("#show-queue");
+      target.focus({preventScroll:true});
+    }
   }
 }
 
@@ -295,6 +320,7 @@ async function library(force = false) {
 }
 
 function view() {
+  if (choice.open) choice.close();
   const queue = location.hash === "#ko";
   searchMode = location.hash === "#soeg";
   $("#mine").setAttribute("aria-pressed", String(!queue && !searchMode));
@@ -308,9 +334,15 @@ function view() {
   if (searchMode) $("#query").focus();
   render();
 }
-$("#mine").onclick = () => { location.hash = "laan"; };
-$("#find").onclick = $("#discover").onclick = () => { location.hash = "soeg"; };
-$("#show-queue").onclick = () => { location.hash = "ko"; };
+function navigate(hash) {
+  if ((location.hash || "#laan") === hash) return;
+  // This is a tab change inside the HA panel. Back should still leave the panel.
+  history.replaceState(history.state, "", hash);
+  view();
+}
+$("#mine").onclick = () => navigate("#laan");
+$("#find").onclick = $("#discover").onclick = () => navigate("#soeg");
+$("#show-queue").onclick = () => navigate("#ko");
 window.addEventListener("hashchange", view);
 if (location.hash) view();
 $("#refresh").onclick = () => library(true);
@@ -526,13 +558,31 @@ function showPlayer() {
   showTimeline(state, busy, phase);
 }
 
+async function refreshPoints(timelineId) {
+  // A phone can miss the entire handoff, or even several books. Read the
+  // local bookmarks without opening a library page or replacing the cards.
+  const shelf = books;
+  try {
+    const data = await api("books?points=1");
+    if (books === shelf && lastState.timelineId === timelineId) {
+      points = data.points;
+      markPlaying();
+    }
+  } catch {
+    // Keep the last known bookmarks until the next shelf refresh.
+  }
+}
+
 function update(data) {
   const changed = !lastState || lastState.playing !== data.playing || lastState.loaded !== data.loaded ||
     lastState.finished !== data.finished || lastState.queueVersion !== data.queueVersion ||
     lastState.canQueue !== data.canQueue || lastState.queueError !== data.queueError ||
     lastState.loading !== data.loading ||
     lastState.book?.id !== data.book?.id || lastState.book?.sample !== data.book?.sample;
-  if (data.book && !data.book.sample && data.duration && !data.loading && !data.restoreError && !data.saveError) {
+  if (!command && lastState?.book && data.book && lastState.book.id !== data.book.id)
+    refreshPoints(data.timelineId);
+  if (data.book && !data.book.sample && data.duration && (!data.loading || data.finished)
+      && !data.restoreError && !data.saveError) {
     if (data.point) points[data.book.id] = data.point;
     else if (!data.playing) delete points[data.book.id];
     if (!data.playing) {
@@ -563,7 +613,7 @@ async function sync() {
   } finally {
     if (seq === revision && !document.hidden) {
       const starting = lastState?.playout === "waiting" && performance.now() < fastUntil;
-      poll = setTimeout(sync, starting ? 300 : lastState?.playing ? 1200 : 4000);
+      poll = setTimeout(sync, starting ? 300 : lastState?.playing || lastState?.loading ? 1200 : 4000);
     }
   }
 }
