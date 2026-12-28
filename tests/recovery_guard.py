@@ -3,6 +3,7 @@ import asyncio
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 import io
+import itertools
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -853,16 +854,22 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(recovery, "QUIET", .03))
         self.enterContext(patch.object(recovery, "OUTAGE_LIMIT", .3))
         ours = lambda state: self.g.report(MINI, state, self.link.url, self.link.sid)
-        for name, stop, cancelled in (
+        empty = lambda: self.g.report(MINI, "away", "", ())
+        for seen, (name, stop, cancelled) in itertools.product(("playing", "buffering"), (
                 ("idle", lambda: ours("idle"), True),
-                ("empty status", lambda: self.g.report(MINI, "away", "", ()), True),
+                ("empty status", empty, True),
+                # Only the lost stream's own error makes its empty status harmless.
+                ("another stream's error", lambda: (self.g.report(MINI, "error", source(token="d"), (1, 3)),
+                                                    empty()), True),
+                ("error", lambda: (ours("error"), empty()), False),
                 # mDNS retired the speaker: our connection is gone, nobody stopped.
-                ("retired", lambda: (self.g.devices.pop(MINI), self.g.report(MINI, "away", "", ())), False)):
-            with self.subTest(stop=name):
+                ("retired", lambda: (self.g.devices.pop(MINI), empty()), False))):
+            with self.subTest(seen=seen, stop=name):
                 self.init()
                 self.clear_logs()
                 self.g.devices[MINI] = Mock(connection="c", closed=False)
-                # HA loses the speaker while our own Cast connection still plays.
+                # HA loses the speaker while our own Cast connection still plays or rebuffers.
+                ours(seen)
                 for entity in (MINI, NATIVE[MINI]):
                     self.g.update(entity, {"state": "unavailable", "attributes": {}}, time.time())
                 self.assertEqual(self.received, ["outage"])

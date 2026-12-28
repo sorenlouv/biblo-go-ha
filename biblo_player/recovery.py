@@ -707,8 +707,10 @@ class Guard:
             return
         self.consumed.append(s.original[0])
         s.outage, s.lost, s.rejoining = True, now, False
-        # Our own connection may outlive HA's view and still see a Stop.
-        s.watched = "active" if self.cast.get(s.player) == ("playing", *s.original) else ""
+        # Our own connection may outlive HA's view and still see a Stop. A
+        # rebuffer on the connection we armed on is still the stream we saw play.
+        seen = self.cast.get(s.player, ("",))
+        s.watched = "active" if seen[0] in ("playing", "buffering") and seen[1:] == s.original else ""
         s.phase = "holding"
         s.task = asyncio.create_task(self.recover(s))
         print("GO! lost", LABELS[s.player] + ". Holding the story.")
@@ -745,7 +747,7 @@ class Guard:
             # Only losing our connection ends what it has watched.
             if raw == "playing":
                 s.watched = "active"
-            elif raw == "error" and s.watched:
+            elif raw == "error" and ours and s.watched:
                 s.watched = "error"
             elif raw == "disconnected" or not linked:
                 s.watched = ""
