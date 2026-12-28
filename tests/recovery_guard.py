@@ -821,23 +821,50 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_stop_on_the_returned_speaker_is_not_a_failed_stream(self):
         self.enterContext(patch.object(recovery, "QUIET", .03))
-        for end in ("idle", "error"):
-            with self.subTest(end=end):
+        # The lost stream plays on from the speaker's buffer, then ends.
+        for seen, ends, resumes in (
+                ("playing", [("idle", True)], False),
+                ("playing", [("away", False)], False),
+                ("playing", [("buffering", True), ("idle", True)], False),
+                ("playing", [("error", True)], True),
+                ("playing", [("error", True), ("away", False)], True),
+                ("playing", [("disconnected", False)], True),
+                # An error on a stream never seen playing arrives as idle.
+                ("buffering", [("idle", True)], True)):
+            with self.subTest(seen=seen, ends=ends):
                 self.init()
                 self.clear_logs()
                 self.lose()
-                # The lost stream plays on from the speaker's buffer.
-                self.back("playing", cast="playing", ours=True)
+                self.back("playing", cast=seen, ours=True)
                 await asyncio.sleep(.08)
                 self.assertEqual(self.received, ["outage"])
-                self.back(cast=end, ours=True)
-                if end == "error":
+                for cast, ours in ends[:-1]:
+                    self.g.report(MINI, cast, *((self.link.url, (9, *self.link.sid[1:])) if ours else ("", ())))
+                self.back(cast=ends[-1][0], ours=ends[-1][1])
+                if resumes:
                     await until(lambda: "committed" in self.received)
                     continue
                 self.assertIsNone(self.g.session)
                 await asyncio.sleep(.1)
                 self.assertEqual(self.link.calls, [])
                 self.assertIn("GO! recovery cancelled: stopped on the speaker", self.logs.getvalue())
+
+    async def test_a_stop_while_the_first_reconnect_is_rejected_ends_the_retry(self):
+        self.enterContext(patch.object(recovery, "QUIET", .03))
+        async def play(player):
+            self.link.calls.append((player, time.monotonic()))
+            self.g.command("play_media", {player}, True, time.time())
+            self.g.report(MINI, "idle", self.link.url, (9, *self.link.sid[1:]))
+            return False
+        self.link.play = play
+        self.lose()
+        self.back("playing", cast="playing", ours=True)
+        self.back(cast="error", ours=True)
+        await until(lambda: self.g.session is None)
+        await asyncio.sleep(.1)
+        self.assertEqual(len(self.link.calls), 1)
+        self.assertNotIn("seek", self.received)
+        self.assertIn("GO! recovery cancelled:", self.logs.getvalue())
 
     async def test_a_change_after_the_speaker_returned_cancels_before_play(self):
         self.enterContext(patch.object(recovery, "QUIET", .03))

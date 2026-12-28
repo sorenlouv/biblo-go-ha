@@ -467,6 +467,11 @@ async function until(done, limit = 2000) {
 }
 const ticks = () => new Promise(resolve => setTimeout(resolve, 300));
 
+const settled = hass => {
+  hass.states[id] = biblo("playing");
+  hass.states[castAudio] = cast("playing");
+};
+
 // MA has accepted play_media. The receiver is still launching when Stop arrives.
 async function stopWhileConnecting(options, before) {
   const {calls, speakers, hass} = mount(options);
@@ -478,6 +483,7 @@ async function stopWhileConnecting(options, before) {
   before?.(hass);
   user.action = 2;
   await speakers.stop(() => user.action === 2);
+  if (before === settled) return {calls, speakers, hass, user};
   await ticks();
   assert.deepEqual(calls, [["play_media", id]]);
   const appear = (state = "playing") => {
@@ -543,6 +549,37 @@ test("a late Stop that the speaker rejects is never sent again", async () => {
   await ticks();
   assert.deepEqual(calls, [["play_media", id], ["media_stop", id]]);
   await finish();
+});
+
+test("Stop on a stream that already plays is sent at once, and its failure is shown", async () => {
+  const live = await stopWhileConnecting(undefined, settled);
+  assert.deepEqual(live.calls, [["play_media", id], ["media_stop", id]]);
+
+  const {calls, speakers, hass} = mount();
+  hass.callService = async (domain, service, args) => {
+    calls.push([service, args.entity_id]);
+    if (service === "media_stop") throw new Error("rejected");
+  };
+  speakers.connect(async () => ({ticket:"book"})).catch(() => {});
+  assert.ok(await until(() => calls.length));
+  settled(hass);
+  await assert.rejects(speakers.stop(() => true), /rejected/);
+  await ticks();
+  assert.deepEqual(calls, [["play_media", id], ["media_stop", id]]);
+});
+
+test("a finished late Stop leaves nothing armed for a later tap", async () => {
+  const {calls, speakers, hass, appear, finish} = await stopWhileConnecting();
+  appear();
+  assert.ok(await until(() => calls.length > 1));
+  await finish();
+  hass.states[id] = {state:"idle", attributes:{source:"Biblo GO!", group_members:[]}};
+  hass.states[castAudio] = {state:"off", attributes:{}};
+  await speakers.stop(() => true);
+  // Another phone starts a book on the same speaker.
+  appear();
+  await ticks();
+  assert.deepEqual(calls, [["play_media", id], ["media_stop", id]]);
 });
 
 test("a late Stop never reaches another source, app, room or a newer action's stream", () =>

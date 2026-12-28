@@ -184,6 +184,8 @@ class Speakers {
   }
 
   async connect(prepare, current = () => true) {
+    // A new start replaces whatever an earlier one left outstanding.
+    this.sent = null;
     const output = this.id;
     const player = this.check(output);
     const conflict = this.conflict();
@@ -314,8 +316,13 @@ class Speakers {
   async stop(current) {
     if (!this.id) return;
     const pending = current && this.sent?.id === this.id && Date.now() < this.sent.until && this.sent;
-    if (pending) this.stopLate(pending, current).catch(() => {});
-    else await this.halt(current);
+    const attempt = {};
+    try {
+      if (await this.halt(current, attempt) || !pending) return;
+    } catch (error) {
+      if (!pending || attempt.sent) throw error;
+    }
+    this.stopLate(pending, current).catch(() => {});
   }
 
   async halt(current, attempt = {}) {
@@ -332,6 +339,8 @@ class Speakers {
           !this.castPair(a))) throw new Error("changed");
     if (current && !current()) return false;
     attempt.sent = true;
+    // One Stop answers the outstanding start. A later tap is a new decision.
+    if (this.sent?.id === this.id) this.sent = null;
     await this.hass.callService("media_player", "media_stop", {entity_id: this.id});
     return true;
   }

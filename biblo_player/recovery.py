@@ -70,7 +70,7 @@ class Session:
     stalled: bool = False
     outage: bool = False
     lost: float = 0
-    watched: bool = False
+    watched: str = ""
     quiet_since: float | None = None
     back: bool = False
     replaced: bool = False
@@ -733,11 +733,17 @@ class Guard:
             self.cancel("speaker muted")
         elif not self.solo(s.player):
             self.cancel("another speaker or a group")
-        elif raw == "idle" and s.watched:
+        elif s.watched and raw == "idle" or s.watched == "active" and raw == "away":
             # We saw the lost stream play on and end without an error: a Stop.
             self.cancel("stopped on the speaker")
         else:
-            s.watched = raw in ACTIVE or s.watched and raw == "error"
+            # Like the observer, trust an error only on a stream seen playing.
+            if raw == "playing":
+                s.watched = "active"
+            elif raw == "error" and s.watched:
+                s.watched = "error"
+            elif raw not in ("buffering", "error"):
+                s.watched = ""
             if self.quiet(s):
                 s.quiet_since = s.quiet_since or time.monotonic()
             elif s.back:
@@ -759,9 +765,10 @@ class Guard:
         if not (device and device.connection and not device.closed):
             return "Cast link"
         # Our connection shows no media, or the lost stream ended. An end we
-        # watched without an error has already cancelled in await_return().
+        # watched needs an error of its own: any other may be a Stop.
         ours = url == s.original[0] and sid[1:] == s.original[1][1:]
-        if not (raw in ("away", "disconnected") and not url or raw in ("idle", "error") and ours):
+        if not (raw in ("away", "disconnected") and not url and s.watched != "active"
+                or raw == "idle" and ours and not s.watched or raw == "error" and ours):
             return "Cast session"
         return ""
 
@@ -779,7 +786,7 @@ class Guard:
             if s.quiet_since and now - s.quiet_since >= QUIET:
                 break
             if now >= until:
-                self.cancel("speaker did not return: " + self.missing(s))
+                self.cancel("speaker did not return: " + (self.missing(s) or "settling"))
                 return False
             await asyncio.sleep(.05)
         s.back = True
@@ -837,6 +844,9 @@ class Guard:
             if accepted is not False or s.fresh or not self.idle(s):
                 raise InterruptedError
             s.phase, s.sent, s.own = "waiting", False, False
+            if s.outage:
+                self.await_return(s)
+                self.verify(s)
         self.cancel("reconnect rejected")
         return False
 
@@ -881,7 +891,8 @@ class Guard:
                     s.original = (s.fresh, s.fresh_cast)
                     s.title = ()
                 self.verified = s.key, s.player, s.original
-                s.stalled = s.outage = s.watched = s.back = s.replaced = False
+                s.stalled = s.outage = s.back = s.replaced = False
+                s.watched = ""
                 s.quiet_since = None
                 s.playing_since = None
                 s.active_since = time.monotonic()
