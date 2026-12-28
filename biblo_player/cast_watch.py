@@ -447,12 +447,13 @@ async def resolve(zc, name):
     return None
 
 
-def observe(player, host, report):
+def observe(player, host, report, rejoin=None):
     # Specifying the known audio type avoids PyChromecast's DIAL probe.
     info = CastInfo({HostServiceInfo(host, 8009)}, UUID(TARGETS[player][1]),
                     None, None, host, 8009, CAST_TYPE_AUDIO, None)
     cc = Chromecast(info, timeout=3, retry_wait=2)
     observer = Observer(player, report)
+    observer.rejoin = rejoin
     cc.register_handler(observer)
     cc.register_status_listener(observer)
     cc.register_connection_listener(observer)
@@ -467,6 +468,7 @@ async def watch(report, devices):
     zc = AsyncZeroconf(ip_version=IPVersion.V4Only)
     live = {}
     bindings = {}
+    rejoins = {}
     changed = asyncio.Event()
     updates = {}
 
@@ -485,6 +487,9 @@ async def watch(report, devices):
             await asyncio.to_thread(cc.disconnect, timeout=7)
         except TimeoutError:
             print("GO! Cast observer disconnect timed out.")
+        # A speaker found again can still be replaying the stream this socket
+        # lost. Its next observer may bind it by the same full match only.
+        rejoins[player] = observer.rejoin
 
     async def reconcile():
         # An mDNS rename can advertise two names for the same endpoint.
@@ -495,7 +500,7 @@ async def watch(report, devices):
             if player in live and live[player][0] != target:
                 await retire(player)
             if target and player not in live:
-                live[player] = (target, *observe(player, target, report))
+                live[player] = (target, *observe(player, target, report, rejoins.pop(player, None)))
                 devices[player] = live[player][1]
 
     browser = AsyncServiceBrowser(zc.zeroconf, SERVICE, handlers=[on_service])

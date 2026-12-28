@@ -423,7 +423,7 @@ class Discovery(unittest.IsolatedAsyncioTestCase):
                 waiting.set()
                 return await super().wait()
 
-        def observe(player, host, callback):
+        def observe(player, host, callback, rejoin=None):
             observer, cc = Mock(player=player), Mock()
             observers.append((observer, cc))
             return observer, cc
@@ -481,6 +481,68 @@ class Discovery(unittest.IsolatedAsyncioTestCase):
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+    async def test_a_speaker_found_again_can_bind_the_titled_stream_its_last_socket_lost(self):
+        added, updated, removed = (cast.ServiceStateChange.Added, cast.ServiceStateChange.Updated,
+                                   cast.ServiceStateChange.Removed)
+        named = item(title="En bog - Biblo GO!")
+        named["metadata"]["albumName"] = "Biblo GO!"
+        row = lambda state, mid, **fields: {"type": "MEDIA_STATUS", "status": [
+            {"playerState": state, "mediaSessionId": mid, **fields}]}
+
+        def connect(observer):
+            observer.new_connection_status(SimpleNamespace(status="CONNECTED"))
+            observer.new_cast_status(SimpleNamespace(**RECEIVER))
+
+        async def until(check):
+            async with asyncio.timeout(1):
+                while not check():
+                    await asyncio.sleep(.001)
+
+        # The speaker leaves mDNS after our socket is lost, or moves while it is still up.
+        for moved, mid, bound in ((False, 1, True), (True, 1, True), (False, 2, False)):
+            zc = Mock(async_close=AsyncMock())
+            discover = Mock(return_value=Mock(async_cancel=AsyncMock()))
+            events, devices, hosts = [], {}, ["192.0.2.20"]
+            with patch.object(cast, "AsyncZeroconf", return_value=zc), \
+                    patch.object(cast, "AsyncServiceBrowser", discover), \
+                    patch.object(cast, "resolve", AsyncMock(side_effect=lambda z, n: (MINI, hosts[-1]))), \
+                    patch.object(cast, "Chromecast") as chromecast, patch("builtins.print"):
+                task = asyncio.create_task(cast.watch(lambda *args: events.append(args), devices))
+                try:
+                    await until(lambda: discover.called)
+                    advertise = lambda change: discover.call_args.kwargs["handlers"][0](
+                        zc, cast.SERVICE, "speaker", change)
+                    advertise(added)
+                    await until(lambda: MINI in devices)
+                    first = devices[MINI]
+                    connect(first)
+                    first.receive_message(MSG, row("PLAYING", 1, media=item()))
+                    first.receive_message(MSG, row("PLAYING", 1, media=named))
+                    # PyChromecast 14.1.1 closes the channels of a socket it lost or disconnects.
+                    chromecast.return_value.disconnect.side_effect = lambda timeout: first.channel_disconnected()
+                    if moved:
+                        hosts.append("192.0.2.21")
+                        advertise(updated)
+                    else:
+                        first.channel_disconnected()
+                        first.new_connection_status(SimpleNamespace(status="LOST"))
+                        advertise(removed)
+                        await until(lambda: MINI not in devices)
+                        advertise(added)
+                    await until(lambda: devices.get(MINI) not in (None, first))
+                    connect(devices[MINI])
+                    await asyncio.sleep(0)
+                    events.clear()
+                    # The returned speaker replays what it had buffered, then somebody stops it.
+                    devices[MINI].receive_message(MSG, row("PLAYING", mid, media=named))
+                    devices[MINI].receive_message(MSG, row("IDLE", mid, idleReason="CANCELLED"))
+                    await asyncio.sleep(0)
+                    self.assertEqual([(e[1], e[7]) for e in events],
+                                     [("playing", None), ("idle", "CANCELLED")] if bound else [("away", None)]*2)
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
 
     async def test_only_configured_physical_uuid(self):
         info = Mock(port=8009, properties={b"id": cast.TARGETS[MINI][1].encode()})
