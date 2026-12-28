@@ -298,6 +298,18 @@ class Packets(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertNotIn("error", [x[1] for x in self.events])
 
+    async def test_only_idle_carries_its_reason(self):
+        reasons = ("CANCELLED", "INTERRUPTED", "FINISHED", "ERROR", None)
+        for mid, reason in enumerate(reasons):
+            self.event("BUFFERING", mid, media=item())
+            self.event("IDLE", mid, idleReason=reason)
+        self.event("PLAYING", 9, media=item())
+        self.error(9)
+        await asyncio.sleep(0)
+        self.assertEqual([(x[1], *x[7:]) for x in self.events], [
+            *(row for reason in reasons for row in (("buffering", None), ("idle", reason))),
+            ("playing", None), ("error", None)])
+
     async def test_foreign_or_malformed_never_retains_media(self):
         for mid, bad in enumerate(({"media": item(source(AUDIO))},
                 {"media": item(source(token="b"))}, {"media": item(title="Other")},

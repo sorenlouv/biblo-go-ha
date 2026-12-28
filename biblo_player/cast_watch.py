@@ -146,7 +146,7 @@ class Observer(BaseController):
         self.armed = False
         self.clock = ReceiverClock()
 
-    def emit(self, state, pending=None, delay=None, start=False):
+    def emit(self, state, pending=None, delay=None, start=False, reason=None):
         stamp = time.monotonic()
         session, url = pending or (self.session, self.url)
         request = self.request
@@ -159,7 +159,7 @@ class Observer(BaseController):
                 self.report(self.player, "away", "", ())
             else:
                 self.report(self.player, state, url, session, delay, stamp if start else None,
-                            request if state == "paused" else None)
+                            request if state == "paused" else None, reason)
 
         if not self.closed:
             self.loop.call_soon_threadsafe(deliver)
@@ -389,7 +389,8 @@ class Observer(BaseController):
                 self.failed = session
                 self.emit("error")
             else:
-                self.emit("idle")
+                # The reason can end or allow an outage wait. It never confirms an error.
+                self.emit("idle", reason=row.get("idleReason"))
             self.armed = False
         elif state in ("PLAYING", "PAUSED", "BUFFERING"):
             self.armed = state == "PLAYING" or (

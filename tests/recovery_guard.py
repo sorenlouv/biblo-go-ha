@@ -5,16 +5,20 @@ from datetime import datetime, timezone
 import io
 import itertools
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 TEST_TIMER = "timer.example"
 
 from recovery_flow import FakeLink, Guard, MINI, NEST, NATIVE, URI, pair, source, until
+from test_cast_watch import MSG, RECEIVER, item
+import cast_watch
 import recovery
 from channel import PACING
 
 KEY = "a"*24
+TITLES = ("Biblo GO!", "En bog - Biblo GO!")
 
 
 class Feed(unittest.TestCase):
@@ -741,18 +745,67 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
             self.g.update(entity, {"state": "unavailable", "attributes": {}}, time.time())
         self.g.report(MINI, "disconnected", "", ())
 
-    def back(self, state="idle", *, linked=True, cast="away", ours=False, **attributes):
+    def back(self, state="idle", *, linked=True, cast="away", ours=False, reason=None, **attributes):
         self.g.devices[MINI] = Mock(connection="c" if linked else None, closed=False)
         states = pair(MINI, self.link.url, state)
         states[NATIVE[MINI]]["attributes"].update(attributes)
         for entity, item in states.items():
             self.g.update(entity, item, time.time())
+        self.again(cast, ours, reason)
+
+    def again(self, cast, ours=True, reason=None):
         # The lost Cast session, seen again through a new connection.
-        self.g.report(MINI, cast, *((self.link.url, (9, *self.link.sid[1:])) if ours else ("", ())))
+        self.g.report(MINI, cast, *((self.link.url, (9, *self.link.sid[1:])) if ours else ("", ())),
+                      **({"reason": reason} if reason else {}))
 
     def clear_logs(self):
         self.logs.seek(0)
         self.logs.truncate()
+
+    async def wire(self, title=TITLES[0]):
+        # The real observer, reporting to the Guard as guard.py connects them.
+        self.g.message("cancel", KEY)
+        self.watch = self.g.devices[MINI] = cast_watch.Observer(MINI, self.g.report)
+        self.connect()
+        await self.packet("PLAYING", media=item(self.link.url))
+        # The shelf publishes the book's title on the stream it started.
+        self.old = item(self.link.url, title)
+        self.old["metadata"]["albumName"] = "Biblo GO!"
+        await self.packet("PLAYING", media=self.old)
+        self.g.message("arm", KEY, MINI)
+        self.assertTrue(self.g.session.original)
+        self.link.ready = False
+        self.received.clear()
+
+    def connect(self):
+        self.watch.new_connection_status(SimpleNamespace(status="CONNECTED"))
+        self.watch.new_cast_status(SimpleNamespace(**RECEIVER))
+
+    async def packet(self, state, mid=1, **fields):
+        self.watch.receive_message(MSG, {"type": "MEDIA_STATUS", "status": [
+            {"playerState": state, "mediaSessionId": mid, **fields}]})
+        await asyncio.sleep(0)
+
+    async def drop(self):
+        # HA loses the speaker, then PyChromecast closes our channel and reports the loss.
+        self.link.state("idle")
+        for entity in (MINI, NATIVE[MINI]):
+            self.g.update(entity, {"state": "unavailable", "attributes": {}}, time.time())
+        self.watch.channel_disconnected()
+        self.watch.new_connection_status(SimpleNamespace(status="LOST"))
+        await asyncio.sleep(0)
+        self.assertEqual(self.received, ["outage"])
+
+    async def loading(self, reason="ERROR"):
+        # MA's replacement. The outer row is the item it replaces.
+        self.fresh = source(token="b")
+        await self.packet("IDLE", idleReason=reason, extendedStatus={
+            "playerState": "LOADING", "mediaSessionId": 2, "media": item(self.fresh)})
+
+    async def started(self):
+        self.link.url = self.fresh
+        self.link.state("playing")
+        await self.packet("PLAYING", 2)
 
     async def test_outage_holds_until_the_same_speaker_returns_idle(self):
         self.enterContext(patch.object(recovery, "QUIET", .03))
@@ -830,8 +883,19 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
                 ("playing", [("error", True)], True),
                 ("playing", [("error", True), ("away", False)], True),
                 ("playing", [("disconnected", False)], True),
+                # Nobody can finish a live stream, so that is no Stop either.
+                ("playing", [("idle", True, "FINISHED")], True),
+                ("playing", [("idle", True, "FINISHED"), ("away", False)], True),
+                ("playing", [("idle", True, "FINISHED"), ("idle", True)], False),
+                ("playing", [("idle", True, "CANCELLED")], False),
+                ("playing", [("idle", True, "ERROR")], False),
                 # An error on a stream never seen playing arrives as idle.
-                ("buffering", [("idle", True)], True)):
+                ("buffering", [("idle", True)], True),
+                ("buffering", [("idle", True, "ERROR")], True),
+                ("buffering", [("idle", True, "FINISHED")], True),
+                # Cast names a Stop even there.
+                ("buffering", [("idle", True, "CANCELLED")], False),
+                ("buffering", [("idle", True, "INTERRUPTED")], False)):
             with self.subTest(seen=seen, ends=ends):
                 self.init()
                 self.clear_logs()
@@ -839,9 +903,9 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
                 self.back("playing", cast=seen, ours=True)
                 await asyncio.sleep(.08)
                 self.assertEqual(self.received, ["outage"])
-                for cast, ours in ends[:-1]:
-                    self.g.report(MINI, cast, *((self.link.url, (9, *self.link.sid[1:])) if ours else ("", ())))
-                self.back(cast=ends[-1][0], ours=ends[-1][1])
+                for end in ends[:-1]:
+                    self.again(*end)
+                self.back(**dict(zip(("cast", "ours", "reason"), ends[-1])))
                 if resumes:
                     await until(lambda: "committed" in self.received)
                     continue
@@ -849,6 +913,72 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(.1)
                 self.assertEqual(self.link.calls, [])
                 self.assertIn("GO! recovery cancelled: stopped on the speaker", self.logs.getvalue())
+
+    async def test_cast_tells_a_stop_from_a_lost_stream_that_ended_by_itself(self):
+        self.enterContext(patch.object(recovery, "QUIET", .03))
+        # The first status our returned connection gets for the lost stream,
+        # and the reason that stream then goes idle with.
+        for title, (first, reason, resumes) in itertools.product(TITLES, (
+                ("BUFFERING", "CANCELLED", False), ("BUFFERING", "INTERRUPTED", False),
+                ("BUFFERING", "ERROR", True), ("BUFFERING", "FINISHED", True), ("BUFFERING", None, True),
+                # The stream had already ended when our connection returned.
+                (None, "CANCELLED", False), (None, "INTERRUPTED", False),
+                (None, "ERROR", True), (None, "FINISHED", True), (None, None, True),
+                ("PLAYING", "CANCELLED", False), ("PLAYING", "INTERRUPTED", False), ("PLAYING", None, False),
+                ("PLAYING", "ERROR", True), ("PLAYING", "FINISHED", True))):
+            with self.subTest(title=title, first=first, reason=reason):
+                self.init()
+                self.clear_logs()
+                await self.wire(title)
+                await self.drop()
+                self.connect()
+                if first:
+                    self.link.state("playing")
+                    await self.packet(first, media=self.old)
+                    await self.packet("IDLE", idleReason=reason)
+                else:
+                    await self.packet("IDLE", idleReason=reason, media=self.old)
+                self.link.state("idle")
+                # Accepted: an ended stream with a book title cannot be bound
+                # again on a new connection, so its reason goes unseen.
+                if resumes or not first and title != TITLES[0]:
+                    await until(lambda: self.link.calls)
+                    await self.loading(reason)
+                    await self.started()
+                    await until(lambda: "committed" in self.received)
+                    continue
+                self.assertIsNone(self.g.session)
+                await asyncio.sleep(.1)
+                self.assertEqual(self.link.calls, [])
+                self.assertIn("GO! recovery cancelled: stopped on the speaker", self.logs.getvalue())
+
+    async def test_cast_naming_a_stop_during_the_reconnect_is_final(self):
+        self.enterContext(patch.object(recovery, "QUIET", .03))
+        await self.wire()
+        await self.drop()
+        self.connect()
+        await self.packet("IDLE", idleReason="ERROR", media=self.old)
+        self.link.state("idle")
+        await until(lambda: self.link.calls)
+        await self.packet("IDLE", idleReason="CANCELLED")
+        self.assertIsNone(self.g.session)
+        await self.loading()
+        await self.started()
+        await asyncio.sleep(.1)
+        self.assertEqual(len(self.link.calls), 1)
+        self.assertNotIn("seek", self.received)
+        self.assertIn("GO! recovery cancelled: source or speaker changed", self.logs.getvalue())
+
+    async def test_an_idle_reason_grants_nothing_outside_an_outage(self):
+        for reason in ("FINISHED", "ERROR", "CANCELLED", "INTERRUPTED"):
+            with self.subTest(reason=reason):
+                self.init()
+                self.g.report(MINI, "idle", self.link.url, self.link.sid, reason=reason)
+                self.link.state("idle")
+                await asyncio.sleep(.04)
+                self.assertIsNone(self.g.session)
+                self.assertEqual(self.link.calls, [])
+                self.assertEqual(self.received, ["cancel"])
 
     async def test_a_stop_seen_on_our_own_connection_right_after_the_loss(self):
         self.enterContext(patch.object(recovery, "QUIET", .03))

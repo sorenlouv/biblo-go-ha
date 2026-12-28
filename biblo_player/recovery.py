@@ -27,6 +27,8 @@ STABLE_PLAYBACK = 1.5
 # A returning speaker shows its old stream playing for a few seconds before it
 # fails. Its receiver app closes about ten seconds after going idle.
 QUIET = 1
+# Idle reasons that only a person or another sender gives a stream.
+STOPPED = ("CANCELLED", "INTERRUPTED")
 BUDGET = 3
 WINDOW = 600
 SESSION_LIMIT = 5
@@ -95,6 +97,7 @@ class Guard:
         self.states = {}
         self.cast = {}
         self.delays = {}
+        self.reasons = {}
         self.observed = {}
         self.attempts = deque()
         self.consumed = deque(maxlen=32)
@@ -465,7 +468,7 @@ class Guard:
             if self.sparse:
                 self.send(self.sparse, self.feed[3])
 
-    def report(self, player, state, url, session, delay=None, start=None, request=None):
+    def report(self, player, state, url, session, delay=None, start=None, request=None, reason=None):
         if player not in PLAYERS:
             return
         if self.stage and player == FAST:
@@ -481,6 +484,7 @@ class Guard:
             self.verified = None
         self.cast[player] = (state, url, session)
         self.delays[player] = delay
+        self.reasons[player] = reason
         self.observe(player)
         s = self.session
         if not s or player != s.player:
@@ -739,7 +743,7 @@ class Guard:
             self.cancel("speaker muted")
         elif not self.solo(s.player):
             self.cancel("another speaker or a group")
-        elif s.watched and raw == "idle" or s.watched == "active" and raw == "away" and linked:
+        elif self.stopped(s) or s.watched == "active" and raw == "away" and linked:
             # We saw the lost stream play on and end without an error: a Stop.
             self.cancel("stopped on the speaker")
         else:
@@ -747,7 +751,8 @@ class Guard:
             # Only losing our connection ends what it has watched.
             if raw == "playing":
                 s.watched = "active"
-            elif raw == "error" and ours and s.watched:
+            elif raw in ("error", "idle") and ours and s.watched:
+                # An idle that gets this far finished by itself.
                 s.watched = "error"
             elif raw == "disconnected" or not linked:
                 s.watched = ""
@@ -758,14 +763,25 @@ class Guard:
             else:
                 s.quiet_since = None
 
+    def stopped(self, s):
+        # Cast names a Stop on the lost stream even if we never saw it play.
+        # One we did see play may only fail or finish by itself, which nobody
+        # can do to a live stream. An idle without a reason may be a Stop.
+        raw, url, sid = self.cast.get(s.player, ("", "", ()))
+        if raw != "idle":
+            return False
+        ours = url == s.original[0] and sid[1:] == s.original[1][1:]
+        reason = self.reasons.get(s.player) if ours else None
+        return reason in STOPPED or bool(s.watched) and reason != "FINISHED"
+
     def gone(self, s):
         # Our connection shows no media, or the lost stream ended. An end we
-        # watched needs an error of its own: any other may be a Stop.
+        # watched needs an error or a finish of its own: any other may be a Stop.
         # "disconnected" stays until the reconnected receiver reports its media.
         raw, url, sid = self.cast.get(s.player, ("", "", ()))
         ours = url == s.original[0] and sid[1:] == s.original[1][1:]
         return (raw in ("away", "disconnected") and not url and s.watched != "active"
-                or raw == "idle" and ours and not s.watched or raw == "error" and ours)
+                or raw == "idle" and ours and not self.stopped(s) or raw == "error" and ours)
 
     def missing(self, s):
         # What still keeps the returned speaker from being ours, silent and
