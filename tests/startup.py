@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 from playback import BOOK, EDITION, OTHER, PLAYER, NEST, PlayerFixture, library
 from recovery_flow import FakeLink, Guard, URI, until
 from main import Remote
+from catalogue import work_url
 from loans import edition_url
 from shelf import player_state
 
@@ -193,6 +194,40 @@ class Startup(PlayerFixture):
         await until(lambda: not self.s.hidden)
         self.assertFalse(await self.playing())
         self.assertIs(self.remote.page, self.page)
+        self.assertEqual(self.saved(), 610)
+
+    async def test_timer_follows_ticketed_switch_sample_and_failed_open(self):
+        await self.paused()
+        self.s.sleep_until = deadline = time.time() + 900
+        reply = await self.prepare(OTHER, pausedId=self.s.timeline_id, sleepUntil=deadline)
+        self.assertEqual((reply["reuse"], reply["sleepUntil"]), (True, deadline))
+        self.link.state("playing")
+        self.link.cast_state("playing")
+        await self.event("paused", "playing")
+        shown = json.loads((await self.redeem(reply, OTHER)).body)
+        self.assertEqual((shown["book"]["id"], shown["playing"], shown["sleepUntil"]),
+                         (OTHER["id"], True, deadline))
+        # The observer learns the same bedtime for the new book's recovery.
+        self.assertEqual(self.g.session.title[1], deadline)
+
+        async def page(req, body):
+            await req.fulfill(content_type="text/html; charset=utf-8", body=body)
+        sample, loan = work_url(BOOK["id"]), edition_url(BOOK["id"], EDITION)
+        await self.remote.context.route(lambda url: url == sample, lambda req: page(
+            req, LISTEN.replace("Lyt til lydbog", "Prøv lydbog")))
+        await self.remote.context.route(lambda url: url == loan, lambda req: page(
+            req, "<dialog open>Login</dialog>"))
+        self.s.suggestions[BOOK["id"]] = BOOK
+        shown = json.loads((await self.s.play(dict(action="preview", id=BOOK["id"], output=NEST))).body)
+        self.assertEqual((shown["book"]["sample"], shown["playing"], shown["sleepUntil"]),
+                         (True, True, deadline))
+        failed = await self.s.play(dict(action="loan", id=BOOK["id"], output=NEST))
+        self.assertEqual(json.loads(failed.body), {"error": "session"})
+        shown = json.loads((await self.remote.status(None)).body)
+        self.assertEqual((shown["book"], shown["playing"], shown["sleepUntil"]), (None, False, deadline))
+        self.s.sleep_until -= 901
+        await self.s.check_timer()
+        self.assertIsNone(json.loads((await self.remote.status(None)).body)["sleepUntil"])
         self.assertEqual(self.saved(), 610)
 
     async def test_changed_cast_cannot_authorize_reuse(self):

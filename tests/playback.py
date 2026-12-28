@@ -16,10 +16,11 @@ from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "biblo_player"))
 from aiohttp import web
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, Error as BrowserError
 
 from bookmarks import Bookmarks
 from channel import Channel, MAX_PACKET
+import loans
 from main import listen
 from settings import PLAYERS
 from speaker_sync import Reports
@@ -160,6 +161,66 @@ class Playback(PlayerFixture):
         self.assertFalse(await self.playing())
         self.assertIsNone(self.s.link.player)
         self.assertEqual(self.saved(), 0)
+
+    async def test_timer_outlives_the_book_it_was_set_on(self):
+        for case in ("book", "restart", "session", "browser"):
+            with self.subTest(case=case):
+                await self.start()
+                await self.s.play({"action":"timer","minutes":15})
+                deadline = self.s.sleep_until
+                if case in ("book", "restart"):
+                    self.assertEqual((await self.start(OTHER, restart=case == "restart")).status, 200)
+                    self.assertEqual(self.s.current["id"], OTHER["id"])
+                    self.assertTrue(await self.playing())
+                else:
+                    # The open fails only after the previous book is forgotten.
+                    error = loans.LoanError("session") if case == "session" else BrowserError("closed")
+                    with patch("loans.open_loan", side_effect=error):
+                        response = await self.s.play({"action":"loan", "id":OTHER["id"], "output":NEST})
+                    self.assertEqual(response.status, 409 if case == "session" else 503)
+                    self.assertIsNone(self.s.current)
+                self.assertEqual(self.s.sleep_until, deadline)
+                self.s.sleep_until -= 901
+                await self.s.check_timer()
+                self.assertFalse(await self.playing())
+                self.assertIsNone(self.s.sleep_until)
+
+    async def test_ended_timer_never_follows_the_next_book(self):
+        await self.start()
+        for end in ({"action":"timer","minutes":0}, {"action":"stop"}):
+            await self.s.play({"action":"timer","minutes":15})
+            await self.start(OTHER)
+            await self.s.play(end)
+            self.assertIsNone(self.s.sleep_until)
+            self.assertEqual((await self.start()).status, 200)
+            self.assertIsNone(self.s.sleep_until)
+        # Spent just before the tap: the tap is refused and expiry still runs.
+        count = await self.page.evaluate("played.length")
+        self.s.sleep_until = time.time() - 1
+        self.assertEqual(json.loads((await self.start(OTHER)).body)["error"], "changed")
+        self.assertEqual(await self.page.evaluate("played.length"), count)
+        await self.s.check_timer()
+        self.assertFalse(await self.playing())
+        self.assertIsNone(self.s.sleep_until)
+        # Spent while the next book opens: that book never starts.
+        await self.start()
+        await self.s.play({"action":"timer","minutes":15})
+        late = []
+        async def open_late(page, *args, **kwargs):
+            await page.goto("about:blank")
+            await page.set_content(PLAYER)
+            late.append(901)
+        with patch("shelf.time.time", side_effect=lambda now=time.time: now() + sum(late)), \
+                patch("loans.open_loan", side_effect=open_late):
+            response = await self.s.play({"action":"loan", "id":OTHER["id"], "output":NEST})
+            self.assertEqual(json.loads(response.body)["error"], "changed")
+            self.assertEqual(await self.page.evaluate("played"), [])
+            await self.s.check_timer()
+        self.assertFalse(await self.playing())
+        self.assertIsNone(self.s.sleep_until)
+        self.assertEqual((await self.start()).status, 200)
+        self.assertTrue(await self.playing())
+        self.assertIsNone(self.s.sleep_until)
 
     async def test_seek_on_preview_never_changes_loan(self):
         await self.start()

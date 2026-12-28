@@ -681,7 +681,6 @@ class Shelf:
             if state["loaded"]:
                 await self.resume(page, restart=restart or self.at_end(state), check=check)
                 return
-        deadline = self.sleep_until if same else None
         await self.pause(page)
         if not sample:
             try:
@@ -700,7 +699,10 @@ class Shelf:
             page, prepared.page = prepared.page, None
             self.hidden.remove(page)
             await previous.close()
+        # The sleep timer is a bedtime. It outlives the book, even if this open fails.
+        deadline = self.sleep_until
         self.forget()
+        self.sleep_until = deadline
         if sample:
             if not navigated:
                 await page.goto(catalogue.work_url(book_id), wait_until="commit", timeout=10000)
@@ -715,7 +717,6 @@ class Shelf:
             await loans.open_loan(page, book_id, edition, navigated=navigated, check=check)
         self.current = {**book_fields(book), "sample": sample}
         self.bound_page, self.bound_url = page, page.url
-        self.sleep_until = deadline
         self.edition = edition
         if not sample:
             self.last_point = saved

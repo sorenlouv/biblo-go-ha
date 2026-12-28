@@ -75,6 +75,7 @@ class StagedBook(PlayerFixture):
         async def route(req):
             await req.fulfill(content_type="text/html; charset=utf-8", body=LISTEN)
         await context.route("**/*", route)
+        self.s.sleep_until = deadline = time.time() + 30
         reply = await self.prepare(id=OTHER["id"])
         key, p = reply["stage"], self.s.prepared
         request = asyncio.create_task(self.s.play(dict(action="loan", id=OTHER["id"],
@@ -93,6 +94,7 @@ class StagedBook(PlayerFixture):
         self.assertEqual(await preload.evaluate("clicks"), 1)
         self.assertEqual(await preload.evaluate("played"), [0])
         self.assertEqual(self.saved(), 610)
+        self.assertEqual(self.s.sleep_until, deadline)
 
     async def test_timing_follows_rewind_and_seek_not_pause_or_timer(self):
         feed = "d"*24
