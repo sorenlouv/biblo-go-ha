@@ -969,6 +969,45 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("seek", self.received)
         self.assertIn("GO! recovery cancelled: source or speaker changed", self.logs.getvalue())
 
+    async def test_a_reload_after_an_outage_ignores_the_replaced_stream_repeating_its_end(self):
+        self.enterContext(patch.object(recovery, "QUIET", .03))
+        # test_fresh_load_after_failure on a connection that never saw the old stream fail:
+        # the first status it gets there, and the old row the receiver sends once more.
+        for title, first, late, reason in itertools.product(TITLES, ("none", "empty", "idle"), ("full", "delta"),
+                                                            ("ERROR", "CANCELLED")):
+            with self.subTest(title=title, first=first, late=late, reason=reason):
+                self.init()
+                self.clear_logs()
+                await self.wire(title)
+                await self.drop()
+                self.connect()
+                if first == "empty":
+                    self.watch.receive_message(MSG, {"type": "MEDIA_STATUS", "status": []})
+                elif first == "idle":
+                    await self.packet("IDLE", idleReason="ERROR", media=self.old)
+                self.link.state("idle")
+                await until(lambda: self.link.calls)
+                await self.loading("ERROR")
+                again = dict(idleReason=reason, **({"media": self.old} if late == "full" else {}))
+                await self.packet("IDLE", **again)
+                # Any other end of the replaced stream may be a Stop.
+                self.assertEqual(self.g.session is None, reason != "ERROR")
+                if reason != "ERROR":
+                    await self.started()
+                    await asyncio.sleep(.1)
+                    self.assertNotIn("seek", self.received)
+                    continue
+                await self.started()
+                await self.packet("IDLE", **again)
+                await until(lambda: "committed" in self.received)
+                await self.packet("IDLE", **again)
+                self.assertEqual(self.g.session.phase, "armed")
+                self.assertEqual(len(self.link.calls), 1)
+                # The new stream's own error still counts.
+                await self.packet("IDLE", 2, idleReason="ERROR")
+                self.assertEqual(self.received[-1], "error")
+                self.g.offline()
+
     async def test_an_idle_reason_grants_nothing_outside_an_outage(self):
         for reason in ("FINISHED", "ERROR", "CANCELLED", "INTERRUPTED"):
             with self.subTest(reason=reason):

@@ -138,6 +138,7 @@ class Observer(BaseController):
         self.started_session = None
         self.loading_since = None
         self.pending = None
+        self.replaced = None
         self.retired = deque(maxlen=32)
         self.url = ""
         self.latest = None
@@ -173,7 +174,7 @@ class Observer(BaseController):
             self.rejoin = self.session[1:], self.url
         if self.session:
             self.retired.append(self.session)
-        self.pending = self.loading_since = self.request = None
+        self.pending = self.loading_since = self.request = self.replaced = None
         self.session, self.url, self.armed = (), "", False
         self.emit("disconnected" if self.rejoin else "away")
 
@@ -344,6 +345,10 @@ class Observer(BaseController):
                 self.loading_since = time.monotonic()
             self.pending = (provisional, url)
             self.armed = False
+            # The outer row is the item this load replaces. A connection that
+            # never saw that item fail knows its end from here alone.
+            if type(mid) is int and mid >= 0 and mid != provisional[-1]:
+                self.replaced = (*self.receiver, mid), row.get("idleReason")
             self.emit("buffering", self.pending)
             return
         if (type(mid) is not int or mid < 0 or
@@ -353,6 +358,9 @@ class Observer(BaseController):
         session = (*self.receiver, mid)
         if session in self.retired:
             return  # late delta from an earlier load
+        if (state == "IDLE" and self.replaced == (session, row.get("idleReason"))
+                and (self.pending or self.session != session)):
+            return  # The replaced item again. Any other end of it, such as a Stop, is still seen.
         same = self.session == session
         # A delta may omit media entirely. Never inherit content or metadata
         # across a new Cast media session, app session or socket connection.

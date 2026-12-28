@@ -221,6 +221,35 @@ class Packets(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(self.events[0][3], self.events[-1][3])
         self.assertEqual(self.events[-1][2], fresh)
 
+    async def test_fresh_load_after_a_reconnect(self):
+        # The stream this load replaces is neither failed nor retired on the new connection.
+        fresh = source(token="b")
+        for reason, repeat in (("ERROR", True), ("CANCELLED", False), ("FINISHED", False), (None, False)):
+            for loaded in (False, True):
+                self.start()
+                self.event("PLAYING", media=item())
+                self.watch.channel_disconnected()
+                self.start()
+                self.event("IDLE", 1, idleReason="ERROR", extendedStatus={"playerState": "LOADING",
+                           "mediaSessionId": 2, "media": item(fresh)})
+                if loaded:
+                    self.event("PLAYING", 2)
+                await asyncio.sleep(0)
+                self.events.clear()
+                self.event("IDLE", 1, idleReason=reason, media=item())
+                self.event("IDLE", 1, idleReason=reason)
+                self.event("PLAYING", 2)
+                self.error(2)
+                await asyncio.sleep(0)
+                states = [x[1] for x in self.events]
+                if repeat:
+                    self.assertEqual(states, ["playing", "error"])
+                    self.assertEqual(self.events[-1][2], fresh)
+                else:
+                    # Any other end of the replaced item, such as a Stop, is still seen.
+                    self.assertIn(states[0], ("away", "idle"))
+                    self.assertNotIn("error", states)
+
     async def test_loading_with_previous_idle_reason_and_no_new_id(self):
         for i, reason in enumerate(("ERROR", "CANCELLED", "INTERRUPTED", "FINISHED", None)):
             mid = 2*i+1
