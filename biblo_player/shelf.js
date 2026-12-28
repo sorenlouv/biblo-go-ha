@@ -297,15 +297,20 @@ async function editQueue(action, id, target) {
   const keyboard = focused && document.activeElement.matches(":focus-visible");
   editingQueue = queue.disabled = true;
   const version = lastState.queueVersion, timelineId = lastState.timelineId;
-  if (action === "move") {
-    // Keep the dropped book in place while the server confirms the new order.
-    const list = $("#queue ol"), row = list.children[index];
-    list.insertBefore(row, list.children[target + (target > index ? 1 : 0)] || null);
-  }
   try {
+    if (action === "move") {
+      // Keep the dropped book in place while the server confirms the new order.
+      const list = $("#queue ol"), row = list.children[index];
+      if (row?.dataset.id !== id) throw new Error("changed");
+      list.insertBefore(row, list.children[target + (target > index ? 1 : 0)] || null);
+    }
     const result = await api("queue", {action, id, target, timelineId, version});
-    if (lastState.queueVersion === version && lastState.timelineId === timelineId)
+    if (lastState.queueVersion === version && lastState.timelineId === timelineId) {
       update({...lastState, ...result});
+    } else if (action === "move") {
+      showQueue();
+      sync();
+    }
     if (action === "add" && lastState.timelineId === timelineId &&
         lastState.queueVersion === result.queueVersion && queueIndex(id) >= 0)
       notice("Føjet til køen · Nr. " + (queueIndex(id) + 1));
@@ -314,14 +319,15 @@ async function editQueue(action, id, target) {
     report(error);
     sync();
   } finally {
-    editingQueue = queue.disabled = false;
+    editingQueue = false;
+    queue.disabled = !!(command || lastState.loading);
     if (focused && !queue.hidden && document.activeElement === document.body) {
       const rows = $("#queue ol").children;
       const row = rows[queueIndex(id)] || rows[Math.min(index, rows.length - 1)];
       const control = row?.querySelector('[data-action="' + action + '"]:enabled') ||
         row?.querySelector("button:enabled") || $("#show-queue");
       control.focus({preventScroll:true});
-      if (keyboard && action === "move") control.scrollIntoView({block:"nearest"});
+      if (keyboard && action === "move") row?.scrollIntoView({block:"nearest"});
     }
   }
 }
@@ -644,6 +650,7 @@ function showPlayer() {
   if (!busy && connected) speakers.id = connected;
   const phase = playbackPhase(state);
   document.body.classList.toggle("waiting", !busy && phase === "waiting");
+  $("#queue").disabled = !!(editingQueue || busy);
   $("#output").disabled = !!busy;
   $("#output span").textContent = speakers.name;
   $("#output").classList.toggle("live", !!connected);

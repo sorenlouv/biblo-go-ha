@@ -7,7 +7,8 @@ function queueControls(list, move) {
   const grip = '[data-action="move"]:enabled';
 
   list.addEventListener("keydown", event => {
-    if (drag || !event.target.matches(grip)) return;
+    if (drag || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+        !event.target.matches(grip)) return;
     const row = event.target.closest("li"), index = Array.from(list.children).indexOf(row);
     const last = list.children.length - 1;
     const target = {ArrowUp:index - 1, ArrowDown:index + 1, Home:0, End:last}[event.key];
@@ -27,6 +28,10 @@ function queueControls(list, move) {
     for (const item of rows) item.style.transform = "";
   }
 
+  list.addEventListener("contextmenu", event => {
+    if (drag || event.target.closest(grip)) event.preventDefault();
+  });
+
   list.addEventListener("pointerdown", event => {
     const handle = event.target.closest(grip);
     if (!handle || drag || !event.isPrimary || event.button !== 0) return;
@@ -38,17 +43,21 @@ function queueControls(list, move) {
 
   function preview() {
     const {row, rows, boxes, from, y} = drag;
+    drag.lastScroll = scrollY;
     const box = boxes[from], scrolled = scrollY - drag.scroll;
-    // Keep the lifted book visible between the pinned tabs and player.
+    // The pointer determines the drop. Keep the preview in view without
+    // pushing a partially covered row away from the finger on pickup.
+    const delta = y - drag.start + scrolled;
     const top = document.querySelector("nav").getBoundingClientRect().bottom + 3;
     const bottom = innerHeight - document.querySelector("footer").offsetHeight - 3;
-    const min = Math.max(top + scrolled, boxes[0].top) - box.top;
-    const max = Math.min(bottom + scrolled, boxes.at(-1).bottom) - box.bottom;
-    const delta = Math.max(min, Math.min(y - drag.start + scrolled, max));
-    row.style.transform = "translateY(" + delta + "px)";
+    const min = Math.min(0, top - box.top), max = Math.max(0, bottom - box.bottom);
+    const visual = Math.max(min, Math.min(y - drag.start, max)) + scrolled;
+    const offset = Math.max(boxes[0].top - box.top, Math.min(visual, boxes.at(-1).bottom - box.bottom));
+    row.style.transform = "translateY(" + offset + "px)";
 
     cancelAnimationFrame(drag.frame);
-    const distance = y - Math.max(top + 44, Math.min(y, bottom - 44));
+    const edge = Math.min(44, Math.max(0, bottom - top) / 3);
+    const distance = y - Math.max(top + edge, Math.min(y, bottom - edge));
     if (distance) drag.frame = requestAnimationFrame(() => {
       const before = scrollY;
       window.scrollBy(0, Math.sign(distance) * Math.min(10, Math.ceil(Math.abs(distance) / 4)));
@@ -83,9 +92,13 @@ function queueControls(list, move) {
     preview();
   });
 
+  window.addEventListener("scroll", () => {
+    if (drag?.y !== undefined && drag.lastScroll !== scrollY) preview();
+  }, {passive:true});
+
   list.addEventListener("pointerup", event => {
     if (event.pointerId !== drag?.pointer) return;
-    if (drag.y !== undefined && drag.y !== event.clientY) {
+    if (drag.y !== undefined) {
       drag.y = event.clientY;
       preview();
     }

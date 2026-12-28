@@ -16,7 +16,7 @@ def center(locator):
     return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
 
 
-def touch_drag(page, source, destination, *, cancel=False):
+def touch_drag(page, source, destination, *, cancel=False, before_release=None):
     # Native Chromium touch input exercises pointer capture and touch-action.
     session = page.context.new_cdp_session(page)
     x, start_y = center(source)
@@ -26,6 +26,8 @@ def touch_drag(page, source, destination, *, cancel=False):
             point = dict(x=x, y=start_y + (end_y - start_y) * i / 6)
             session.send("Input.dispatchTouchEvent",
                          dict(type="touchMove" if i else "touchStart", touchPoints=[point]))
+        if before_release:
+            before_release()
         session.send("Input.dispatchTouchEvent",
                      dict(type="touchCancel" if cancel else "touchEnd", touchPoints=[]))
     finally:
@@ -62,6 +64,7 @@ def exercise(browser, width, theme):
 
     page, frame, errors = start(browser, width, speakers(), SOURCE, theme, playback=state, on_play=play)
     page.route("**/remote/queue", edit)
+    frame.wait_for_function("!fetching")
     frame.evaluate("items => {books=items; render()}", loans)
     history = frame.evaluate("window.history.length")
     footer = frame.locator("footer").bounding_box()
@@ -102,7 +105,10 @@ def exercise(browser, width, theme):
     assert queue.locator("li strong").first.inner_text() == THIRD["title"]
     if width == 768:
         assert grips.first.evaluate("e => e === document.activeElement")
-    frame.locator("#mine").tap()
+    # Separate navigation from the injected swipe. Linux Chromium can
+    # swallow the first tap after it. We also tap this tab after removal.
+    frame.locator("#mine").click()
+    queue.wait_for(state="hidden")
     assert not calls and not page.evaluate("calls.length")
     assert frame.locator("footer").bounding_box() == footer
     assert frame.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -155,7 +161,8 @@ def exercise(browser, width, theme):
 def drag_queue(browser):
     queue = BookQueue()
     for i in range(12):
-        loan = dict(BOOK, id=str(10 + i), title=THIRD["title"] if i == 1 else "Bog " + str(i), edition=str(i))
+        title = " – ".join([THIRD["title"]] * 3) if i == 1 else "Bog " + str(i)
+        loan = dict(BOOK, id=str(10 + i), title=title, edition=str(i))
         assert queue.edit("add", loan["id"], loan)
     state = dict(loaded=True, playing=True, source=SOURCE, book=BOOK, duration=3600, output=MA,
                  timelineId="original", position=370, canQueue=True, **queue.status())
@@ -187,6 +194,14 @@ def drag_queue(browser):
 
     grips.first.tap()
     touch_drag(page, grips.first, grips.nth(2), cancel=True)
+    assert not frame.locator("#queue .lifted, #queue .dragging").count()
+    assert titles.evaluate_all("nodes => nodes.every(node => !node.parentNode.style.transform)")
+    # Leave platform shortcuts alone. Use a synthetic event to avoid triggering
+    # the browser's own animated scroll while exercising the next gesture.
+    assert grips.first.evaluate("""el => el.dispatchEvent(new KeyboardEvent('keydown', {
+        key:'ArrowDown', metaKey:true, bubbles:true, cancelable:true
+    }))""")
+    grips.first.press("ArrowUp")
     start_drag()
     page.keyboard.press("Escape")
     page.mouse.up()
@@ -208,7 +223,7 @@ def drag_queue(browser):
     assert titles.all_inner_texts() == initial[1:4] + initial[:1] + initial[4:]
     touch_drag(page, grips.nth(3), grips.first)
     frame.wait_for_function("!editingQueue && lastState.queueVersion === 14")
-    assert titles.all_inner_texts() == initial
+    assert titles.all_inner_texts() == initial and frame.evaluate("scrollY") == 0
 
     # A phone can change the order just before the drop reaches the server.
     start_drag()
@@ -221,15 +236,14 @@ def drag_queue(browser):
     frame.locator("#notice button").tap()
 
     # Dragging past the player scrolls the queue and keeps the lifted book visible.
-    page.mouse.move(*center(grips.first))
-    page.mouse.down()
-    page.mouse.move(center(grips.first)[0], footer["y"] + 50, steps=6)
-    frame.wait_for_function("scrollY >= 100")
-    lifted = frame.locator("#queue .lifted").bounding_box()
-    assert lifted["y"] + lifted["height"] <= footer["y"]
-    frame.wait_for_function("scrollY + innerHeight >= document.body.scrollHeight - 1")
-    assert len(edits) == 3
-    page.mouse.up()
+    def wait_for_bottom():
+        frame.wait_for_function("scrollY >= 100")
+        lifted = frame.locator("#queue .lifted").bounding_box()
+        assert lifted["y"] + lifted["height"] <= footer["y"]
+        frame.wait_for_function("scrollY + innerHeight >= document.body.scrollHeight - 1")
+        assert len(edits) == 3
+
+    touch_drag(page, grips.first, frame.locator("footer"), before_release=wait_for_bottom)
     frame.wait_for_function("!editingQueue && lastState.queueVersion === 16")
     assert edits[-1]["target"] == 11 and titles.last.inner_text() == initial[2]
     assert frame.locator("footer").bounding_box() == footer
@@ -247,12 +261,100 @@ def drag_queue(browser):
     assert grips.first.evaluate("el => el === document.activeElement")
     assert center(grips.first)[1] > frame.locator("nav").bounding_box()["height"]
     assert titles.first.inner_text() == initial[2]
+    # Keep the whole wrapped title above the player after a keyboard move.
+    grips.nth(2).press("End")
+    frame.wait_for_function("!editingQueue && lastState.queueVersion === 18")
+    assert titles.last.inner_text() == initial[1]
+    last = frame.locator("#queue li").last.bounding_box()
+    assert last["y"] + last["height"] <= footer["y"]
+    grips.last.press("ArrowDown")
+    grips.last.press("Home")
+    frame.wait_for_function("!editingQueue && lastState.queueVersion === 19")
     # Swiping anywhere but the grip still scrolls the page.
     before = frame.evaluate("scrollY")
     touch_drag(page, titles.nth(3), titles.first)
     frame.wait_for_function("before => scrollY > before", arg=before)
-    assert len(edits) == 5
+    assert len(edits) == 7
     assert not calls and not page.evaluate("calls.length") and not errors
+    page.close()
+
+
+def drag_edges(browser):
+    state = dict(loaded=True, playing=True, source=SOURCE, book=BOOK, duration=3600, output=MA,
+                 timelineId="original", position=370, canQueue=True, queueVersion=0,
+                 queue=[dict(id=str(n), title="Bog " + str(n)) for n in range(10, 25)])
+    page, frame, errors = start(browser, 390, speakers(), SOURCE, playback=state)
+    edits = []
+
+    def acknowledge(route):
+        edits.append(route.request.post_data_json)
+        state["timelineId"] = "new"
+        frame.evaluate("update", state)
+        route.fulfill(json=dict(queueVersion=1, queue=state["queue"][::-1]))
+
+    page.route("**/remote/queue", acknowledge)
+    frame.wait_for_function("!fetching")
+    frame.locator("#show-queue").tap()
+    grips = frame.locator('#queue [data-action="move"]')
+    rows = frame.locator("#queue li")
+    lifted = frame.locator("#queue .lifted")
+
+    def cancel():
+        page.keyboard.press("Escape")
+        page.mouse.up()
+        assert not lifted.count() and not edits
+
+    # A wrapped row may start behind the tabs or player. Picking it up must
+    # never shift the list in the opposite direction, even for a tiny drag.
+    row = rows.nth(7)
+    row.evaluate("el => el.style.height = '120px'")
+    for direction, edge in [(-1, "nav"), (1, "footer")]:
+        bounds = frame.locator(edge).bounding_box()
+        boundary = bounds["y"] + bounds["height"] if direction < 0 else bounds["y"]
+        row.evaluate("(el,y) => scrollBy(0,el.getBoundingClientRect().top + 60 - y)", boundary)
+        x, y = center(grips.nth(7))
+        page.mouse.move(x, y - direction * 14)
+        page.mouse.down()
+        page.mouse.move(x, y - direction * 8)
+        assert lifted.count() == 1
+        opposite = rows.nth(7 - direction)
+        assert not opposite.evaluate("el => el.style.transform")
+        cancel()
+
+    # With less than two rows visible the two scroll zones must stay separate.
+    page.set_viewport_size(dict(width=667, height=300))
+    row.evaluate("el => {el.style.height='';scrollBy(0,el.getBoundingClientRect().top - 45)}")
+    x, y = center(grips.nth(7))
+    top = frame.locator("nav").bounding_box()["height"]
+    bottom = frame.locator("footer").bounding_box()["y"]
+    before = frame.evaluate("scrollY")
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x, (top + bottom) / 2)
+    frame.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+    assert lifted.count() and frame.evaluate("scrollY") == before
+    page.mouse.move(x, bottom - 4)
+    frame.wait_for_function("start => scrollY > start + 75", arg=before)
+    cancel()
+
+    page.set_viewport_size(dict(width=390, height=700))
+    frame.evaluate("scrollTo(0, 0)")
+    frame.evaluate("command={action:'pause'};showPlayer()")
+    assert grips.first.is_disabled()
+    frame.evaluate("command=null;showPlayer()")
+    x, y = center(grips.first)
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x, y+10)
+    page.mouse.wheel(0, 220)
+    frame.wait_for_function("scrollY >= 200 && document.querySelector('.lifted').getBoundingClientRect().top > 100")
+    # A timeline change between drop and acknowledgement invalidates the preview.
+    with page.expect_response("**/remote/queue"):
+        page.mouse.up()
+    assert edits[0]["target"] == 3
+    frame.wait_for_function("!editingQueue")
+    assert rows.first.get_attribute("data-id") == state["queue"][0]["id"]
+    assert not page.evaluate("calls.length") and not errors
     page.close()
 
 
@@ -299,5 +401,6 @@ if __name__ == "__main__":
             exercise(browser, size, theme)
             print(f"Queue controls passed at {size}px ({theme})")
         drag_queue(browser)
+        drag_edges(browser)
         missed_handoff(browser)
         browser.close()
