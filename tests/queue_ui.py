@@ -99,15 +99,16 @@ def exercise(browser, width, theme):
     if width == 768:
         grips.last.press("ArrowUp")
     else:
-        touch_drag(page, grips.last, grips.first)
+        page.mouse.move(*center(grips.last))
+        page.mouse.down()
+        page.mouse.move(*center(grips.first), steps=6)
+        page.mouse.up()
     frame.wait_for_function("!editingQueue && lastState.queueVersion === 3")
     assert edits[-1] == dict(action="move", id="3", target=0, version=2, timelineId="original")
     assert queue.locator("li strong").first.inner_text() == THIRD["title"]
     if width == 768:
         assert grips.first.evaluate("e => e === document.activeElement")
-    # Separate navigation from the injected swipe. Linux Chromium can
-    # swallow the first tap after it. We also tap this tab after removal.
-    frame.locator("#mine").click()
+    frame.locator("#mine").tap()
     queue.wait_for(state="hidden")
     assert not calls and not page.evaluate("calls.length")
     assert frame.locator("footer").bounding_box() == footer
@@ -153,6 +154,12 @@ def exercise(browser, width, theme):
     assert frame.locator("footer").bounding_box() == footer
     frame.evaluate("scrollTo(0,0)")
     frame.wait_for_function("!document.querySelector('#queue ol').style.minHeight")
+    # Keep raw CDP touch injection after Playwright's taps. On Linux the
+    # first tap after a synthetic swipe can be consumed by Chromium.
+    touch_drag(page, grips.nth(1), grips.first)
+    frame.wait_for_function("!editingQueue && lastState.queueVersion === 8")
+    assert edits[-1] == dict(action="move", id="11", target=0, version=7, timelineId="changed")
+    assert queue.locator("li strong").first.inner_text() == "Bog 11"
     assert frame.evaluate("window.history.length") == history
     assert not errors
     page.close()
@@ -233,7 +240,8 @@ def drag_queue(browser):
     frame.wait_for_function("!editingQueue && lastState.queueVersion === 15")
     assert titles.first.inner_text() == initial[2]
     assert len(edits) == 3 and queue.version == 15
-    frame.locator("#notice button").tap()
+    frame.locator("#notice button").click()
+    frame.locator("#notice").wait_for(state="hidden")
 
     # Dragging past the player scrolls the queue and keeps the lifted book visible.
     def wait_for_bottom():
