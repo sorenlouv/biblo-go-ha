@@ -63,7 +63,7 @@ def start(browser, width, states, source, theme="light", *, playback=None, on_pl
             return route.fulfill(json=dict(speakers=DISPLAY, loaded=True, playing=True, source=source,
                                            position=100, duration=3600, book=BOOK))
         if path in ["/remote/", "/remote/shelf.css", "/remote/speakers.js",
-                    "/remote/volume.js", "/remote/shelf.js"]:
+                    "/remote/volume.js", "/remote/queue.js", "/remote/shelf.js"]:
             return route.fulfill(path=APP / (path[8:] or "index.html"))
         return route.abort()
 

@@ -43,7 +43,8 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None):
                 return route.fulfill(json=dict(state="signed-in" if signed else "unknown"))
             assert data == dict(action="cancel", ticket="fixture")
             return route.fulfill(json=dict(state="cancelled"))
-        if path in ["/remote/", "/remote/shelf.css", "/remote/shelf.js", "/remote/speakers.js", "/remote/volume.js"]:
+        if path in ["/remote/", "/remote/shelf.css", "/remote/shelf.js", "/remote/speakers.js",
+                    "/remote/volume.js", "/remote/queue.js"]:
             return route.fulfill(path=APP / (path[8:] or "index.html"), headers={"Referrer-Policy":"no-referrer"})
         errors.append(path)
         route.abort()

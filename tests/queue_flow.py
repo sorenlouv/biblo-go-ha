@@ -48,10 +48,14 @@ class QueueFlow(StartupFixture):
         await self.edit(book=THIRD)
         await self.edit("remove", version=1, status=409)
         await self.edit("remove", timelineId="older", status=409)
-        await self.edit("up", status=409)
-        await self.edit("down", THIRD, status=409)
-        await self.edit("up", THIRD)
-        await self.edit("down", THIRD)
+        for target in [None, -1, 0, 2, True, 1.0, "1"]:
+            await self.edit("move", target=target, status=409)
+        moved = await self.edit("move", THIRD, target=0)
+        self.assertEqual(moved["queueVersion"], 3)
+        self.assertEqual([b["id"] for b in moved["queue"]], [THIRD["id"], OTHER["id"]])
+        await self.edit("move", THIRD, target=1, version=2, status=409)
+        await self.edit("move", THIRD, target=1, timelineId="older", status=409)
+        await self.edit("move", THIRD, target=1)
         await self.edit("remove")
         data = json.loads((await self.remote.status(None)).body)
         self.assertEqual(data["queue"], [dict(id=THIRD["id"], title=THIRD["title"])])
@@ -68,7 +72,7 @@ class QueueFlow(StartupFixture):
         self.marks.save(OTHER["id"], OTHER_EDITION, dict(position=151, duration=7200))
         await self.edit(book=THIRD)
         await self.edit()
-        await self.edit("up")
+        await self.edit("move", target=0)
         for book, edition, end, position in [(OTHER, OTHER_EDITION, 7200, 146), (THIRD, THIRD["edition"], 0, 0)]:
             old_key, old_timeline = self.s.rescue.key, self.s.timeline_id
             await self.finish(end)

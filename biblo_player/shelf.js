@@ -217,6 +217,7 @@ function cover(book) {
 let editingQueue = false;
 const choice = $("#book-choice");
 const queueIndex = id => (lastState?.queue || []).findIndex(book => book.id === id);
+const cancelQueueDrag = queueControls($("#queue ol"), (id, target) => editQueue("move", id, target));
 
 function selectLoan(book) {
   if (command || editingQueue || lastState?.loading) return;
@@ -242,6 +243,7 @@ function selectLoan(book) {
 }
 
 function showQueue() {
+  cancelQueueDrag();
   const items = lastState?.queue || [];
   $("#show-queue small").textContent = items.length;
   $("#show-queue small").hidden = !items.length;
@@ -262,21 +264,22 @@ function showQueue() {
     "Køen er tom. Start en bog under Mine lån, og vælg derefter en anden bog til køen.";
   const rows = items.map(({id, title}, index) => {
     const row = document.createElement("li"), name = document.createElement("strong");
+    row.dataset.id = id;
     name.textContent = title;
-    row.append(cover(books.find(book => book.id === id)), name);
-    for (const [action, image, label, disabled] of [
-      ["up", "earlier", "Flyt op", index === 0],
-      ["down", "later", "Flyt ned", index === items.length - 1],
-      ["remove", "remove", "Fjern fra kø", false],
-    ]) {
-      const button = document.createElement("button");
-      button.append(icon(image));
-      button.dataset.action = action;
-      button.setAttribute("aria-label", label + " · " + title);
-      button.disabled = disabled || lastState.loading;
-      button.onclick = () => editQueue(action, id);
-      row.append(button);
-    }
+    const handle = document.createElement("button"), remove = document.createElement("button");
+    handle.append(icon("grip"));
+    handle.dataset.action = "move";
+    handle.title = "Træk for at flytte";
+    handle.setAttribute("aria-label", "Flyt · " + title);
+    handle.setAttribute("aria-description", "Plads " + (index + 1) + " af " + items.length +
+      ". Brug pil op eller ned for at flytte bogen.");
+    handle.disabled = items.length < 2 || lastState.loading;
+    remove.append(icon("remove"));
+    remove.dataset.action = "remove";
+    remove.setAttribute("aria-label", "Fjern fra kø · " + title);
+    remove.disabled = lastState.loading;
+    remove.onclick = () => editQueue("remove", id);
+    row.append(handle, cover(books.find(book => book.id === id)), name, remove);
     return row;
   });
   list.replaceChildren(...rows);
@@ -286,20 +289,28 @@ window.addEventListener("scroll", () => {
   if (!scrollY) $("#queue ol").style.minHeight = "";
 }, {passive:true});
 
-async function editQueue(action, id) {
+async function editQueue(action, id, target) {
   if (editingQueue || command) return;
+  cancelQueueDrag();
   const queue = $("#queue"), index = queueIndex(id);
   const focused = queue.contains(document.activeElement);
+  const keyboard = focused && document.activeElement.matches(":focus-visible");
   editingQueue = queue.disabled = true;
   const version = lastState.queueVersion, timelineId = lastState.timelineId;
+  if (action === "move") {
+    // Keep the dropped book in place while the server confirms the new order.
+    const list = $("#queue ol"), row = list.children[index];
+    list.insertBefore(row, list.children[target + (target > index ? 1 : 0)] || null);
+  }
   try {
-    const result = await api("queue", {action, id, timelineId, version});
+    const result = await api("queue", {action, id, target, timelineId, version});
     if (lastState.queueVersion === version && lastState.timelineId === timelineId)
       update({...lastState, ...result});
     if (action === "add" && lastState.timelineId === timelineId &&
         lastState.queueVersion === result.queueVersion && queueIndex(id) >= 0)
       notice("Føjet til køen · Nr. " + (queueIndex(id) + 1));
   } catch (error) {
+    if (action === "move") showQueue();
     report(error);
     sync();
   } finally {
@@ -307,9 +318,10 @@ async function editQueue(action, id) {
     if (focused && !queue.hidden && document.activeElement === document.body) {
       const rows = $("#queue ol").children;
       const row = rows[queueIndex(id)] || rows[Math.min(index, rows.length - 1)];
-      const target = row?.querySelector('[data-action="' + action + '"]:enabled') ||
+      const control = row?.querySelector('[data-action="' + action + '"]:enabled') ||
         row?.querySelector("button:enabled") || $("#show-queue");
-      target.focus({preventScroll:true});
+      control.focus({preventScroll:true});
+      if (keyboard && action === "move") control.scrollIntoView({block:"nearest"});
     }
   }
 }
@@ -706,6 +718,7 @@ function update(data) {
     }
   }
   if (choice.open && (changed || lastState.timelineId !== data.timelineId)) choice.close();
+  if (lastState?.timelineId !== data.timelineId) cancelQueueDrag();
   lastState = data;
   speakers.configure(data);
   showPlayer();
@@ -743,6 +756,7 @@ function play(action, book, options) {
 
 async function run(action, book, options = {}) {
   if (command && action !== "stop") return;
+  cancelQueueDrag();
   const seq = ++revision;
   clearTimeout(poll);
   $("#notice").hidden = true;

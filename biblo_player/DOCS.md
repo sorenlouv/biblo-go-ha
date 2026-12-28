@@ -29,7 +29,9 @@ andre beskeder fra biblioteket. Vend tilbage med **Til boghylden**.
 
 Tryk på en anden lånt bog, mens du lytter. **Føj til kø** lægger den sidst i køen.
 **Afspil nu** skifter straks til bogen og bevarer resten af rækkefølgen.
-Åbn **Kø** for at flytte en bog med pilene eller fjerne den med krydset.
+Åbn **Kø**, og træk i de seks prikker til venstre for at flytte en bog.
+Med tastatur kan du bruge piletasterne, når håndtaget er i fokus.
+Tryk på krydset for at fjerne bogen.
 
 Når bogen slutter, fortsætter den næste på samme højttaler fra sit gemte sted,
 også når telefonen er væk. Har GO! gemt et sted i de sidste seks sekunder,

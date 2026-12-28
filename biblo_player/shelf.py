@@ -431,7 +431,7 @@ class Shelf:
         # without interrupting playback, a pending start or recovery.
         data = await self.remote.input_data(request)
         action, book_id = data.get("action"), data.get("id")
-        if action not in ("add", "remove", "up", "down") or not isinstance(book_id, str):
+        if action not in ("add", "remove", "move") or not isinstance(book_id, str):
             return fail("queue", 400)
         if (self.loading or self.prepared or type(data.get("version")) is not int
                 or data["version"] != self.queue.version
@@ -442,7 +442,7 @@ class Shelf:
             return fail("changed")
         if action == "add" and book_id not in self.cache:
             return fail("refresh")
-        if not self.queue.edit(action, book_id, self.cache.get(book_id)):
+        if not self.queue.edit(action, book_id, self.cache.get(book_id), target=data.get("target")):
             return fail("changed")
         return web.json_response(self.queue.status())
 

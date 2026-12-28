@@ -245,7 +245,8 @@ class Remote:
     def app(self):
         app = web.Application(middlewares=[self.ingress], client_max_size=2048)
         app.cleanup_ctx.append(catalogue.lifecycle)
-        for route in ["/", "/browser", "/app.js", "/app.css", "/shelf.js", "/shelf.css", "/speakers.js", "/volume.js"]:
+        for route in ["/", "/browser", "/app.js", "/app.css", "/shelf.js", "/shelf.css",
+                      "/speakers.js", "/volume.js", "/queue.js"]:
             app.router.add_get(route, self.static)
         app.router.add_get("/frame", self.frame)
         app.router.add_get("/status", self.status)

@@ -161,6 +161,19 @@ nav:has(#show-queue[aria-pressed=true]) {position:sticky;top:0;background:var(--
 #queue li strong {flex:1;font-size:15px}
 #queue li img,#queue li>svg {width:48px;height:48px;object-fit:contain;border-radius:8px;margin-right:12px}
 #queue li button {width:44px;flex:none}
+#queue [data-action=move] {color:var(--quiet);border-radius:10px;user-select:none;-webkit-touch-callout:none;scroll-margin-block:60px calc(var(--footer-height, 166px) + 12px + env(safe-area-inset-bottom))}
+#queue [data-action=move]:enabled {touch-action:none;cursor:grab}
+#queue [data-action=move]:disabled {opacity:.3}
+#queue [data-action=move] svg {width:24px;height:24px;pointer-events:none}
+#queue ol.dragging {user-select:none;-webkit-user-select:none}
+#queue li.lifted {position:relative;z-index:1;background:var(--surface);border-radius:12px;box-shadow:0 6px 18px #0002,0 0 0 2px var(--accent)}
+#queue li.lifted [data-action=move] {cursor:grabbing;color:var(--ink)}
+@media(hover:hover) {
+  #queue [data-action=move]:enabled:hover {color:var(--ink);background:var(--pale)}
+}
+@media(prefers-reduced-motion:no-preference) {
+  #queue ol.dragging li:not(.lifted) {transition:transform .14s ease-out}
+}
 @media(max-width:420px) {nav {gap:16px}}
 @media(max-width:355px) {
   nav {gap:10px}

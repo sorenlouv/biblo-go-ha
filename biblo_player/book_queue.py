@@ -36,15 +36,15 @@ class BookQueue:
         if book and not book["sample"]:
             self.edit("remove", book["id"])
 
-    def edit(self, action, book_id, loan=None):
+    def edit(self, action, book_id, loan=None, *, target=None):
         index = next((i for i, b in enumerate(self.items) if b["id"] == book_id), None)
         if action == "add" and index is None and loan:
             self.items.append({key: loan[key] for key in ("id", "edition", "title")})
         elif action == "remove" and index is not None:
             self.items.pop(index)
-        elif action in ("up", "down") and index is not None:
-            target = index + (-1 if action == "up" else 1)
-            if not 0 <= target < len(self.items):
+        elif action == "move" and index is not None:
+            # One drop is one versioned edit, however many rows it crosses.
+            if type(target) is not int or not 0 <= target < len(self.items) or target == index:
                 return False
             self.items.insert(target, self.items.pop(index))
         else:
