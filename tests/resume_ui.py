@@ -2,12 +2,13 @@
 from datetime import datetime, timezone
 
 from playwright.sync_api import sync_playwright
-from volume_ui import AUDIO, BOOK, MA, SOURCE, speakers, start
+from volume_ui import AUDIO, BOOK, MA, SOURCE, idle_speakers, speakers, start
 
 TICKET = "c" * 24
 NATIVE = {"native": True, "sleepUntil": None}
 PLAY = ["media_player", "media_play", {"entity_id": AUDIO}]
 STOP = ["media_player", "media_stop", {"entity_id": MA}]
+LOAD = ["media_player", "play_media", dict(entity_id=MA, media_content_type="music", media_content_id=SOURCE)]
 
 
 def paused(browser, *, native=True, reuse=False):
@@ -178,6 +179,52 @@ def interrupted(browser, *, stop):
     page.close()
 
 
+def connecting(browser, then):
+    # Stop lands after play_media, while the receiver is still launching.
+    playback = dict(loaded=False, source=SOURCE)
+    requests = []
+
+    def handle(body):
+        requests.append(body["action"])
+        if body["action"] == "prepare":
+            return {"ticket": TICKET, "sleepUntil": None}
+        if body["action"] == "loan":
+            playback.update(loaded=True, playing=True, book=BOOK, timelineId="a" * 24,
+                            position=0, duration=3600, sleepUntil=None)
+        return playback
+
+    page, frame, errors = start(browser, 412, idle_speakers(), SOURCE, playback=playback, on_play=handle)
+    frame.locator(".listen").tap()
+    frame.locator("#outputs button", has_text="Speaker A").tap()
+    page.wait_for_function("calls.length === 1")
+    frame.locator("#stop").tap()
+    frame.wait_for_function("!command")
+    assert page.evaluate("calls") == [LOAD] and requests == ["prepare", "stop"]
+    appear = "v => Object.assign(hass.states, v)"
+    if then == "late":
+        page.evaluate(appear, speakers())
+        page.wait_for_function("calls.length === 2")
+        page.evaluate(appear, idle_speakers())
+        page.wait_for_timeout(400)
+        assert page.evaluate("calls") == [LOAD, STOP]
+    elif then == "other":
+        page.evaluate(appear, {MA: dict(state="playing", attributes=dict(source="Spotify")),
+                               AUDIO: dict(state="playing", attributes=dict(app_name="Spotify"))})
+        page.wait_for_timeout(500)
+        assert page.evaluate("calls") == [LOAD]
+    else:
+        # A new Play owns whichever stream arrives. The earlier Stop is spent.
+        frame.locator(".listen").tap()
+        page.wait_for_function("calls.length === 2")
+        page.evaluate(appear, speakers())
+        frame.locator("#toggle[aria-label=Pause]:enabled").wait_for()
+        page.wait_for_timeout(400)
+        assert page.evaluate("calls") == [LOAD, LOAD]
+    assert requests == ["prepare", "stop"] + (["prepare", "loan"] if then == "again" else [])
+    assert not errors and not frame.locator("#notice").is_visible()
+    page.close()
+
+
 def change_room(browser):
     mini, native = "media_player.music_b", "media_player.cast_b"
     states = speakers()
@@ -235,6 +282,8 @@ if __name__ == "__main__":
         waiting_for_audio(browser, 412, "dark")
         interrupted(browser, stop=True)
         interrupted(browser, stop=False)
+        for then in ("late", "other", "again"):
+            connecting(browser, then)
         change_room(browser)
         browser.close()
-        print("Mobile shelf passed native Play, cover tap, book switch, reconnect, Stop and stream replacement.")
+        print("Mobile shelf passed native Play, cover tap, book switch, reconnect, Stop, late streams and stream replacement.")

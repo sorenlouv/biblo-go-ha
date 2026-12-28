@@ -528,7 +528,7 @@ async function run(action, book, options = {}) {
     }
     const audio = api("play", {action, id:book?.id, sample:!!book?.sample, ...options, output, ticket});
     // Stop the live stream even if GO! is still loading a book.
-    const [result] = await Promise.all([audio, action === "stop" ? speakers.stop() : null]);
+    const [result] = await Promise.all([audio, action === "stop" ? speakers.stop(() => seq === revision) : null]);
     if (seq !== revision) return;
     update(result);
     if (action === "pause") await speakers.pause();

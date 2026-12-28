@@ -8,6 +8,7 @@ class Speakers {
     this.origin = null;
     this.id = null;
     this.source = null;
+    this.sent = null;
   }
 
   configure({speakers, source}) {
@@ -239,6 +240,7 @@ class Speakers {
       return prepared.reuse ? false : "native";
     }
     // Arm the new book only once startup transients have settled.
+    this.sent = {id:output, until:Date.now() + 15000};
     await this.hass.callService("media_player", "play_media", {
       entity_id: this.id, media_content_type: "music", media_content_id: this.source,
       ...(prepared.stage ? {extra:{biblo_start:prepared.stage}} : {}),
@@ -264,6 +266,7 @@ class Speakers {
       if (!target) await this.stop();
       throw new Error("speaker");
     }
+    this.sent = null;
     return true;
   }
 
@@ -293,10 +296,24 @@ class Speakers {
     if (!await this.waitFor("paused", 3500, () => receiver() === "paused")) throw new Error("pause");
   }
 
-  async stop() {
+  // A Stop tap can precede the speaker's report of a load this shelf sent.
+  // End that stream when it appears, unless the user acts again first.
+  async stopLate({id, until}, current) {
+    while (current() && id === this.id && Date.now() < until) {
+      try {
+        if (this.isLive(this.check(id))) return await this.stop(current);
+      } catch {}
+      await new Promise(resolve => setTimeout(resolve, 120));
+    }
+  }
+
+  async stop(current) {
     if (!this.id) return;
     const player = this.check(this.id);
-    if (!this.isLive(player)) return;
+    if (!this.isLive(player)) {
+      if (current && this.sent?.id === this.id) this.stopLate(this.sent, current);
+      return;
+    }
     await this.verifyIdentity();
     // MA can still say Biblo while Cast is playing a household announcement.
     // Stop GO! locally, but never send Stop into a receiver takeover.
@@ -306,6 +323,7 @@ class Speakers {
         ["unknown", "unavailable"].includes(receiver.state) || this.conflict() ||
         (["playing", "paused", "buffering"].includes(receiver.state) &&
           !this.castPair(a))) throw new Error("changed");
+    if (current && !current()) return;
     await this.hass.callService("media_player", "media_stop", {entity_id: this.id});
   }
 }

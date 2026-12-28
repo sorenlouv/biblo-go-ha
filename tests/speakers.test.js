@@ -24,7 +24,7 @@ function biblo(state) {
   return {state, attributes:{source:"Biblo GO!", media_content_id:source, group_members:[]}};
 }
 
-function mount({ state = "idle", group = [], allow = false, uri = source } = {}) {
+function mount({ state = "idle", group = [], allow = false, uri = source, globals = {} } = {}) {
   const calls = [];
   const hass = {
     callWS:entry,
@@ -47,6 +47,7 @@ function mount({ state = "idle", group = [], allow = false, uri = source } = {})
   const speakers = vm.runInNewContext(script + "\nnew Speakers()", {
     api, AbortSignal,
     setTimeout, document:{hidden:false}, window: {parent: {document: {querySelector: () => ({hass})}}, confirm: () => allow},
+    ...globals,
   });
   speakers.configure({speakers:config, source:uri});
   speakers.id = id;
@@ -457,4 +458,119 @@ test("an interrupted staging hold exits early without touching the paused speake
   await assert.rejects(speakers.connect(async () => ({stage:"a".repeat(24)})), /changed/);
   assert.ok(Date.now() - start < 5000);
   assert.deepEqual(calls, ["play_media"]);
+});
+
+async function until(done, limit = 2000) {
+  for (const end = Date.now() + limit; !done() && Date.now() < end;)
+    await new Promise(resolve => setTimeout(resolve, 10));
+  return done();
+}
+const ticks = () => new Promise(resolve => setTimeout(resolve, 300));
+
+// MA has accepted play_media. The receiver is still launching when Stop arrives.
+async function stopWhileConnecting(options) {
+  const {calls, speakers, hass} = mount(options);
+  hass.callService = async (domain, service, args) => { calls.push([service, args.entity_id]); };
+  const user = {action:1};
+  const start = speakers.connect(async () => ({ticket:"book"}), () => user.action === 1);
+  start.catch(() => {});
+  assert.ok(await until(() => calls.length));
+  user.action = 2;
+  await speakers.stop(() => user.action === 2);
+  await ticks();
+  assert.deepEqual(calls, [["play_media", id]]);
+  const appear = (state = "playing") => {
+    hass.states[id] = biblo(state);
+    hass.states[castAudio] = cast(state);
+  };
+  // End the superseded start's own wait, which would otherwise outlive the test.
+  const finish = async () => {
+    user.action = 3;
+    appear();
+    await assert.rejects(start);
+  };
+  return {calls, speakers, hass, user, appear, finish};
+}
+
+test("Stop while the speaker connects ends this shelf's stream once it appears", () =>
+  Promise.all(["playing", "buffering", "paused", "unlabelled"].map(async state => {
+    const {calls, hass, appear, finish} = await stopWhileConnecting();
+    if (state === "unlabelled") {
+      // MA can report first. Wait until Cast identifies the stream as ours.
+      hass.states[id] = biblo("playing");
+      hass.states[castAudio] = {state:"buffering", attributes:{app_name:"Music Assistant", app_id:"C35B0678"}};
+      await ticks();
+      assert.deepEqual(calls, [["play_media", id]]);
+      state = "playing";
+    }
+    appear(state);
+    assert.ok(await until(() => calls.length > 1));
+    await ticks();
+    assert.deepEqual(calls, [["play_media", id], ["media_stop", id]]);
+    await finish();
+  })));
+
+test("a late Stop never reaches another source, app, room or a newer action's stream", () =>
+  Promise.all([
+    ({hass}) => {
+      hass.states[id] = {state:"playing", attributes:{source:"Spotify", group_members:[]}};
+      hass.states[castAudio] = {state:"playing", attributes:{app_name:"Spotify"}};
+    },
+    ({hass}) => {
+      hass.states[id] = biblo("playing");
+      hass.states[castAudio] = {state:"playing", attributes:{app_name:"Music Assistant", media_title:"Notice"}};
+    },
+    ({hass}) => {
+      hass.states[id] = biblo("playing");
+      hass.states[castAudio] = cast("playing", mini);
+    },
+    ({hass, appear}) => {
+      appear();
+      hass.states[mini] = biblo("playing");
+    },
+    ({speakers, appear}) => {
+      speakers.id = mini;
+      appear();
+    },
+    ({user, appear}) => {
+      user.action = 3;
+      appear();
+    },
+    ({hass, user, appear}) => {
+      appear();
+      hass.callWS = msg => { user.action = 3; return entry(msg); };
+    },
+  ].map(async change => {
+    const pending = await stopWhileConnecting();
+    change(pending);
+    await ticks();
+    assert.deepEqual(pending.calls, [["play_media", id]]);
+    await pending.finish();
+  })));
+
+test("only this shelf's unconfirmed start arms a late Stop, and only within the load timeout", async () => {
+  const idle = mount();
+  await idle.speakers.stop(() => true);
+  idle.hass.states[id] = biblo("playing");
+  idle.hass.states[castAudio] = cast("playing");
+
+  const confirmed = mount();
+  assert.equal(await confirmed.speakers.connect(async () => ({ticket:"book"})), true);
+  confirmed.hass.states[id] = {state:"idle", attributes:{source:"Biblo GO!", group_members:[]}};
+  confirmed.hass.states[castAudio] = {state:"off", attributes:{}};
+  await confirmed.speakers.stop(() => true);
+  confirmed.hass.states[id] = biblo("playing");
+  confirmed.hass.states[castAudio] = cast("playing");
+
+  const skew = {ms:0};
+  class Clock extends Date { static now() { return Date.now() + skew.ms; } }
+  const late = await stopWhileConnecting({globals:{Date:Clock}});
+  skew.ms = 15000;
+  late.appear();
+
+  await ticks();
+  assert.deepEqual(idle.calls, []);
+  assert.deepEqual(confirmed.calls.map(c => c[1]), ["play_media"]);
+  assert.deepEqual(late.calls, [["play_media", id]]);
+  await late.finish();
 });
