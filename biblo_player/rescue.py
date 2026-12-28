@@ -8,13 +8,20 @@ from playback_health import Playout, Progress, SECOND_SIGNAL, fresh, report
 import timeline
 
 VERIFY_AUDIO = 6
+# GO! may take this long to show its Pause control after a click.
+PLAY_ALLOWANCE = 2.5
+# The page and time of a click that may have reached GO! with no Pause control seen yet.
+unconfirmed = None
 
 
 async def play_if_current(page, deadline):
     """Check time in the same browser turn as the click. No delayed auto-wait click."""
     from shelf import PLAY, PAUSE
+    global unconfirmed
     # Also expire permission if the browser was stalled after HA's last check.
     limit = min(time.time()+.8, deadline or float("inf"))
+    # A Stop can cancel this call while the click is on its way.
+    unconfirmed = page, time.monotonic()
     pressed = await page.locator(PLAY).evaluate_all("""(buttons, limit) => {
         if (buttons.length !== 1 || buttons[0].matches(':disabled, [aria-disabled="true"]')
                 || Date.now() >= limit) return false;
@@ -22,8 +29,11 @@ async def play_if_current(page, deadline):
         return true;
     }""", limit * 1000)
     if not pressed:
+        unconfirmed = None
         raise InterruptedError
-    await page.locator(PAUSE).first.wait_for(timeout=2500)
+    unconfirmed = page, time.monotonic()
+    await page.locator(PAUSE).first.wait_for(timeout=PLAY_ALLOWANCE * 1000)
+    unconfirmed = None
 
 
 async def undo_play(page):
@@ -32,13 +42,20 @@ async def undo_play(page):
     # mistaken for the delayed transition we are trying to undo.
     from shelf import PAUSE, press_pause
     from playwright.async_api import TimeoutError as BrowserTimeout
+    global unconfirmed
+    # An unconfirmed click keeps the rest of its allowance. Otherwise a Stop
+    # finds nothing to pause, and GO! starts the book after it.
+    wait = .7
+    if unconfirmed and unconfirmed[0] is page:
+        wait = max(wait, unconfirmed[1] + PLAY_ALLOWANCE - time.monotonic())
     try:
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(wait + 1.3):
             try:
-                await page.locator(PAUSE).first.wait_for(timeout=700)
+                await page.locator(PAUSE).first.wait_for(timeout=wait * 1000)
             except BrowserTimeout:
                 pass
             await press_pause(page)
+            unconfirmed = None
     except Exception:
         # The independent timer tick will check again. Preserve cancellation.
         pass

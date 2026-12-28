@@ -581,6 +581,86 @@ class Flow(PlayerFixture):
         await self.outage_vetoed(expire)
         self.assertIsNone(self.s.sleep_until)
 
+    async def slow_go(self, outage, delay, busy=0):
+        # Recover up to the click on a GO! that shows its Pause control late.
+        self.enterContext(patch.multiple(recovery, QUIET=.05, BACKOFF=(.1,), STABLE_PLAYBACK=.05))
+        await self.fresh()
+        await self.setup_player()
+        await (self.outage() if outage else self.failure())
+        # Only starting is slow. A visible Pause control reacts at once.
+        await self.page.evaluate("""([delay, busy]) => {
+            const flip = toggle.onclick;
+            toggle.onclick = () => {
+                if (toggle.ariaLabel !== "Afspil") return flip();
+                window.clicked = true;
+                setTimeout(() => { flip(); window.started = true; }, delay);
+                for (const end = Date.now() + busy; Date.now() < end;);
+            };
+        }""", [delay * 1000, busy])
+        if outage:
+            self.speaker_returns()
+
+    async def clicked(self):
+        await self.page.wait_for_function("window.clicked", timeout=10000)
+
+    async def accepted(self, action):
+        self.assertEqual((await self.s.play(dict(action=action, output=MINI))).status, 200)
+
+    async def assert_paused_once_go_reacts(self):
+        # The app's own tick can find the browser free before GO! has reacted.
+        await self.s.check_timer()
+        await self.page.wait_for_function("window.started", timeout=5000)
+        await self.race_settled()
+        self.assertEqual(self.saved(), 610.25)
+        self.assertIsNone(self.s.link.player)
+
+    async def intervention_after_the_click(self, outage):
+        for delay in (.9, 1.5, 2.4):
+            for action in ("stop", "pause", "speaker"):
+                with self.subTest(delay=delay, action=action):
+                    await self.slow_go(outage, delay)
+                    await self.clicked()
+                    if action == "speaker":
+                        self.link.state("paused")
+                        self.link.cast_state("paused")
+                        self.reports.send(self.player, "playing", "paused", time.time())
+                    else:
+                        await self.accepted(action)
+                    await self.assert_paused_once_go_reacts()
+
+    async def test_stop_or_pause_after_the_outage_click_pauses_a_slow_go(self):
+        await self.intervention_after_the_click(outage=True)
+
+    async def test_stop_or_pause_after_the_cast_error_click_pauses_a_slow_go(self):
+        await self.intervention_after_the_click(outage=False)
+
+    async def test_stop_while_the_click_is_on_its_way_pauses_a_slow_go(self):
+        import rescue
+        real, entered = rescue.play_if_current, asyncio.Event()
+        async def watched(*args):
+            entered.set()
+            await real(*args)
+        with patch("rescue.play_if_current", watched):
+            # The click keeps its browser turn busy, so Stop lands before it returns.
+            await self.slow_go(False, 1.5, busy=300)
+            await asyncio.wait_for(entered.wait(), 10)
+            await asyncio.sleep(.1)
+            await self.accepted("stop")
+            await self.assert_paused_once_go_reacts()
+
+    async def test_sleep_timer_expiring_after_the_click_pauses_a_slow_go(self):
+        expect = Rescue.expect
+        async def expiring(rescue, key, verb, timeout):
+            value = await expect(rescue, key, verb, timeout)
+            if verb == "resume":
+                self.s.sleep_until = time.time() + .3
+            return value
+        with patch.object(Rescue, "expect", expiring):
+            await self.slow_go(False, 1.5)
+            await self.clicked()
+            await self.assert_paused_once_go_reacts()
+        self.assertIsNone(self.s.sleep_until)
+
     async def test_fast_output_startup_burst_does_not_authorize_seek(self):
         await self.setup_player(NEST)
         deadline = self.s.sleep_until
