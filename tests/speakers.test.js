@@ -468,13 +468,14 @@ async function until(done, limit = 2000) {
 const ticks = () => new Promise(resolve => setTimeout(resolve, 300));
 
 // MA has accepted play_media. The receiver is still launching when Stop arrives.
-async function stopWhileConnecting(options) {
+async function stopWhileConnecting(options, before) {
   const {calls, speakers, hass} = mount(options);
   hass.callService = async (domain, service, args) => { calls.push([service, args.entity_id]); };
   const user = {action:1};
   const start = speakers.connect(async () => ({ticket:"book"}), () => user.action === 1);
   start.catch(() => {});
   assert.ok(await until(() => calls.length));
+  before?.(hass);
   user.action = 2;
   await speakers.stop(() => user.action === 2);
   await ticks();
@@ -509,6 +510,40 @@ test("Stop while the speaker connects ends this shelf's stream once it appears",
     assert.deepEqual(calls, [["play_media", id], ["media_stop", id]]);
     await finish();
   })));
+
+test("Stop that lands while the stream is still appearing ends it once Cast identifies it", () =>
+  Promise.all([
+    // MA reports the stream before Cast names it, so the guarded Stop refuses.
+    hass => {
+      hass.states[id] = biblo("playing");
+      hass.states[castAudio] = {state:"buffering", attributes:{app_name:"Music Assistant", app_id:"C35B0678"}};
+    },
+    hass => {
+      hass.states[id] = biblo("buffering");
+      hass.states[castAudio] = {state:"unavailable", attributes:{}};
+    },
+  ].map(async early => {
+    const {calls, appear, finish} = await stopWhileConnecting(undefined, early);
+    appear();
+    assert.ok(await until(() => calls.length > 1));
+    await ticks();
+    assert.deepEqual(calls, [["play_media", id], ["media_stop", id]]);
+    await finish();
+  })));
+
+test("a late Stop that the speaker rejects is never sent again", async () => {
+  const {calls, hass, appear, finish} = await stopWhileConnecting();
+  hass.callService = async (domain, service, args) => {
+    calls.push([service, args.entity_id]);
+    throw new Error("rejected");
+  };
+  appear();
+  assert.ok(await until(() => calls.length > 1));
+  await ticks();
+  await ticks();
+  assert.deepEqual(calls, [["play_media", id], ["media_stop", id]]);
+  await finish();
+});
 
 test("a late Stop never reaches another source, app, room or a newer action's stream", () =>
   Promise.all([

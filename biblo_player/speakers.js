@@ -296,24 +296,31 @@ class Speakers {
     if (!await this.waitFor("paused", 3500, () => receiver() === "paused")) throw new Error("pause");
   }
 
-  // A Stop tap can precede the speaker's report of a load this shelf sent.
-  // End that stream when it appears, unless the user acts again first.
+  // A Stop tap can precede the speaker's report of a load this shelf sent, or
+  // land while its players still disagree. End that stream once it is ours
+  // alone, unless the user acts again first. Never repeat a sent Stop.
   async stopLate({id, until}, current) {
     while (current() && id === this.id && Date.now() < until) {
+      const attempt = {};
       try {
-        if (this.isLive(this.check(id))) return await this.stop(current);
-      } catch {}
+        if (await this.halt(current, attempt)) return;
+      } catch {
+        if (attempt.sent) return;
+      }
       await new Promise(resolve => setTimeout(resolve, 120));
     }
   }
 
   async stop(current) {
     if (!this.id) return;
+    const pending = current && this.sent?.id === this.id && Date.now() < this.sent.until && this.sent;
+    if (pending) this.stopLate(pending, current).catch(() => {});
+    else await this.halt(current);
+  }
+
+  async halt(current, attempt = {}) {
     const player = this.check(this.id);
-    if (!this.isLive(player)) {
-      if (current && this.sent?.id === this.id) this.stopLate(this.sent, current);
-      return;
-    }
+    if (!this.isLive(player)) return false;
     await this.verifyIdentity();
     // MA can still say Biblo while Cast is playing a household announcement.
     // Stop GO! locally, but never send Stop into a receiver takeover.
@@ -323,7 +330,9 @@ class Speakers {
         ["unknown", "unavailable"].includes(receiver.state) || this.conflict() ||
         (["playing", "paused", "buffering"].includes(receiver.state) &&
           !this.castPair(a))) throw new Error("changed");
-    if (current && !current()) return;
+    if (current && !current()) return false;
+    attempt.sent = true;
     await this.hass.callService("media_player", "media_stop", {entity_id: this.id});
+    return true;
   }
 }
