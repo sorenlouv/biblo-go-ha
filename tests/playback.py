@@ -452,6 +452,30 @@ class Playback(PlayerFixture):
         self.assertEqual(await self.page.evaluate("played"), [0, 605])
         self.assertEqual(self.saved(), 610)
 
+    async def test_abandoned_restart_near_the_end_is_not_a_finished_book(self):
+        seek = timeline.seek
+        await self.start()
+        await self.move(7195)
+        await self.s.play({"action":"stop"})
+        self.assertEqual(self.saved(), 7195)
+        entered = asyncio.Event()
+        async def delay(*args, **kwargs):
+            entered.set()
+            return await seek(*args, **kwargs)
+        with patch("timeline.seek", side_effect=delay):
+            operation = asyncio.create_task(self.start(restart=True))
+            await asyncio.wait_for(entered.wait(), 3)
+            await self.s.play({"action":"stop"})
+            self.assertEqual(json.loads((await operation).body), {"error":"changed"})
+        # GO! sits at zero beside a place six seconds from the end. That is
+        # neither a finished book nor a reason to start over.
+        state = await player_state(self.page)
+        self.assertEqual(state["position"], 0)
+        self.assertFalse(self.s.at_end(state))
+        self.assertEqual((await self.start()).status, 200)
+        self.assertEqual(await self.page.evaluate("played"), [0, 7190])
+        self.assertEqual(self.saved(), 7195)
+
     async def test_offline_phone_physical_pause_resume_and_stop(self):
         self.assertEqual((await self.start()).status, 200)
         await self.move(3610.25)

@@ -149,6 +149,9 @@ class Shelf:
         self.rescue.cancel()
 
     def at_end(self, state):
+        if self.replay_pending:
+            # An abandoned open or move left the player somewhere arbitrary.
+            return self.completed
         if finished(state):
             return True
         if not state.get("loaded") or state["playing"] or not state.get("duration") or state["position"] != 0:
