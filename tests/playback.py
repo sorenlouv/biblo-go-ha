@@ -297,6 +297,30 @@ class Playback(PlayerFixture):
         self.assertEqual(await self.page.evaluate("played"), [0])
         self.assertTrue(await self.playing())
 
+    async def test_resume_during_a_samples_restart_ends_the_restart(self):
+        import timeline
+        await self.start()
+        self.s.current = {**BOOK, "sample": True}
+        self.s.suggestions[BOOK["id"]] = BOOK
+        self.s.edition = self.s.last_point = None
+        seek, entered = timeline.seek, asyncio.Event()
+        async def slow(*args, **kw):
+            entered.set()
+            await asyncio.sleep(.4)
+            return await seek(*args, **kw)
+        with patch("timeline.seek", slow):
+            restart = asyncio.create_task(self.s.play(
+                {"action": "restart", "id": BOOK["id"], "sample": True, "output": NEST}))
+            await asyncio.wait_for(entered.wait(), 5)
+            # The move under way is no failed one. A newer Play ends it as any tap does.
+            self.assertTrue(self.s.restore_error and self.s.loading)
+            serial = self.s.serial
+            resume = await self.s.play({"action": "resume", "output": NEST})
+        self.assertEqual((resume.status, (await restart).status), (200, 409))
+        self.assertGreater(self.s.serial, serial)
+        self.assertFalse(self.s.restore_error)
+        self.assertTrue(await self.playing())
+
     def refused(self):
         unknown = "work-of:870970-basis:9999"
         return [(dict(action="seek", timelineId=self.s.timeline_id, output=NEST, position=7201), 400, "position"),

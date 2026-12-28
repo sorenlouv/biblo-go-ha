@@ -814,6 +814,43 @@ class Flow(PlayerFixture):
         self.assertEqual((await self.start(output=MINI)).status, 200)
         self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
 
+    async def seek_during_recoverys_own_seek(self, hidden):
+        import shelf
+        import timeline
+        seek, read, entered = timeline.seek, shelf.player_state, asyncio.Event()
+        await self.setup_player()
+        async def slow(*args, **kw):
+            if entered.is_set():
+                return await seek(*args, **kw)
+            entered.set()
+            await asyncio.sleep(10)
+        async def reading(page):
+            # GO! can hide its time bar while recovery moves it.
+            state = await read(page)
+            return {**state, "duration": 0} if hidden and entered.is_set() and self.r.held else state
+        with (patch.object(recovery, "BACKOFF", (.12,)), patch("timeline.seek", slow),
+              patch.object(shelf, "player_state", reading)):
+            await self.failure()
+            await asyncio.wait_for(entered.wait(), 5)
+            # Recovery's own move marks the place unrestored until it lands.
+            self.assertTrue(self.s.restore_error and self.r.held)
+            response = await asyncio.wait_for(self.s.play(dict(
+                action="seek", timelineId=self.s.timeline_id, output=self.player, position=900)), 5)
+            self.assertEqual(response.status, 200)
+            await until(lambda: self.g.session is None and not self.r.held)
+        await self.s.check_timer()
+        self.assertFalse(await self.playing())
+        self.assertFalse(self.s.restore_error)
+        self.assertEqual(self.saved(), 900)
+        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(len(self.link.calls), 1)
+
+    async def test_seek_during_recoverys_own_seek_is_honoured_and_ends_recovery(self):
+        await self.seek_during_recoverys_own_seek(hidden=False)
+
+    async def test_seek_while_recovery_hides_the_time_bar_is_honoured_and_ends_recovery(self):
+        await self.seek_during_recoverys_own_seek(hidden=True)
+
     async def test_timer_during_delay(self):
         await self.setup_player()
         self.s.sleep_until = time.time()+.25

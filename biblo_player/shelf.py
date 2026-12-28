@@ -837,17 +837,25 @@ class Shelf:
                 # Without a reading, the locked handler decides as before.
                 async with asyncio.timeout(.5):
                     state = await player_state(page)
+        with suppress(BrowserError):
+            if self.remote.page is not page:
+                # Another tab took over during the reading. The locked handler decides.
+                page, state = self.remote.page, None
         # No await below: the caller intervenes on exactly the state checked here.
         moved = page is not None and not self.matches(page)
-        # As after intervene(): cancelling a held recovery releases its speaker.
-        bound = None if self.rescue.held else self.link.player
+        # As after intervene(): cancelling a held recovery releases its speaker
+        # and ends its own seek, which is all that marks the place unrestored
+        # or hides the time bar meanwhile.
+        held = self.rescue.held
+        bound = None if held else self.link.player
+        unrestored = self.restore_error and not held
         if action == "timer" and state and not state["loaded"]:
             return fail("book")
         if action == "seek":
-            if (self.loading or not self.current or moved or self.restore_error
+            if (self.loading or not self.current or moved or unrestored
                     or data.get("timelineId") != self.timeline_id or bound and output != bound):
                 return fail("changed")
-            if state and (not state.get("duration") or data["position"] > state["duration"]):
+            if state and (data["position"] > state["duration"] if state.get("duration") else not held):
                 return fail("position", 400)
         if "fromTimeline" in data and (not page or not self.valid_selection(data, page)):
             return fail("changed")
@@ -857,7 +865,8 @@ class Shelf:
             if moved:
                 return fail("refresh")
             intent, book_id = "loan", self.current["id"]
-        elif action == "resume" and (self.restore_error or self.current and moved):
+        elif action == "resume" and (unrestored and not self.loading or self.current and moved):
+            # A move still under way is ended by this request, not a failed one.
             return fail("restore")
         if intent in ("loan", "preview") or action == "restart":
             if not isinstance(book_id, str) or not catalogue.WORK_ID.fullmatch(book_id):
