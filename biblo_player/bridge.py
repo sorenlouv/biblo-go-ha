@@ -1,4 +1,4 @@
-"""One-way HA observations. Never initiate Cast or select a loan from stdin."""
+"""One-way HA observations. Never initiate Cast or select a loan from a speaker report."""
 import asyncio
 import json
 import math
@@ -22,7 +22,7 @@ class SpeakerLink:
         self.resuming = False
 
     def expired(self):
-        # Biblo GO! Sync sends an observation every 20 s during playback.
+        # The observer requests a fresh state every 20 s during playback.
         return self.player and not self.held and time.monotonic() - self.confirmed > 50
 
     def accept(self, data):

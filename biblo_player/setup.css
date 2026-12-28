@@ -1,0 +1,34 @@
+:root {
+  color-scheme: light;
+  --paper: #fcfaf4; --ink: #163d39; --quiet: #546962; --surface: #fff;
+  --line: #d3dbcf; --action: #104c43; --text: #fff; --focus: #008477; --error: #9c351e;
+  font: 16px/1.45 "Avenir Next", ui-rounded, "Segoe UI", system-ui, sans-serif;
+}
+@media (prefers-color-scheme:dark) {
+  :root {
+    color-scheme: dark;
+    --paper: #112725; --ink: #f0f7ef; --quiet: #bccec5; --surface: #193631;
+    --line: #496963; --action: #ffce67; --text: #163d39; --focus: #ffce67; --error: #ffa78e;
+  }
+}
+* {box-sizing:border-box}
+body {margin:0; background:var(--paper); color:var(--ink)}
+main {max-width:530px; margin:auto; padding:clamp(20px,6vh,56px) 20px}
+header {display:flex; align-items:center; gap:9px; font-size:1.28rem; font-weight:800}
+svg {fill:none; stroke:currentColor; stroke-width:2.4; stroke-linejoin:round}
+h1 {font-size:clamp(1.7rem,5vw,2.1rem); letter-spacing:-.03em; margin:1em 0 .7em}
+p {color:var(--quiet); font-size:.94rem; margin:.45em 0 1.4em}
+fieldset, legend {padding:0; margin:0; border:0; min-width:0}
+label, legend {font-weight:650; display:block}
+input, button {font:inherit; border-radius:12px; color:inherit}
+#library, #list {margin-top:7px; width:100%; background:var(--surface); border:1px solid var(--line); border-radius:12px}
+#library {padding:12px}
+#list label {padding:13px 15px; display:flex; align-items:center; gap:12px; cursor:pointer; font-weight:500; overflow-wrap:anywhere}
+#list label + label {border-top:1px solid var(--line)}
+input[type=checkbox] {margin:0; flex:none; width:21px; height:21px; accent-color:var(--action)}
+#details {margin-top:1.1em}
+button {border:0; background:var(--action); color:var(--text); font-weight:700; padding:14px; width:100%; cursor:pointer}
+:disabled {opacity:.65; cursor:default}
+:focus-visible {outline:3px solid var(--focus); outline-offset:3px}
+#status {margin-top:1.25em; white-space:pre-line}
+#status.error {color:var(--error)}

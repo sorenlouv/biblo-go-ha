@@ -1,4 +1,4 @@
-"""Private Supervisor connection for the Biblo recovery guard.
+"""Private Supervisor connection for the Biblo speaker monitor and recovery guard.
 
 Only media players and configured sleep timers are observed. There is one possible
 service call, on the configured Music Assistant aliases, with a fixed source.
@@ -54,7 +54,8 @@ def _targets(data):
 
 
 class Link:
-    def __init__(self, socket, source, sink):
+    def __init__(self, socket, source, sink, reports=None):
+        self.reports = reports
         if not re.fullmatch(r"vban_receiver--[a-zA-Z0-9]+://audio_source/main", source):
             raise ValueError("Invalid live source")
         self.socket, self.source, self.sink = socket, source, sink
@@ -159,7 +160,7 @@ class Link:
         else:
             self.sink.command(call["service"], targets, own, _epoch(event["time_fired"]))
 
-    def _change(self, entity, state, stamp):
+    def _change(self, entity, state, stamp, event=None):
         old = self.states.get(entity)
         # Do not let a delayed event or an old snapshot resurrect a removed
         # player. last_reported alone can change without a state change.
@@ -175,6 +176,8 @@ class Link:
             self.states.pop(entity, None)
         else:
             self.states[entity] = state
+        if self.reports and event is not None:
+            self.reports.changed(entity, old, event.get("old_state"), state, stamp)
         self.sink.update(entity, state, stamp)
 
     def _snapshot(self, rows):
@@ -214,7 +217,7 @@ class Link:
                         data = event["data"]
                         if _observed(data["entity_id"]):
                             self._change(data["entity_id"], data["new_state"],
-                                         _epoch(event["time_fired"]))
+                                         _epoch(event["time_fired"]), data)
                 elif message["type"] == "result" and number in self.pending:
                     kind, future = self.pending[number]
                     if future.done():
@@ -223,6 +226,8 @@ class Link:
                         raise AccessDenied
                     if kind == "get_states" and message["success"]:
                         self._snapshot(message["result"])
+                        if self.reports:
+                            self.reports.snapshot(self.states)
                     future.set_result(message)
         finally:
             if self.online:
@@ -233,7 +238,7 @@ class Link:
                     future.set_exception(ConnectionError())
 
 
-async def _connect(client, token, source, sink):
+async def _connect(client, token, source, sink, reports=None):
     async with client.ws_connect(ENDPOINT, heartbeat=20, max_msg_size=32*1024*1024) as socket:
         async with asyncio.timeout(10):
             if (await socket.receive_json())["type"] != "auth_required":
@@ -242,10 +247,14 @@ async def _connect(client, token, source, sink):
             if (await socket.receive_json())["type"] != "auth_ok":
                 raise AccessDenied
 
-        link = Link(socket, source, sink)
+        link = Link(socket, source, sink, reports)
         reader = asyncio.create_task(link.read())
         try:
             await link.start()
+            while reports and not reader.done():
+                done, _ = await asyncio.wait({reader}, timeout=20)
+                if not done and reports.active and not await link.refresh():
+                    raise ConnectionError
             await reader
         except ConnectionError:
             if reader.done():
@@ -261,7 +270,7 @@ async def _reject_redirect(*_):
     raise AccessDenied
 
 
-async def watch(token, source, sink):
+async def watch(token, source, sink, reports=None):
     """Only reconnect observation. Never replay a pending command after a disconnect."""
     if not token:
         print("Biblo recovery: no HA access.")
@@ -275,7 +284,7 @@ async def watch(token, source, sink):
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=15), trace_configs=[trace]
             ) as client:
-                await _connect(client, token, source, sink)
+                await _connect(client, token, source, sink, reports)
         except AccessDenied:
             print("Biblo recovery: HA access denied.")
             return

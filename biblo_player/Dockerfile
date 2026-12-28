@@ -12,5 +12,5 @@ COPY --chmod=0644 *.py *.html *.js *.css run.sh ./
 RUN setpriv --reuid=observer --regid=observer --init-groups --no-new-privs \
         python3 -B -c 'import guard' \
     && setpriv --reuid=biblo --regid=biblo --init-groups --no-new-privs \
-        python3 -B -c 'import main, pathlib; [p.read_bytes() for p in pathlib.Path(".").iterdir() if p.is_file()]'
+        python3 -B -c 'import main, onboarding, pathlib; [p.read_bytes() for p in pathlib.Path(".").iterdir() if p.is_file()]'
 CMD ["/bin/sh", "/app/run.sh"]

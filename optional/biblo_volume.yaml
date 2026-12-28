@@ -1,0 +1,69 @@
+# Optional HA package for Android Companion's hardware volume keys.
+# The foreground bookshelf checks user, view and stream before changing volume.
+template:
+  - triggers:
+      - trigger: event
+        event_type: biblo_volume_view
+    conditions:
+      - condition: template
+        value_template: >-
+          {% set d = trigger.event.data %}
+          {{ trigger.event.context.user_id is not none
+             and d.get('view') is string and d.view | regex_match('^view[a-f0-9]{32}$')
+             and d.get('speaker') is string and d.speaker.startswith('media_player.')
+             and d.speaker in integration_entities('cast')
+             and d.get('active') is boolean
+             and (d.active or d.view == state_attr('binary_sensor.biblo_volume_view', 'view')) }}
+    binary_sensor:
+      - name: Biblo volume view
+        unique_id: biblo_volume_view
+        default_entity_id: binary_sensor.biblo_volume_view
+        state: "{{ trigger.event.data.active }}"
+        auto_off: 10
+        attributes:
+          view: "{{ trigger.event.data.view }}"
+          speaker: "{{ trigger.event.data.speaker }}"
+
+  - media_player:
+      - name: Biblo GO!
+        unique_id: biblo_go_volume
+        default_entity_id: media_player.biblo_go
+        icon: mdi:book-music
+        state: >-
+          {% set speaker = state_attr('binary_sensor.biblo_volume_view', 'speaker') %}
+          {% set title = state_attr(speaker, 'media_title') if speaker else none %}
+          {{ states(speaker) if is_state('binary_sensor.biblo_volume_view', 'on')
+             and speaker and states(speaker) in ['playing', 'paused']
+             and is_state_attr(speaker, 'app_name', 'Music Assistant')
+             and is_state_attr(speaker, 'app_id', 'C35B0678')
+             and (title == 'Biblo GO!' or
+                  (title is string and title.endswith(' - Biblo GO!')
+                   and is_state_attr(speaker, 'media_album_name', 'Biblo GO!')))
+             and is_state_attr(speaker, 'is_volume_muted', false)
+             and state_attr(speaker, 'volume_level') is number else 'off' }}
+        media_title: Biblo GO!
+        volume_level: >-
+          {% set speaker = state_attr('binary_sensor.biblo_volume_view', 'speaker') %}
+          {{ state_attr(speaker, 'volume_level') | float(0) if speaker else 0 }}
+        volume_down:
+          - &active
+            condition: state
+            entity_id: media_player.biblo_go
+            state: [playing, paused]
+          - event: biblo_volume_request
+            event_data:
+              view: "{{ state_attr('binary_sensor.biblo_volume_view', 'view') }}"
+              change: down
+        volume_up:
+          - *active
+          - event: biblo_volume_request
+            event_data:
+              view: "{{ state_attr('binary_sensor.biblo_volume_view', 'view') }}"
+              change: up
+        volume_set:
+          - *active
+          - event: biblo_volume_request
+            event_data:
+              view: "{{ state_attr('binary_sensor.biblo_volume_view', 'view') }}"
+              change: set
+              level: "{{ volume_level }}"

@@ -7,16 +7,14 @@ Med denne app kan du caste lydbøger fra Biblo GO! til Chromecast-kompatible hø
 
 ## Installation
 
-Kræver Home Assistant OS (amd64, Core 2026.12 eller nyere), Music Assistant og Google Cast.
+Kræver Home Assistant OS (Core 2026.12 eller nyere), Music Assistant som app
+og samme højttaler i integrationerne Music Assistant og Google Cast.
 
-1. Tilføj apparkivet, og installér **Biblo GO!**. Vent med at starte appen.
+1. Tilføj apparkivet, og installér **Biblo GO!** under **Indstillinger → Apps**.
 
    [![Tilføj apparkivet](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fsorenlouv%2Fbiblo-go-ha)
 
-2. [Konfigurér lydkilden og højttalerne](biblo_player/DOCS.md).
-3. Installér [Biblo GO! Sync](https://github.com/sorenlouv/biblo-go-ha-sync) via Marketplace.
+2. Start appen, og åbn brugerfladen. Indsæt bibliotekets GO!-adresse, og vælg højttalere.
+3. Vælg **Gem og genstart appen**. Log ind på GO! via personikonet.
 
-   [![Åbn Biblo GO! Sync i Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=sorenlouv&repository=biblo-go-ha-sync&category=integration)
-
-4. [Tilføj integrationen](https://my.home-assistant.io/redirect/config_flow_start/?domain=biblo_go),
-   vælg de samme Music Assistant-afspillere, og start appen.
+[Opsætning, adgang og opdatering fra 1.0](biblo_player/DOCS.md)

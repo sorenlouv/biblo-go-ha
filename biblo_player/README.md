@@ -1,6 +1,5 @@
 # Biblo GO!
 
-Cast lydbøger fra Biblo GO! til Chromecast-kompatible højttalere via Music Assistant.
+Cast lydbøger fra Biblo GO! via Music Assistant og Google Cast.
 
-Kræver [Biblo GO! Sync](https://github.com/sorenlouv/biblo-go-ha-sync).
-Se **Dokumentation** før første start.
+Start appen, og åbn brugerfladen for at vælge bibliotek og højttalere.

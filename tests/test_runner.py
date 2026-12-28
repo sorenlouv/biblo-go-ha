@@ -24,13 +24,18 @@ class Isolation(unittest.IsolatedAsyncioTestCase):
 
         async def spawn(*args, **kwargs):
             launches.append((args, kwargs))
-            fd, = kwargs["pass_fds"]
+            fd, *extra = kwargs["pass_fds"]
             self.assertEqual(str(fd), kwargs["env"]["GUARD_FD"])
             os.fstat(fd)
             closed = asyncio.Event()
             child = Mock(returncode=None, terminate=closed.set, wait=closed.wait)
             if args[-1].endswith("main.py"):
+                self.assertEqual(extra, [])
+                self.assertEqual(os.read(kwargs["stdin"].fileno(), 1), b"x")
                 stops[0]()
+            else:
+                self.assertEqual(extra, [int(kwargs["env"]["SPEAKER_FD"])])
+                os.write(extra[0], b"x")
             return child
 
         pair = socket.socketpair(type=socket.SOCK_DGRAM)
@@ -49,7 +54,8 @@ class Isolation(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("UNRELATED", web["env"])
         self.assertNotIn("test-only", str(browser))
         self.assertNotIn("test-only", str(monitor))
-        self.assertIsNone(web["stdin"])
+        self.assertTrue(web["stdin"].closed)
+        self.assertNotIn("SPEAKER_FD", web["env"])
         self.assertEqual(opts["stdin"], asyncio.subprocess.DEVNULL)
         self.assertNotEqual(opts["pass_fds"], web["pass_fds"])
         self.assertTrue(all(sock.fileno() < 0 for sock in pair))
@@ -69,7 +75,7 @@ class Isolation(unittest.IsolatedAsyncioTestCase):
                         exited = asyncio.Event()
                         exited.set()
                         return Mock(returncode=1, wait=exited.wait)
-                    self.assertIsNone(kwargs["stdin"])
+                    self.assertEqual(kwargs["stdin"].read(), b"")
                     ready.set()
                     return player
 
@@ -105,11 +111,14 @@ class Isolation(unittest.IsolatedAsyncioTestCase):
             finally:
                 stopped.set()
 
-        async def denied(token, source, sink):
+        async def denied(token, source, sink, reports):
             await observing.wait()
             # ha_link.watch returns permanently when access is denied.
 
-        env = {"SUPERVISOR_TOKEN":"test-only","GUARD_FD":str(reader.detach()),"BIBLO_SOURCE":"source"}
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        env = {"SUPERVISOR_TOKEN":"test-only", "GUARD_FD":str(reader.detach()),
+               "SPEAKER_FD":str(write), "BIBLO_SOURCE":"source"}
         mocks = {"ha_link":Mock(watch=denied), "cast_watch":Mock(watch=watch_cast), "recovery":Mock()}
         with patch.dict(sys.modules, mocks), patch.dict(os.environ, env):
             sys.modules.pop("guard", None)

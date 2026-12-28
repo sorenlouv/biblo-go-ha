@@ -230,6 +230,116 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(m["type"] == "call_service" for m in self.socket.sent), 1)
 
 
+class ReportsTest(unittest.IsolatedAsyncioTestCase):
+    """The actual HA reader, observer pipe and player, without Supervisor stdin."""
+
+    async def test_heartbeat_and_real_edges(self):
+        import os
+        import time
+
+        from bridge import SpeakerLink, listen
+        from speaker_sync import Reports
+
+        read, write = os.pipe()
+        self.addCleanup(os.close, write)
+        reports = Reports(write, SOURCE)
+        speaker = SpeakerLink()
+        speaker.bind(PLAYER)
+        messages, commands = [], []
+
+        async def receive(data):
+            self.assertEqual(set(data), {"at", "player", "before", "state"})
+            messages.append(data)
+            if action := speaker.accept(data):
+                commands.append(action)
+                if action == "pause":
+                    speaker.held = True
+
+        pipe = os.fdopen(read, "rb")
+        listener = asyncio.create_task(listen(Mock(speaker_event=receive), pipe))
+        client = Mock()
+        ws = Socket()
+        client.ws_connect.return_value = ws
+        linked = asyncio.Event()
+        sink = Mock()
+        sink.online.side_effect = lambda *_: linked.set()
+        task = asyncio.create_task(ha_link._connect(client, "test-only", SOURCE, sink, reports))
+
+        async def flush(count):
+            async with asyncio.timeout(1):
+                while len(messages) < count:
+                    await asyncio.sleep(.001)
+
+        def change(state, player=PLAYER, **attrs):
+            nonlocal tick
+            tick += 1
+            previous = last.get(player)
+            new = row(tick, state, player)
+            new["attributes"].update(source="Biblo GO!", media_title="private")
+            new["attributes"].update(attrs)
+            last[player] = new
+            ws.event("state_changed", {"entity_id":player,"old_state":previous,"new_state":new},
+                     at=time.time() - STAMP)
+
+        last, tick = {}, 3
+        try:
+            await asyncio.wait_for(linked.wait(), 1)
+            change("playing")
+            await flush(1)
+            change("paused", OTHER)
+            change("paused")
+            await flush(3)
+            self.assertEqual(commands, ["pause"])
+            change("buffering")
+            change("playing")
+            await flush(5)
+            self.assertEqual(commands, ["pause","resume"])
+            link = sink.online.call_args.args[0]
+            before = speaker.confirmed
+            refresh = asyncio.create_task(link.refresh())
+            await asyncio.sleep(0)
+            ws.reply(ws.sent[-1]["id"], list(last.values()))
+            self.assertTrue(await refresh)
+            await flush(7)
+            self.assertGreater(speaker.confirmed, before)
+            self.assertEqual(messages[5]["before"], "snapshot")
+            change("playing", media_content_id="other")
+            change("playing")
+            await flush(9)
+            self.assertEqual(commands, ["pause", "resume", "detach"])
+            self.assertIsNone(speaker.player)
+            self.assertNotIn("private", str(messages))
+            self.assertFalse(any(m["type"]=="call_service" for m in ws.sent))
+        finally:
+            task.cancel()
+            listener.cancel()
+            await asyncio.gather(task, listener, return_exceptions=True)
+            pipe.close()
+
+    async def test_snapshot_does_not_resume_or_accept_a_group(self):
+        import os
+        import json
+        from bridge import SpeakerLink
+        from speaker_sync import Reports
+
+        read, write = os.pipe()
+        self.addCleanup(os.close, write)
+        self.addCleanup(os.close, read)
+        reports = Reports(write, SOURCE)
+        playing = row(10, "playing")
+        playing["attributes"].update(source="Biblo GO!")
+        speaker = SpeakerLink()
+        speaker.bind(PLAYER)
+        speaker.held = True
+        reports.snapshot({PLAYER:playing})
+        self.assertIsNone(speaker.accept(json.loads(os.read(read, 4096))))
+        self.assertTrue(speaker.held)
+        playing["attributes"]["group_members"] = [PLAYER, OTHER]
+        reports.snapshot({PLAYER:playing})
+        self.assertEqual(speaker.accept(json.loads(os.read(read, 4096))), "detach")
+        self.assertFalse(reports.active)
+
+
 class WatchTest(unittest.IsolatedAsyncioTestCase):
     async def test_backoff_then_denial_ends_loop_without_sensitive_log(self):
         socket = Socket()

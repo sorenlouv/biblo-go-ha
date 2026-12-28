@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="da">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Opsætning · Biblo GO!</title>
+  <link rel="stylesheet" href="setup.css">
+  <script defer src="setup.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <svg viewBox="0 0 32 32" width="36" height="36" aria-hidden="true">
+        <path d="M4 20v-4a12 12 0 0 1 24 0v4M5 17h4v11H7a4 4 0 0 1-4-4v-5q0-2 2-2Zm22 0h-4v11h2a4 4 0 0 0 4-4v-5q0-2-2-2Z"/>
+      </svg>
+      Biblo GO!
+    </header>
+    <h1>Opsætning</h1>
+    <form hidden>
+      <fieldset id="choices">
+        <label for="library">Bibliotekets GO!-adresse</label>
+        <input id="library" required inputmode="url" autocomplete="off" autocapitalize="off"
+               spellcheck="false" placeholder="https://www.go.example.dk/" aria-describedby="hint">
+        <p id="hint">Indsæt adressen fra bibliotekets GO!-side.</p>
+        <fieldset id="speakers">
+          <legend>Højttalere</legend>
+          <div id="list"></div>
+        </fieldset>
+        <p id="details"></p>
+        <button id="save" type="submit">Gem og genstart appen</button>
+      </fieldset>
+    </form>
+    <p id="status" role="status" aria-live="polite">Finder højttalere i Music Assistant…</p>
+    <button id="retry" type="button" hidden>Prøv igen</button>
+  </main>
+</body>
+</html>
