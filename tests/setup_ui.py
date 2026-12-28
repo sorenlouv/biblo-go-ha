@@ -153,6 +153,9 @@ class SetupUI(unittest.TestCase):
 
     def test_from_empty_to_player(self):
         self.open()
+        chooser = self.ui.get_by_role("link", name="biblogo.dk")
+        expect(chooser).to_have_attribute("href", "https://biblogo.dk/")
+        expect(chooser).to_have_attribute("target", "_blank")
         self.fill()
         self.assertFalse(self.writes)
         self.assertTrue(self.ui.locator("body").evaluate("el => el.scrollWidth <= innerWidth"))
