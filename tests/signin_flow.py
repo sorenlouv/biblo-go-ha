@@ -22,6 +22,8 @@ from signin import SignIn, PROVIDER
 GUEST = """<button data-cy="profile-button" aria-label="Login">Login</button>
 <button data-cy="login-sheet-adgangsplatformen-button" onclick="location.href='https://login.bib.dk/login'">Log ind</button>"""
 PROFILE = """<button data-cy="profile-button" aria-label="Tilgå profilsiden">Profil</button>
+<h1>Min side</h1><p class="text-typo-heading-2 lg:max-w-prose">Liv Søndergaard</p>
+<p class="text-typo-subtitle-sm">Support ID: 12345</p>
 <div data-cy="loan-slider">Du har ikke lånt noget endnu</div>"""
 FORM = """<form method="post" action="/login/fixture">
 <input id="libraryid-input" type="hidden" name="agency" value="700000">
@@ -109,6 +111,11 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         action = dict(action="submit", ticket=ticket, **fixture_fields())
         self.assertEqual(await self.call(**action), {"state":"signed-in"})
         self.assertEqual(self.remote.shelf.reported, "empty")
+        name = await self.remote.ingress(self.request({}), self.remote.account)
+        self.assertEqual(json.loads(name.text), {"name":"Liv Søndergaard"})
+        self.assertIn("no-store", name.headers["Cache-Control"])
+        self.assertNotIn("Liv", (await self.remote.status(None)).text)
+        self.assertNotIn("Liv", str(await self.remote.room()))
         self.assertEqual(await self.call(**action), {"state":"expired"})
         self.assertEqual(self.posts, 1)
         self.assertEqual(self.context.pages, [self.page])
@@ -236,7 +243,9 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(shelf.queue.items), 1)
         self.assertIsNotNone(shelf.sleep_until)
         self.assertFalse(self.block.exists())
+        shelf.account_name = "Liv"
         self.assertEqual(await self.logout(), {"state":"signed-out", "stopped":True})
+        self.assertIsNone(shelf.account_name)
         self.assertEqual(self.logouts, 1)
         self.assertTrue(self.page.is_closed())
         self.assertEqual(self.context.pages, self.remote.tabs)

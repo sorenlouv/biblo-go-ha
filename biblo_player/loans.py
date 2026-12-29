@@ -1,9 +1,11 @@
 """Read GO!'s digital loan cards and open an existing audiobook in its own player.
 
-Only book metadata crosses the browser boundary.
+Read only book metadata and the visible name on the signed-in profile.
 """
 
+import asyncio
 import re
+import unicodedata
 from urllib.parse import quote
 
 from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout
@@ -150,6 +152,30 @@ async def _read_profile(page, lookups):
             raise LoanError("unmatched") from None
 
     return await _from_catalogue(lookups, cards)
+
+
+async def profile_name(page):
+    """Read GO!'s visible name, never the login input or adjacent support ID."""
+    try:
+        # A streamed page can contain a second, hidden copy of the header.
+        async with asyncio.timeout(.5):
+            name = await page.locator(
+                'h1:text-is("Min side"):visible + p.text-typo-heading-2:visible'
+            ).evaluate_all(r"""(nodes, profile) => {
+                if (location.origin + location.pathname.replace(/\/$/, '') !== profile ||
+                    nodes.length !== 1 || nodes[0].children.length) return null;
+                return nodes[0].innerText;
+            }""", PROFILE_URL)
+    except (BrowserError, TimeoutError):
+        return None
+    if not name:
+        return None
+    name = unicodedata.normalize("NFC", " ".join(name.split()))
+    # Reject numeric identifiers, contact details and unexpected labels.
+    if (1 <= len(name) <= 100 and name[0].isalpha()
+            and all(c.isalpha() or c in " .-'’" for c in name)):
+        return name
+    return None
 
 
 async def get_loans(page):

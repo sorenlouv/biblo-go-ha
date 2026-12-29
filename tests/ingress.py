@@ -37,7 +37,7 @@ class IngressTest(unittest.IsolatedAsyncioTestCase):
         routes = app.router.routes()
         self.assertEqual({(r.method, r.resource.canonical) for r in routes if r.method != "HEAD"},
                          {("GET", path) for path in ("/", "/shelf.js", "/shelf.css", "/speakers.js",
-                                                      "/volume.js", "/queue.js", "/rooms.js", "/status", "/books")} |
+                                                      "/volume.js", "/queue.js", "/rooms.js", "/status", "/books", "/account")} |
                          {("POST", path) for path in ("/login", "/speaker", "/play", "/search", "/queue")})
 
     async def test_compact_player_pause_is_one_way(self):

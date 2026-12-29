@@ -126,6 +126,20 @@ class Ingress(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await result.json())["error"], "speaker")
                 self.assertEqual(remote.shelf.serial, serial)
 
+    async def test_names_are_separate_from_listener_labels_and_only_sent_to_the_dialog(self):
+        self.first.shelf.account_name = "Liv Test"
+        self.second.shelf.account_name = "Bo Test"
+        for path, name in (("/account", "Liv Test"), ("/second/account", "Bo Test")):
+            self.assertEqual((await self.client.get(path)).status, 403)
+            response = await self.client.get(path, headers=self.headers)
+            self.assertEqual(await response.json(), {"name": name})
+            self.assertIn("no-store", response.headers["Cache-Control"])
+        for path in ("/rooms", "/status", "/second/status"):
+            self.assertNotIn("Test", await (await self.client.get(path, headers=self.headers)).text())
+        self.second.shelf.invalidate_library()
+        response = await self.client.get("/second/account", headers=self.headers)
+        self.assertEqual(await response.json(), {"name":None})
+
     async def test_separate_bookmarks_timers_login_and_queue(self):
         a, b = self.first.shelf, self.second.shelf
         self.assertNotEqual(a.marks.path, b.marks.path)

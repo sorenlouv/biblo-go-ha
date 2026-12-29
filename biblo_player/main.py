@@ -139,6 +139,12 @@ class Remote:
                 and headers.get("Origin") == f"{scheme}://{host}"
                 and headers.get("Sec-Fetch-Site", "same-origin") == "same-origin")
 
+    async def account(self, request):
+        # Only the open account dialog needs this name. Never include it in
+        # shared room listings, regular status updates or the local login helper.
+        async with self.shelf.refresh_lock:
+            return web.json_response({"name": self.shelf.account_name})
+
     async def login(self, request):
         if not self.same_origin(request):
             raise web.HTTPForbidden()
@@ -179,7 +185,7 @@ class Remote:
         for route in ["/", "/shelf.js", "/shelf.css",
                       "/speakers.js", "/volume.js", "/queue.js", "/rooms.js"]:
             app.router.add_get(prefix + route, self.static)
-        for route, handler in (("/status", self.status), ("/books", self.shelf.books)):
+        for route, handler in (("/status", self.status), ("/books", self.shelf.books), ("/account", self.account)):
             app.router.add_get(prefix + route, handler)
         for route, handler in (("/login", self.login), ("/speaker", self.speaker),
                                ("/search", self.shelf.search), ("/queue", self.shelf.edit_queue),

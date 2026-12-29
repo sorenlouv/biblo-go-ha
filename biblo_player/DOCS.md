@@ -44,8 +44,13 @@ opretter modtageren, hvis den mangler. Den første bruger fortsat port 6980.
 
 ## Bibliotekslogin
 
-Tryk på personikonet. Vælg eventuelt et navn. Kontrollér bibliotekets navn,
-og indtast lånernummer, bruger-id eller CPR og pinkode. Appen sender oplysningerne
+Tryk på personikonet. Vælg eventuelt en boghylde. Når du er logget ind,
+viser appen navnet fra **Min side** på GO!, hvis det er tilgængeligt.
+Kaldenavnet på boghylden kan være et andet. Appen viser aldrig dit
+lånernummer eller CPR-nummer som navn.
+
+Kontrollér bibliotekets navn, før du logger ind. Indtast lånernummer,
+bruger-id eller CPR og pinkode. Appen sender oplysningerne
 via Home Assistant til Bibliotekslogin. De gemmes ikke i appens indstillinger.
 Login virker både med HTTP og HTTPS. Med HTTP sendes dit bruger-id og din
 pinkode ukrypteret fra din enhed til Home Assistant. Forbindelsen videre

@@ -9,7 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "biblo_player"))
 from playwright.async_api import async_playwright
 
 from catalogue import work_url
-from loans import LoanError, get_loans, open_loan
+from loans import LoanError, get_loans, open_loan, profile_name
+from policy import HOME, PROFILE_URL
 
 WORK = "work-of:870970-basis:100001"
 COVER = "https://fbiinfo-present.dbc.dk/images/id/240px!test"
@@ -52,6 +53,27 @@ class LoanDOM(unittest.IsolatedAsyncioTestCase):
                 await route.abort()
 
         await self.page.route("**/*", fixture)
+
+    async def test_only_the_visible_profile_name_is_returned(self):
+        heading = '<h1>Min side</h1>'
+        name = '<p class="text-typo-heading-2 lg:max-w-prose">Anne-Lise d’Øster</p>'
+        support = '<p class="text-typo-subtitle-sm">Support ID: 12345</p>'
+        self.html = heading + name + support
+        await self.page.goto(HOME)
+        self.assertIsNone(await profile_name(self.page))
+        await self.page.goto(PROFILE_URL)
+        self.assertEqual(await profile_name(self.page), "Anne-Lise d’Øster")
+        await self.page.set_content(f'<div hidden>{heading}{name}</div>{self.html}')
+        self.assertEqual(await profile_name(self.page), "Anne-Lise d’Øster")
+        for html in (heading + support, self.html * 2, heading + name.replace("Anne-Lise d’Øster", ""),
+                     heading + name.replace("Anne-Lise d’Øster", "010101-1234"),
+                     heading + name.replace("Anne-Lise d’Øster", "12345678901234"),
+                     heading + name.replace("Anne-Lise d’Øster", "mail@example.org"),
+                     heading + name.replace("Anne-Lise d’Øster", "Support ID: abc"),
+                     heading + name.replace("Anne-Lise d’Øster", "<i>Other</i>")):
+            with self.subTest(html=html):
+                await self.page.set_content(html)
+                self.assertIsNone(await profile_name(self.page))
 
     async def catalogue_profile(self, delay=0, initial="", *, mismatch=False, missing_pid=False):
         # UserLoans asks for the digital editions in expiry order. FBI returns

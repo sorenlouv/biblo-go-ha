@@ -118,6 +118,7 @@ class Shelf:
         self.cache = {}
         self.queue = BookQueue()
         self.library_revision = 0
+        self.account_name = None
         self.reported = None
         self.refresh_at = 0
         self.guest_at = 0
@@ -202,6 +203,7 @@ class Shelf:
 
     def invalidate_library(self):
         self.library_revision += 1
+        self.account_name = None
         self.cache.clear()
         self.guest_at = 0
 
@@ -331,9 +333,11 @@ class Shelf:
             try:
                 async with asyncio.timeout(45):
                     books = await loans.get_loans(profile)
+                name = await loans.profile_name(profile)
                 # The account may have changed during this read.
                 if revision != self.library_revision:
                     raise loans.LoanError("refresh")
+                self.account_name = name
                 self.cache = books
                 if self.queue.reconcile(books):
                     self.cancel_queue_wait()
@@ -343,6 +347,7 @@ class Shelf:
             except loans.LoanError as err:
                 if revision != self.library_revision:
                     raise
+                self.account_name = None
                 if err.code == "login":
                     self.cancel_queue_wait()
                     self.cache.clear()
@@ -353,6 +358,8 @@ class Shelf:
                     self.report("unmatched" if err.code == "unmatched" else "unavailable")
                 raise
             except (BrowserError, TimeoutError, ValueError):
+                if revision == self.library_revision:
+                    self.account_name = None
                 self.report("unavailable")
                 raise
             finally:

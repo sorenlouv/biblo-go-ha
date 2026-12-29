@@ -103,7 +103,7 @@ if (location.protocol === "http:") {
   $("#privacy").textContent += " Med HTTP sendes de ukrypteret til Home Assistant.";
 }
 const logoutButton = $("#logout");
-let attempt, hasAccount = false, loggingOut = false, loginRequests = 0;
+let attempt, accountView, hasAccount = false, loggingOut = false, loginRequests = 0;
 function updateAddAccount() {
   $("#add-account").hidden = !!loginRequests || !speakers.hass?.user?.is_admin ||
     !!speakers.listener || speakers.outputs.size < 2;
@@ -130,6 +130,8 @@ function hidePin(hidden) {
   $("#reveal").setAttribute("aria-label", hidden ? "Vis pinkode" : "Skjul pinkode");
 }
 function clearLogin() {
+  if (accountView) $("#branch").textContent = "";
+  accountView = null;
   signin.reset();
   hidePin(true);
   loginButton.disabled = true;
@@ -155,11 +157,18 @@ function loginMessage(message, retry = false) {
 }
 function showAccount(state) {
   const unknown = state === "unknown";
-  let message = unknown ? "Kunne ikke se, om du er logget ind." : "Du er logget ind.";
-  if (unknown || lastState?.loaded || lastState?.loading || lastState?.queue?.length)
-    message += " Når du logger ud, stopper afspilningen, og køen ryddes.";
-  loginMessage(message, unknown);
+  const warning = unknown || lastState?.loaded || lastState?.loading || lastState?.queue?.length
+    ? " Når du logger ud, stopper afspilningen, og køen ryddes." : "";
+  loginMessage((unknown ? "Kunne ikke se, om du er logget ind." : "Du er logget ind.") + warning, unknown);
   logoutButton.hidden = false;
+  if (unknown) return;
+  const view = accountView = {};
+  api("account").then(({name}) => {
+    if (!name || view !== accountView || !account.open) return;
+    const label = document.createElement("strong");
+    label.textContent = name;
+    $("#branch").replaceChildren("Du er logget ind som ", label, "." + warning);
+  }).catch(() => {});
 }
 function signedOut() {
   // Supersede any loan list already on its way to this phone.
@@ -527,7 +536,12 @@ async function library(force = false, signedIn = false) {
     if (read !== libraryRead) return;
     // GO! showed loan cards even if the catalogue could not match them.
     if (error.message === "unmatched") hasAccount = true;
-    if (error.message === "login") { hasAccount = false; books = []; points = {}; }
+    if (error.message === "login") {
+      hasAccount = false;
+      books = [];
+      points = {};
+      if (accountView && account.open) account.close();
+    }
     libraryError = error.message;
   } finally {
     if (read === libraryRead) { fetching = false; render(); }
@@ -792,6 +806,8 @@ async function refreshPoints(timelineId) {
 
 function update(data) {
   // Sign-in and sign-out apply to every phone on the shared shelf.
+  if (accountView && account.open && lastState &&
+      (data.signIn !== lastState.signIn || data.guest && !lastState.guest)) account.close();
   if (data.signIn && data.signIn !== lastState?.signIn) {
     // On first load, a guest status can predate our fresh loan request.
     if (data.guest) {

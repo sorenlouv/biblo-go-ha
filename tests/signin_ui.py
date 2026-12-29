@@ -22,6 +22,9 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
         if path == PANEL:
             parent = PARENT.replace('id:"owner"', 'id:"owner",is_admin:true') if admin else PARENT
             return route.fulfill(body=parent, content_type="text/html")
+        if path == "/remote/account":
+            assert signed and req.method == "GET"
+            return route.fulfill(json={"name":"Liv Søndergaard"})
         if path == "/remote/books":
             if signed:
                 return route.fulfill(json=dict(books=[],points={},speakers=DISPLAY,source=SOURCE))
@@ -99,6 +102,7 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
     frame.locator("#query").wait_for()
     frame.get_by_role("button", name="Mine lån").tap()
     frame.locator(".account").tap()
+    dialog.get_by_text("Du er logget ind som Liv Søndergaard.").wait_for()
     dialog.get_by_role("button", name="Log ud").tap()
     frame.get_by_text("Log ind på biblioteket").wait_for()
     assert actions == ["prepare","cancel","prepare","submit","prepare","submit","logout"]
@@ -206,12 +210,15 @@ def during_story(browser, playing, capture=None):
         route.fulfill(json=dict(state="signed-out", stopped=True, saveError=not playing))
 
     page.route("**/remote/login", logout)
+    page.route("**/remote/account", lambda route: route.fulfill(json={"name":"Anne-Lise d’Øster"}))
     frame.wait_for_function("!fetching && books.length === 1")
     account = frame.locator(".account")
     dialog = frame.locator("#account")
     account.tap()
     button = dialog.get_by_role("button", name="Log ud")
     button.wait_for()
+    dialog.locator("#branch strong").wait_for()
+    assert "Anne-Lise d’Øster. Når du logger ud, stopper afspilningen" in dialog.inner_text()
     assert not dialog.locator("input").first.is_visible()
     if capture:
         page.screenshot(path=capture)
@@ -229,6 +236,38 @@ def during_story(browser, playing, capture=None):
     assert page.evaluate("calls") == [["media_player", "media_stop", {"entity_id":MA}]]
     assert actions == [{"action":"logout"}]
     assert not errors and frame.url.endswith("/remote/")
+    page.close()
+
+
+def account_identity(browser, capture=None):
+    state = dict(loaded=False, playing=False, source=SOURCE, signIn=1)
+    page, frame, errors = start(browser, 320, {}, SOURCE, "dark", playback=state)
+    frame.wait_for_function("hasAccount && !fetching")
+    page.evaluate("hass.user.is_admin = true")
+    frame.evaluate("updateAddAccount()")
+    dialog = frame.locator("#account")
+    label = dialog.locator("#branch")
+    pending = []
+    page.route("**/remote/account", pending.append)
+    def open_account():
+        with page.expect_request("**/remote/account"):
+            frame.locator(".account").tap()
+        return pending.pop()
+    old = open_account()
+    dialog.get_by_role("button", name="Luk").tap()
+    frame.wait_for_function("!accountView")
+    current = open_account()
+    current.fulfill(json={"name":"Liv Søndergaard"})
+    label.locator("strong").wait_for()
+    old.fulfill(json={"name":"Tidligere bruger"})
+    assert label.inner_text() == "Du er logget ind som Liv Søndergaard."
+    assert dialog.evaluate("e => e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.clientHeight")
+    if capture:
+        dialog.screenshot(path=capture)
+    frame.evaluate("update", dict(state, signIn=2, guest=True))
+    frame.wait_for_function("!accountView && !account.open")
+    assert "Liv" not in label.text_content()
+    assert not errors and not page.evaluate("calls.length")
     page.close()
 
 
@@ -295,6 +334,7 @@ if __name__=="__main__":
         native_retries(browser)
         during_story(browser, True)
         during_story(browser, False)
+        account_identity(browser)
         refused_logout(browser)
         other_phone(browser)
         browser.close()

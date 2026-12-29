@@ -185,6 +185,7 @@ nav:has(#show-queue[aria-pressed=true]) {position:sticky;top:0;background:var(--
 #account {max-height:92dvh}
 #account h2 {margin-bottom:5px}
 #branch {overflow-wrap:anywhere;line-height:1.55}
+#branch strong {display:inline-block;vertical-align:top;max-width:calc(100% - .4em);color:var(--ink)}
 #signin {float:none;clear:both;margin:20px 0 0}
 #signin label {display:block;font-weight:650;font-size:14px;margin:14px 0 6px}
 #signin input {display:block;width:100%;height:48px;color:inherit;background:var(--paper);font:inherit;border:1px solid var(--line);border-radius:12px;padding:0 12px}

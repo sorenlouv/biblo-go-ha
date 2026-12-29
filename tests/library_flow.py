@@ -26,6 +26,7 @@ class LibraryTest(unittest.IsolatedAsyncioTestCase):
         self.player.locator.return_value.first.count = AsyncMock(return_value=0)
         self.player.locator.return_value.first.wait_for = AsyncMock()
         self.reader = Mock(close=AsyncMock())
+        self.reader.locator.return_value.evaluate_all = AsyncMock(return_value="Liv Søndergaard")
         self.remote = Mock(page=self.player, lock=asyncio.Lock(), status=AsyncMock(return_value=web.json_response({})))
         self.remote.context.pages = [self.player]
         self.remote.context.new_page = AsyncMock(return_value=self.reader)
@@ -42,6 +43,8 @@ class LibraryTest(unittest.IsolatedAsyncioTestCase):
             a, b = await asyncio.gather(*(self.shelf.books(Mock(query={})) for _ in range(2)))
             self.assertEqual(a.body, b.body)
             self.assertEqual(json.loads(a.body)["books"][0]["cover"], "")
+            self.assertEqual(self.shelf.account_name, "Liv Søndergaard")
+            self.assertNotIn("Liv", a.text)
             self.assertNotIn("loanId", a.text)
             self.assertNotIn("private", a.text)
             self.assertNotIn("edition", a.text)
@@ -81,6 +84,7 @@ class LibraryTest(unittest.IsolatedAsyncioTestCase):
                     release.set()
                     await earlier
                 self.assertFalse(self.shelf.cache)
+                self.assertIsNone(self.shelf.account_name)
                 self.assertFalse(self.shelf.guest_at)
                 with patch("loans.get_loans", return_value=LOANS.copy()) as latest:
                     response = await self.shelf.books(Mock(query={}))
@@ -105,6 +109,7 @@ class LibraryTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_list_immediate_then_expired_login_clears(self):
         self.shelf.cache = LOANS.copy()
+        self.shelf.account_name = "Liv"
         self.shelf.refresh_at = time.monotonic() - 181
         response = await self.shelf.books(Mock(query={}))
         self.assertTrue(json.loads(response.body)["refresh"])
@@ -113,6 +118,7 @@ class LibraryTest(unittest.IsolatedAsyncioTestCase):
             response = await self.shelf.books(Mock(query={"refresh": "1"}))
         self.assertEqual(json.loads(response.body), {"error":"login"})
         self.assertFalse(self.shelf.cache)
+        self.assertIsNone(self.shelf.account_name)
         self.reader.close.assert_awaited_once()
 
     async def test_start_requires_a_configured_speaker_and_explicit_intent(self):

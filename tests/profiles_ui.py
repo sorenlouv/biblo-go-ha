@@ -79,6 +79,8 @@ class ProfilesUI(unittest.TestCase):
             return route.fulfill(path=APP / (path or "index.html"))
         if path == "rooms" and not second:
             return route.fulfill(json={"rooms":self.rooms})
+        if path == "account":
+            return route.fulfill(json={"name":["Liv Test","Bo Test"][second]})
         if path == "books":
             return route.fulfill(json=dict(room, books=[self.loans[second]], points={}))
         if path == "status":
@@ -290,8 +292,15 @@ class ProfilesUI(unittest.TestCase):
         self.ui.locator(".account").tap()
         expect(self.ui.locator("#manage")).to_have_attribute("href", "profiles")
         expect(self.ui.locator("#listeners")).to_contain_text("Alma")
+        expect(self.ui.locator("#listeners")).not_to_contain_text("Liv Test")
+        self.ui.locator("#listeners button", has_text="Alma").tap()
+        expect(self.ui.locator("#branch strong")).to_have_text("Liv Test")
+        self.ui.locator("#account").get_by_role("button", name="Luk").tap()
+        self.ui.locator(".account").tap()
         self.ui.locator("#listeners button", has_text="Max").tap()
         expect(self.ui.locator("#account-title")).to_contain_text("Max")
+        expect(self.ui.locator("#branch")).to_contain_text("Du er logget ind som Bo Test.")
+        expect(self.ui.locator("#branch")).not_to_contain_text("Liv Test")
         self.ui.get_by_role("button", name="Log ud").tap()
         expect(self.ui.locator("#account")).not_to_be_visible()
         self.assertEqual(self.actions, [("/remote/second/login", {"action":"logout"})])
