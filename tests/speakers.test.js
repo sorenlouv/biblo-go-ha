@@ -541,20 +541,32 @@ test("Stop that lands while the stream is still appearing ends it once Cast iden
 
 const fresh = "b".repeat(32);
 const launching = {state:"idle", attributes:{app_name:"Music Assistant", app_id:"C35B0678"}};
+const closed = {state:"off", attributes:{}};
+const reports = (state, receiver) => hass => {
+  hass.states[id] = {...biblo(state), last_changed:"now"};
+  if (receiver) hass.states[castAudio] = receiver;
+};
 
 for (const [name, over, meanwhile, shows] of [
   ["a paused book", cast("paused")],
-  ["a paused book whose receiver app has closed", {state:"off", attributes:{}}, launching],
+  ["a paused book whose receiver app has closed", closed, launching],
   // Cast can drop the old session before either player reports the new one,
   ["a paused book whose old session ends first", cast("paused"), launching],
   // and can name the new one before MA's entity follows.
   ["a paused book that Cast replaces first", cast("paused"), null,
     hass => { hass.states[castAudio] = cast("playing", id, fresh); }],
-  ["a paused book that MA reports paused anew", {state:"off", attributes:{}}, launching,
-    hass => { hass.states[id] = {...biblo("paused"), last_changed:"now"}; }],
-  // MA's entity can change while Cast still shows the old paused stream.
-  ["a paused book that MA reports first", cast("paused"),
-    hass => { hass.states[id] = {...biblo("buffering"), last_changed:"now"}; }],
+  // MA's entity can change while Cast still shows the old paused stream,
+  ["a paused book that MA reports first", cast("paused"), reports("buffering")],
+  // shows it ended, with or without its address, or is only launching the app.
+  ["a paused book that MA reports as Cast ends the old stream", cast("paused"), reports("buffering", cast("idle"))],
+  ["a paused book that MA reports as the receiver app closes", cast("paused"), reports("buffering", closed)],
+  ["a paused book that MA reports paused anew", closed, reports("paused", launching)],
+  ["a paused book on an idle receiver that MA reports first", cast("idle"), reports("buffering", launching)],
+  // A paused session that Cast reports late is the old one.
+  ["a paused book whose paused session Cast reports late", launching, cast("paused")],
+  // The new stream can start to buffer while Cast still names the old address.
+  ["a paused book whose new stream buffers under the old address", cast("paused"), null,
+    hass => { hass.states[castAudio] = cast("buffering"); }],
   ["an idle speaker"],
 ]) test("Stop during a load over " + name + " waits for the new stream and ends it once", async () => {
   const {calls, speakers, hass, appear, finish} = await stopWhileConnecting({over});
@@ -576,6 +588,8 @@ for (const [name, over, meanwhile, shows] of [
 test("a load over a paused book that never shows gets the one Stop at the load timeout, if still wanted", () =>
   Promise.all([
     [() => {}, true],
+    // MA reported the load, but the receiver never played it.
+    [({hass}) => reports("buffering", cast("idle"))(hass), true],
     [({user}) => { user.action = 3; }],
     [({speakers}) => { speakers.id = mini; }],
     [({hass}) => {
