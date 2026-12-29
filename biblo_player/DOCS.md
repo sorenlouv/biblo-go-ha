@@ -24,8 +24,14 @@ til Bibliotekslogin bruger altid HTTPS.
 Firefox på Home Assistant beholder din session, når du lukker siden på telefonen.
 Biblioteket kan kræve nyt login efter en genstart eller opdatering.
 
-Vælg **Åbn GO! i browseren** under personikonet for at logge ud eller håndtere
-andre beskeder fra biblioteket. Vend tilbage med **Til boghylden**.
+Tryk på personikonet og vælg **Log ud**, også mens du lytter eller har sat
+bogen på pause. Menuen i sig selv ændrer ikke afspilningen. Når du logger
+ud, gemmer appen din plads, stopper afspilningen og rydder køen og sovetimeren
+for alle, der bruger boghylden. Hvis appen ikke kan gemme din plads,
+får du besked og bliver stadig logget ud.
+
+Vælg **Åbn GO! i browseren** under personikonet for at håndtere
+beskeder fra biblioteket. Vend tilbage med **Til boghylden**.
 Hvis du skal skrive i selve GO!-browseren, kræver det HTTPS.
 Åbning af browseren rydder køen. Det gør personikonet alene ikke.
 
@@ -71,8 +77,8 @@ En administrator kan oprette undermappen `login` som root med rettighederne
 `0700` inden start for at aktivere en lokal Unix-socket (`biblo.sock`, `0600`).
 Den er som standard slået fra og åbner ingen netværksport. Den tilbyder kun
 status, kontrol af login og en enkelt loginhandling til en lokal root-proces.
-Når du åbner GO! i browseren, sætter appen automatisk login på pause, så du
-kan logge ud eller skifte konto. Du kan bekræfte dit kontovalg på den
+Når du logger ud eller åbner GO! i browseren, sætter appen automatisk login
+på pause. Du kan bekræfte dit kontovalg på den
 betroede computer for at logge ind én gang. Hvis et automatisk login
 bliver afbrudt eller afvist, skal du selv logge ind på boghylden.
 Brug kun funktionen, hvis du har tillid til alle apps med root-adgang til mappen.

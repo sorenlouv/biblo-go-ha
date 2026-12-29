@@ -1,4 +1,4 @@
-"""One short-lived library sign-in in a hidden tab of the player's Firefox."""
+"""Library sign-in and explicit sign-out in the player's Firefox."""
 import asyncio
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from playwright.async_api import ElementHandle, Error as BrowserError, Page
 
 import loans
-from policy import HOME
+from policy import HOME, LINKS
 from shelf import player_state
 
 PROVIDER = "https://login.bib.dk"
@@ -72,6 +72,11 @@ class SignIn:
     def active(self):
         return self.pending is not None or self.lock.locked()
 
+    async def available(self, owner):
+        # Only the development helper needs an idle player. A person using
+        # the shelf can manage the shared account while a story is playing.
+        return owner.startswith("ingress:") or await self.idle()
+
     async def idle(self):
         shelf = self.shelf
         if len(self.remote.tabs) != 1 or self.remote.lock.locked():
@@ -104,12 +109,17 @@ class SignIn:
     async def account(self, *, fresh=False):
         if not fresh and self.shelf.guest_at and time.monotonic() - self.shelf.guest_at < 30:
             return "guest"
+        revision = self.shelf.library_revision
         try:
             # A cached shelf can outlive a session. Share an in-flight
             # profile read, but never claim access from cached loans alone.
             await self.shelf.library(force=fresh or bool(self.shelf.cache))
         except loans.LoanError as error:
             return "guest" if error.code == "login" else "unknown"
+        # A local profile check may still be closing its tab when someone
+        # signs out. Its old result must not re-enable automatic login.
+        if revision != self.shelf.library_revision:
+            return "unknown"
         # Also recognize a parent who completed a challenge in GO!.
         self.confirmed()
         return "signed-in"
@@ -127,7 +137,7 @@ class SignIn:
         async with self.lock:
             try:
                 async with asyncio.timeout(60):
-                    if not await self.idle():
+                    if not await self.available(owner):
                         return {"state":"busy"}
                     state = await self.account()
                     if state != "guest":
@@ -151,7 +161,7 @@ class SignIn:
             if urlsplit(page.url)._replace(query="", fragment="").geturl() != PROVIDER + "/login":
                 return {"state":"unknown"}
             branch = await form.evaluate(FORM)
-            if not branch or not await self.idle() or revision != self.shelf.library_revision:
+            if not branch or not await self.available(owner) or revision != self.shelf.library_revision:
                 return {"state":"unknown"}
             ticket = secrets.token_urlsafe(24)
             expiry = asyncio.get_running_loop().call_later(
@@ -187,7 +197,7 @@ class SignIn:
                     return "invalid"
                 async with asyncio.timeout(60):
                     if (asyncio.get_running_loop().time() >= attempt.expiry.when()
-                            or not await self.idle() or attempt.revision != self.shelf.library_revision
+                            or not await self.available(owner) or attempt.revision != self.shelf.library_revision
                             or await attempt.form.evaluate(FORM) != attempt.branch):
                         return "expired"
                     # A lost response might mean a rejected PIN or a challenge.
@@ -219,3 +229,58 @@ class SignIn:
             finally:
                 fields.clear()
                 await self.shelf.close_background(attempt.page)
+
+    async def logout(self, owner):
+        """Only an explicit shelf action can end the shared session."""
+        await self.dismiss_own_form(owner)
+        if self.active:
+            return {"state":"busy"}
+        async with self.lock:
+            self.remote.pause_local_login()
+            shelf = self.shelf
+            shelf.intervene()
+            shelf.clear_library()
+            if shelf.loading:
+                shelf.cancelled = True
+            result = {"state":"unknown"}
+            try:
+                async with asyncio.timeout(60), self.remote.lock:
+                    if not await shelf.checkpoint():
+                        result["saveError"] = True
+                    # Replace the player, including its history, before taking
+                    # GO!'s logout route through the library and back.
+                    previous = self.remote.tabs
+                    page = await shelf.background_page()
+                    shelf.hidden.remove(page)
+                    shelf.forget()
+                    for tab in previous:
+                        await tab.close()
+                    result["stopped"] = True
+                    if await self.logout_confirmed(page):
+                        result["state"] = "signed-out"
+            except (BrowserError, TimeoutError):
+                pass
+            finally:
+                # Discard any old profile read begun during the redirects.
+                shelf.clear_library()
+            if result["state"] == "signed-out":
+                shelf.guest_at = time.monotonic()
+                shelf.report("needs sign-in")
+            if result.get("stopped"):
+                # Other phones must recheck even after a lost redirect.
+                self.generation += 1
+            return result
+
+    @staticmethod
+    async def logout_confirmed(page):
+        response = await page.goto(HOME + "auth/logout", wait_until="domcontentloaded", timeout=25000)
+        if not response or not response.ok or not page.url.startswith(HOME):
+            return False
+        # The Login button alone can be temporary. GO! redirects guests
+        # away from the protected profile to the front page.
+        profile = await page.goto(LINKS["loans"], wait_until="domcontentloaded", timeout=15000)
+        if (not profile or not profile.ok or not profile.request.redirected_from
+                or page.url.split("?", 1)[0] != HOME):
+            return False
+        await page.locator(loans._GUEST).wait_for()
+        return page.url.split("?", 1)[0] == HOME and not await page.locator(loans._SIGNED_IN).count()

@@ -193,5 +193,6 @@ nav:has(#show-queue[aria-pressed=true]) {position:sticky;top:0;background:var(--
 #signin button {width:auto;font-size:15px}
 #reveal {position:absolute;top:2px;right:4px;padding-inline:12px}
 #privacy {font-size:13px;margin:14px 0 18px;line-height:1.45}
-#signin [type=submit],#retry-login {width:100%;background:var(--button);color:white;min-height:48px;border-radius:26px;margin-bottom:0}
+#signin [type=submit],#retry-login,#logout {width:100%;background:var(--button);color:white;min-height:48px;border-radius:26px;margin-bottom:0}
+#logout {margin-top:18px}
 #advanced {display:flex;margin:12px 0 -8px}

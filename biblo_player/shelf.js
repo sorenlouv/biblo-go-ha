@@ -4,6 +4,7 @@ const $ = selector => document.querySelector(selector);
 const speakers = new Speakers();
 const errors = {
   login: "Log ind i GO! for at se dine lån.",
+  busy: "Et andet login er i gang. Prøv igen om lidt.",
   search: "Søgningen mislykkedes. Prøv igen.",
   library: "Kunne ikke hente lån. Tjek GO! eller opdatér listen.",
   unmatched: "GO! viser lån, som ikke kunne genkendes. Prøv at opdatere listen.",
@@ -102,7 +103,8 @@ const loginButton = $("#signin [type=submit]");
 if (location.protocol === "http:") {
   $("#privacy").textContent += " Med HTTP sendes de ukrypteret til Home Assistant.";
 }
-let attempt;
+const logoutButton = $("#logout");
+let attempt, hasAccount = false, loggingOut = false;
 function hidePin(hidden) {
   pin.type = hidden ? "password" : "text";
   $("#reveal").textContent = hidden ? "Vis" : "Skjul";
@@ -128,15 +130,68 @@ function dismissLogin() {
 function loginMessage(message, retry = false) {
   clearLogin();
   signin.hidden = true;
+  logoutButton.hidden = true;
   $("#branch").textContent = message;
   $("#retry-login").hidden = !retry;
   $("#advanced").hidden = false;
 }
+function showAccount() {
+  loginMessage(lastState?.loaded || lastState?.loading || lastState?.queue?.length
+    ? "Du er logget ind. Når du logger ud, stopper afspilningen, og køen ryddes."
+    : "Du er logget ind.");
+  logoutButton.hidden = false;
+}
+function signedOut() {
+  // Supersede any loan list already on its way to this phone.
+  ++libraryRead;
+  fetching = hasAccount = false;
+  books = [];
+  points = {};
+  libraryError = "login";
+  if (account.open && !logoutButton.hidden) account.close();
+  render();
+}
+logoutButton.onclick = async () => {
+  if (loggingOut) return;
+  loggingOut = true;
+  const before = revision;
+  clearTimeout(poll);
+  loginMessage("Logger ud…");
+  $("#advanced").hidden = true;
+  const reply = await api("login", {action:"logout"}).catch(() => ({}));
+  loggingOut = false;
+  // Only release the speaker when the server actually closed the player.
+  if (reply.stopped && before === revision) {
+    const seq = ++revision;
+    command = null;
+    speakers.stop(() => seq === revision).catch(() => {});
+  }
+  const save = reply.saveError ? "Din plads i bogen blev ikke gemt." : "";
+  if (reply.state === "signed-out") {
+    signedOut();
+    account.close();
+    navigate("#laan");
+    if (save) notice(save);
+  } else {
+    const reason = reply.state === "busy" ? errors.busy :
+      reply.state ? "Kunne ikke bekræfte, at du er logget ud. Prøv igen." : errors.offline;
+    const message = save ? save + " " + reason : reason;
+    if (account.open) {
+      loginMessage(message);
+      logoutButton.hidden = false;
+    } else notice(message);
+  }
+  sync();
+};
 async function openLogin() {
+  if (loggingOut) {
+    if (!account.open) account.showModal();
+    return;
+  }
   const current = attempt = {};
   $("#notice").hidden = true;
   clearLogin();
-  $("#retry-login").hidden = $("#advanced").hidden = true;
+  logoutButton.hidden = $("#retry-login").hidden = $("#advanced").hidden = true;
   signin.hidden = false;
   loginButton.textContent = "Log ind";
   $("#branch").textContent = "Henter bibliotek…";
@@ -147,10 +202,10 @@ async function openLogin() {
     if (reply.state === "ready") current.ticket = reply.ticket;
     if (attempt !== current || !account.open) return cancelLogin(current);
     if (reply.state === "signed-in") {
-      loginMessage("Du er logget ind. Åbn GO! for at logge ud eller skifte konto.");
+      showAccount();
       if (libraryError) library();
     } else if (reply.state === "busy") {
-      loginMessage("Afspilleren eller et andet login er i brug. Prøv igen, når der er ledigt.", true);
+      loginMessage(errors.busy, true);
     } else if (current.ticket) {
       $("#branch").textContent = reply.library;
       loginButton.disabled = false;
@@ -162,7 +217,15 @@ async function openLogin() {
     if (attempt === current) loginMessage(errors.offline, true);
   }
 }
-$(".account").onclick = $("#retry-login").onclick = openLogin;
+$(".account").onclick = () => {
+  // A loaded loan can be visible before the list arrives on a second phone.
+  const loan = lastState?.book && !lastState.book.sample && !lastState.guest && libraryError !== "login";
+  if (loggingOut || !(hasAccount || loan)) return openLogin();
+  $("#notice").hidden = true;
+  showAccount();
+  account.showModal();
+};
+$("#retry-login").onclick = openLogin;
 $("#empty a").onclick = event => {
   if (libraryError === "login") { event.preventDefault(); openLogin(); }
 };
@@ -187,6 +250,7 @@ signin.onsubmit = async event => {
   $("#branch").textContent = "Logger ind…";
   const reply = await result.catch(() => ({}));
   if (reply.state === "signed-in") {
+    hasAccount = true;
     if (current === attempt) { account.close(); navigate("#laan"); }
     library(false, true);
   } else if (attempt === current) {
@@ -430,6 +494,7 @@ async function library(force = false, signedIn = false) {
     // Cover taps already have an output picker if the initial GO! browser
     // status read is still in flight.
     speakers.configure(data);
+    hasAccount = true;
     books = data.books;
     points = data.points;
     libraryError = "";
@@ -442,7 +507,9 @@ async function library(force = false, signedIn = false) {
     }
   } catch (error) {
     if (read !== libraryRead) return;
-    if (error.message === "login") { books = []; points = {}; }
+    // GO! showed loan cards even if the catalogue could not match them.
+    if (error.message === "unmatched") hasAccount = true;
+    if (error.message === "login") { hasAccount = false; books = []; points = {}; }
     libraryError = error.message;
   } finally {
     if (read === libraryRead) { fetching = false; render(); }
@@ -705,10 +772,13 @@ async function refreshPoints(timelineId) {
 }
 
 function update(data) {
-  // A second phone or the development host can finish signing in during a
-  // guest read. Supersede that read even if the dialog has just closed.
-  if (data.signIn && data.signIn !== lastState?.signIn && (fetching || libraryError))
-    library(false, true);
+  // Sign-in and sign-out apply to every phone on the shared shelf.
+  if (data.signIn && data.signIn !== lastState?.signIn) {
+    // On first load, a guest status can predate our fresh loan request.
+    if (data.guest) {
+      if (lastState) signedOut();
+    } else if (fetching || libraryError || lastState) library(false, true);
+  }
   const changed = !lastState || lastState.playing !== data.playing || lastState.loaded !== data.loaded ||
     lastState.finished !== data.finished || lastState.queueVersion !== data.queueVersion ||
     lastState.canQueue !== data.canQueue || lastState.queueError !== data.queueError ||

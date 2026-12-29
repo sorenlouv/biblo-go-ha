@@ -57,7 +57,7 @@ async def serve(login, reader, writer):
                 return
             action = await reader.readline()
             if action in (b"status\n", b"check\n"):
-                state = "idle" if not login.active and await login.idle() else "busy"
+                state = "idle" if await login.idle() and not login.active else "busy"
                 if action == b"check\n" and state == "idle":
                     state = await login.account(fresh=True)
                 await send(dict(state=state, build=build(), host=GO_HOST))

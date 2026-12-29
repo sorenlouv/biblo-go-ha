@@ -1,7 +1,8 @@
 """Mobile login exercise with all requests handled by local fixtures."""
+import time
 from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright
-from volume_ui import APP, DISPLAY, ORIGIN, PARENT, PANEL, SOURCE
+from volume_ui import APP, AUDIO, BOOK, DISPLAY, MA, ORIGIN, PARENT, PANEL, SOURCE, speakers, start
 
 
 def exercise(browser, width, theme, origin=ORIGIN, capture=None):
@@ -41,6 +42,10 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None):
                 assert data == dict(action="submit", ticket="fixture", user="test-id", pin="test-code")
                 signed = actions.count("submit") > 1
                 return route.fulfill(json=dict(state="signed-in" if signed else "unknown"))
+            if data == {"action":"logout"}:
+                assert signed
+                signed = False
+                return route.fulfill(json=dict(state="signed-out", stopped=True))
             assert data == dict(action="cancel", ticket="fixture")
             return route.fulfill(json=dict(state="cancelled"))
         if path in ["/remote/", "/remote/shelf.css", "/remote/shelf.js", "/remote/speakers.js",
@@ -83,7 +88,108 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None):
             assert pin.input_value()==user.input_value()==""
     dialog.wait_for(state="hidden")
     frame.get_by_text("Ingen lånte lydbøger").wait_for()
-    assert actions == ["prepare","cancel","prepare","submit","prepare","submit"]
+    frame.locator(".account").tap()
+    dialog.get_by_role("button", name="Log ud").tap()
+    frame.get_by_text("Log ind på biblioteket").wait_for()
+    assert actions == ["prepare","cancel","prepare","submit","prepare","submit","logout"]
+    assert not errors and not page.evaluate("calls.length")
+    page.close()
+
+
+def during_story(browser, playing, capture=None):
+    states = speakers()
+    if not playing:
+        states[AUDIO]["state"] = states[MA]["state"] = "paused"
+    state = dict(loaded=True, playing=playing, source=SOURCE, book=BOOK, position=120, duration=3600,
+                 signIn=1, queue=[dict(id="2", title="Anden bog")], queueVersion=1,
+                 timelineId="story", sleepUntil=time.time()+900)
+    page, frame, errors = start(browser, 320, states, SOURCE, "light" if playing else "dark", playback=state)
+    actions = []
+
+    def logout(route):
+        body = route.request.post_data_json
+        actions.append(body)
+        assert body == {"action":"logout"}
+        state.update(loaded=False, playing=False, book=None, queue=[], queueVersion=2,
+                     sleepUntil=None, guest=True, signIn=2, timelineId="out")
+        route.fulfill(json=dict(state="signed-out", stopped=True, saveError=not playing))
+
+    page.route("**/remote/login", logout)
+    frame.wait_for_function("!fetching && books.length === 1")
+    account = frame.locator(".account")
+    dialog = frame.locator("#account")
+    account.tap()
+    button = dialog.get_by_role("button", name="Log ud")
+    button.wait_for()
+    assert not dialog.locator("input").first.is_visible()
+    if capture:
+        page.screenshot(path=capture)
+    dialog.get_by_role("button", name="Luk").tap()
+    assert not actions and not page.evaluate("calls.length")
+    assert frame.evaluate("lastState.playing") == playing
+    assert frame.evaluate("lastState.queue.length === 1 && !!lastState.sleepUntil")
+    account.tap()
+    button.tap()
+    dialog.wait_for(state="hidden")
+    frame.get_by_text("Log ind på biblioteket").wait_for()
+    if not playing:
+        frame.locator("#notice").get_by_text("Din plads i bogen blev ikke gemt.").wait_for()
+    page.wait_for_function("calls.length")
+    assert page.evaluate("calls") == [["media_player", "media_stop", {"entity_id":MA}]]
+    assert actions == [{"action":"logout"}]
+    assert not errors and frame.url.endswith("/remote/")
+    page.close()
+
+
+def refused_logout(browser):
+    page, frame, errors = start(browser, 320, speakers(), SOURCE)
+    frame.wait_for_function("!fetching && hasAccount")
+    frame.locator(".account").tap()
+    replies = iter(["busy", "unknown", None])
+
+    def logout(route):
+        state = next(replies)
+        if state is None:
+            return route.abort()
+        return route.fulfill(json={"state":state})
+
+    page.route("**/remote/login", logout)
+    for reason in ("Et andet login er i gang", "Kunne ikke bekræfte", "Ingen forbindelse"):
+        frame.locator("#logout").tap()
+        frame.locator("#account").get_by_text(reason).wait_for()
+        assert frame.evaluate("hasAccount && lastState.playing")
+    assert not errors and not page.evaluate("calls.length")
+    page.close()
+
+
+def other_phone(browser):
+    state = dict(loaded=False, playing=False, source=SOURCE, signIn=1)
+    page, frame, errors = start(browser, 320, speakers(), SOURCE, "light", playback=state)
+    frame.wait_for_function("!fetching && books.length === 1")
+    late = []
+    page.route("**/remote/books?refresh=1", late.append)
+    with page.expect_request("**/remote/books?refresh=1"):
+        frame.evaluate("window.oldRead = library(true); void 0")
+    frame.locator(".account").tap()
+    frame.locator("#logout").wait_for()
+    state.update(guest=True, signIn=2)
+    frame.evaluate("update", state)
+    frame.locator("#account").wait_for(state="hidden")
+    frame.get_by_text("Log ind på biblioteket").wait_for()
+    late[0].fulfill(json=dict(books=[BOOK], points={}, speakers=DISPLAY, source=SOURCE))
+    frame.evaluate("oldRead")
+    assert frame.evaluate("!hasAccount && !books.length && !fetching")
+    # After a browser login the first status may still reflect the prior guest.
+    # A slow but successful loan read must win over that earlier observation.
+    page.route("**/remote/books", late.append)
+    page.reload()
+    frame = page.frame(name="shelf")
+    frame.wait_for_function("lastState?.guest")
+    late[1].fulfill(json=dict(books=[BOOK], points={}, speakers=DISPLAY, source=SOURCE))
+    frame.wait_for_function("hasAccount && books.length === 1 && !fetching")
+    state.update(guest=False)
+    frame.evaluate("update", state)
+    assert frame.evaluate("!libraryError && books.length === 1")
     assert not errors and not page.evaluate("calls.length")
     page.close()
 
@@ -94,6 +200,10 @@ if __name__=="__main__":
         exercise(browser,320,"light")
         exercise(browser,390,"dark")
         exercise(browser,320,"light","http://192.0.2.1:8123")
+        during_story(browser, True)
+        during_story(browser, False)
+        refused_logout(browser)
+        other_phone(browser)
         browser.close()
 
         browser = pw.firefox.launch()

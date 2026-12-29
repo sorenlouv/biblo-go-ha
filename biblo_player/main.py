@@ -129,7 +129,8 @@ class Remote:
                 player["startPosition"] = monitor.playout.first
         finished = self.shelf.at_end(player) if bound else shelf.finished(player)
         can_queue = bound and player["loaded"] and not finished and self.shelf.can_queue()
-        return web.json_response(dict(ready=ready, signIn=self.signin.generation, **player, finished=finished, canQueue=can_queue,
+        return web.json_response(dict(ready=ready, signIn=self.signin.generation, guest=bool(self.shelf.guest_at),
+                                      **player, finished=finished, canQueue=can_queue,
                                       **self.shelf.queue.status(),
                                       signal=active, source=SOURCE, speakers=DISPLAY,
                                       book=self.shelf.current if bound else None,
@@ -165,6 +166,8 @@ class Remote:
             raise web.HTTPForbidden()
         data = await self.input_data(request)
         owner = "ingress:" + request.headers["X-Remote-User-Name"]
+        if data == {"action":"logout"}:
+            return web.json_response(await self.signin.logout(owner))
         if data == {"action":"prepare"}:
             return web.json_response(await self.signin.prepare(owner))
         ticket = data.pop("ticket", None)

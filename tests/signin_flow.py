@@ -11,8 +11,11 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).parents[1] / "biblo_player"))
 from playwright.async_api import async_playwright
 from aiohttp import web
+from aiohttp.test_utils import TestServer
+from bookmarks import Bookmarks
 import loans
 from main import Remote
+from playback import BOOK, EDITION, NEST, OTHER, PLAYER, library
 from policy import HOME, LINKS
 from signin import SignIn, PROVIDER
 
@@ -45,6 +48,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.block = Path(profile.name) / "manual-login"
         self.logged = self.reject = False
         self.posts = 0
+        self.logouts = 0
         self.form = FORM
         self.remote = Remote(self.context, Mock())
         self.login = self.remote.signin = SignIn(self.remote, self.block)
@@ -172,15 +176,141 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.login.cancel(USER, ticket)
         self.assertEqual(await self.login.submit(USER, ticket, fixture_fields()), "expired")
         for field in ("loading", "prepared", "sleep_until", "save_error"):
-            ticket = await self.ready()
+            ticket = await self.ready("local")
             with patch.object(self.remote.shelf, field, True):
-                self.assertEqual(await self.login.submit(USER, ticket, fixture_fields()), "expired")
+                self.assertEqual(await self.login.submit("local", ticket, fixture_fields()), "expired")
                 self.assertEqual(await self.login.prepare("local"), {"state":"busy"})
         ticket = await self.ready()
         self.remote.shelf.clear_library()
         self.assertEqual(await self.login.submit(USER, ticket, fixture_fields()), "expired")
         self.assertEqual(self.posts, 0)
         self.assertEqual(self.context.pages, [self.page])
+
+    async def test_manual_login_works_during_a_preview(self):
+        shelf = self.remote.shelf
+        await self.page.set_content(PLAYER)
+        await self.page.evaluate("toggle.click()")
+        shelf.current = dict(BOOK, sample=True)
+        shelf.bound_page, shelf.bound_url = self.page, self.page.url
+        self.assertEqual(await self.login.prepare("local"), {"state":"busy"})
+        result = await self.call(action="prepare")
+        self.assertEqual(await self.call(action="submit", ticket=result["ticket"], **fixture_fields()),
+                         {"state":"signed-in"})
+        self.assertEqual(await self.page.evaluate("toggle.ariaLabel"), "Pause")
+        self.assertEqual(self.posts, 1)
+
+    async def logout(self):
+        # Use a loopback server for real HTTP redirects. Playwright's route
+        # interception only sees the first request in a redirect chain.
+        async def handle(request):
+            if request.path == "/auth/logout":
+                self.logouts += 1
+                if not self.reject:
+                    self.logged = False
+                raise web.HTTPFound("/")
+            if request.path == "/user/profile" and not self.logged:
+                raise web.HTTPFound("/")
+            return web.Response(text=PROFILE if self.logged else GUEST, content_type="text/html")
+
+        app = web.Application()
+        app.router.add_get("/{path:.*}", handle)
+        async with TestServer(app) as server:
+            home = str(server.make_url("/"))
+            await self.context.route(home + "**", lambda route: route.continue_())
+            with patch("signin.HOME", home), patch("signin.LINKS", {"loans":home + "user/profile"}):
+                return await self.call(action="logout")
+
+    async def logout_during_story(self, playing):
+        self.logged = True
+        shelf = self.remote.shelf
+        shelf.marks = Bookmarks(self.block.with_name("test.sqlite"))
+        await self.page.set_content(PLAYER)
+        await self.page.evaluate('slider.setAttribute("aria-valuenow", "175")')
+        if playing:
+            await self.page.evaluate("toggle.click()")
+        shelf.current = dict(BOOK, sample=False)
+        shelf.bound_page, shelf.bound_url, shelf.edition = self.page, self.page.url, EDITION
+        shelf.link.bind(NEST)
+        shelf.guest_at = 0
+        shelf.cache = library()
+        shelf.sleep_until = time.time() + 900
+        shelf.queue.edit("add", OTHER["id"], shelf.cache[OTHER["id"]])
+        self.assertEqual(await self.login.prepare("local"), {"state":"busy"})
+        with patch.object(loans, "get_loans", return_value=library()):
+            self.assertEqual(await self.call(action="prepare"), {"state":"signed-in"})
+        self.assertEqual(await self.page.evaluate("toggle.ariaLabel"), "Pause" if playing else "Afspil")
+        self.assertEqual(len(shelf.queue.items), 1)
+        self.assertIsNotNone(shelf.sleep_until)
+        self.assertFalse(self.block.exists())
+        self.assertEqual(await self.logout(), {"state":"signed-out", "stopped":True})
+        self.assertEqual(self.logouts, 1)
+        self.assertTrue(self.page.is_closed())
+        self.assertEqual(self.context.pages, self.remote.tabs)
+        self.assertEqual(len(self.remote.tabs), 1)
+        self.assertEqual(shelf.marks.load(BOOK["id"], EDITION)["position"], 175)
+        self.assertIsNone(shelf.current)
+        self.assertIsNone(shelf.link.player)
+        self.assertIsNone(shelf.sleep_until)
+        self.assertFalse(shelf.queue.items or shelf.cache)
+        self.assertEqual(self.login.generation, 1)
+        self.assertTrue(self.block.exists())
+        self.page = self.remote.page
+        await self.page.goto(HOME)
+        self.assertEqual(await SignIn(self.remote, self.block).prepare("local"), {"state":"account-paused"})
+        self.assertEqual(self.posts, 0)
+        await self.login.cancel(USER, await self.ready())
+
+    async def test_logout_while_playing(self):
+        await self.logout_during_story(True)
+
+    async def test_logout_while_paused(self):
+        await self.logout_during_story(False)
+
+    async def test_failed_bookmark_write_reports_the_error_but_still_signs_out(self):
+        shelf = self.remote.shelf
+        shelf.guest_at = 0
+        self.logged = True
+        await self.page.set_content(PLAYER)
+        await self.page.evaluate('slider.setAttribute("aria-valuenow", "175"); toggle.click()')
+        shelf.current = dict(BOOK, sample=False)
+        shelf.bound_page, shelf.bound_url, shelf.edition = self.page, self.page.url, EDITION
+        with patch.object(shelf.marks, "save", return_value=False) as save:
+            self.assertEqual(await self.logout(), {"state":"signed-out", "stopped":True, "saveError":True})
+            save.assert_called_once()
+        self.assertTrue(self.page.is_closed())
+        self.assertFalse(self.logged)
+
+    async def test_logout_during_loading_cancels_the_pending_start(self):
+        self.logged = True
+        shelf = self.remote.shelf
+        shelf.loading = True
+        self.assertEqual(await self.logout(), {"state":"signed-out", "stopped":True})
+        self.assertTrue(shelf.cancelled)
+        self.assertTrue(self.page.is_closed())
+
+    async def test_refused_logout_leaves_the_player_alone(self):
+        await self.page.set_content(PLAYER)
+        await self.page.evaluate("toggle.click()")
+        async with self.login.lock:
+            self.assertEqual(await self.call(action="logout"), {"state":"busy"})
+        self.assertEqual(await self.page.evaluate("toggle.ariaLabel"), "Pause")
+        self.assertEqual(self.login.generation, 0)
+        self.assertFalse(self.block.exists())
+
+    async def test_logout_needs_same_origin_and_a_confirmed_guest(self):
+        self.logged = self.reject = True
+        request = self.request({"action":"logout"})
+        request.headers["Origin"] = "https://other.invalid"
+        with self.assertRaises(web.HTTPForbidden):
+            await self.remote.ingress(request, self.remote.login)
+        self.assertEqual(self.logouts, 0)
+        self.assertFalse(self.block.exists())
+        self.assertEqual(await self.logout(), {"state":"unknown", "stopped":True})
+        self.assertTrue(self.logged)
+        self.assertEqual(self.logouts, 1)
+        self.assertTrue(self.block.exists())
+        self.assertEqual(self.login.generation, 1)
+        self.assertFalse(self.remote.shelf.guest_at)
 
     async def test_local_success_skips_repeat_and_rejected_attempt_survives_restart(self):
         self.reject = True
@@ -216,6 +346,20 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.login.active)
         self.assertEqual(self.context.pages, [self.page])
         self.assertEqual(self.posts, 0)
+
+    async def test_profile_read_ending_during_logout_cannot_reenable_login(self):
+        shelf = self.remote.shelf
+        close = shelf.close_background
+
+        async def sign_out(page):
+            self.remote.pause_local_login()
+            shelf.clear_library()
+            await close(page)
+
+        with patch.object(loans, "get_loans", return_value=library()), \
+                patch.object(shelf, "close_background", sign_out):
+            self.assertEqual(await self.login.account(fresh=True), "unknown")
+        self.assertTrue(self.block.exists())
 
     async def test_browser_signout_survives_restart_until_confirmed_login(self):
         request = self.request({})

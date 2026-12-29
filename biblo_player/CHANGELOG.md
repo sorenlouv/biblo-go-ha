@@ -1,4 +1,5 @@
-## 1.4.4
+## 1.4.5
 
-- Du kan nu logge ind direkte på boghylden, også når du åbner Home Assistant via HTTP.
-- Med HTTP sendes dit bruger-id og din pinkode ukrypteret til Home Assistant. Brug HTTPS for at kryptere forbindelsen.
+- Tryk på personikonet og vælg **Log ud**, også mens en bog spiller eller er sat på pause.
+- Du kan åbne og lukke menuen uden at afbryde bogen. Når du logger ud, gemmer appen din plads, stopper afspilningen og rydder køen og sovetimeren.
+- Du får besked, hvis appen ikke kan gemme din plads.

@@ -1235,4 +1235,5 @@ class Shelf:
             try:
                 await self.record(self.bound_page, force=True)
             except BrowserError:
-                pass
+                return False
+        return not self.save_error
