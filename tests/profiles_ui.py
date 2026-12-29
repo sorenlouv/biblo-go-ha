@@ -423,6 +423,20 @@ class ProfilesUI(unittest.TestCase):
                     expect(self.ui.locator("#output")).to_contain_text("Nest Audio")
                     expect(self.ui.locator("#playback")).to_have_text("Afspiller")
 
+    def test_a_pause_on_the_old_speaker_during_the_move_wins(self):
+        self.idle(1)
+        held = []
+        self.page.route("**/play", held.append, times=1)
+        self.choose("Nest Mini")
+        expect(self.ui.locator("#playback")).to_have_text("Skifter højttaler…")
+        self.page.evaluate("ids => ids.forEach(id => hass.states[id].state = 'paused')", [MA, AUDIO])
+        self.serve(held[0])
+        expect(self.ui.locator("#notice")).to_contain_text("har ændret sig")
+        expect(self.ui.locator("#output")).to_contain_text("Nest Mini")
+        expect(self.ui.locator("#toggle[aria-label=Afspil]")).to_be_enabled()
+        self.assertEqual(self.commands(), [("release", MA)])
+        self.assertEqual(self.page.evaluate("calls"), [["media_player", "media_stop", dict(entity_id=MA)]])
+
     def test_an_unavailable_speaker_never_interrupts_the_book(self):
         for entity in (ROOM, MINI):
             before = self.page.evaluate("id => hass.states[id].state", entity)

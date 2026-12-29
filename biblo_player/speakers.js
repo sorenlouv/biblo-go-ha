@@ -207,14 +207,22 @@ class Speakers {
   }
 
   // End this shelf's stream here, so that another speaker can take the book.
+  // Tell whether someone paused the old speaker by hand before it stopped.
   async leave(next) {
-    if (this.connected) await this.stop();
+    const {cast} = this.outputs.get(this.id);
+    let paused = false;
+    this.sent = null;
+    if (this.connected) await this.stop(() => {
+      paused = [this.id, cast].some(entity => this.hass?.states?.[entity]?.state === "paused");
+      return true;
+    });
     const until = Date.now() + 5000;
     while (this.conflict(next) === "other") {
       if (Date.now() >= until) throw new Error("other");
       await new Promise(resolve => setTimeout(resolve, 120));
     }
     this.id = next;
+    return paused;
   }
 
   async connect(prepare, current = () => true, agreed) {

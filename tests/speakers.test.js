@@ -112,10 +112,27 @@ test("leaving a speaker stops only this stream and waits for both its players", 
     hass.states[id].state = "idle";
     setTimeout(() => hass.states[castAudio].state = "off", 200);
   };
-  await speakers.leave(mini);
+  assert.equal(await speakers.leave(mini), false);
   assert.equal(hass.states[castAudio].state, "off");
   assert.equal(speakers.id, mini);
   assert.equal(JSON.stringify(calls), JSON.stringify([["media_player", "media_stop", {entity_id:id}]]));
+});
+test("a pause by hand before the old speaker stops is noticed, even during its identity check", async () => {
+  for (const entity of [id, castAudio]) {
+    const {speakers, hass} = mount();
+    hass.states[id] = biblo("playing");
+    hass.states[castAudio] = cast("playing");
+    hass.states[mini] = {state:"idle", attributes:{}};
+    hass.states[castMini] = {state:"idle", attributes:{}};
+    const verify = speakers.verifyIdentity;
+    speakers.verifyIdentity = async function() {
+      await verify.call(this);
+      hass.states[entity].state = "paused";
+    };
+    hass.callService = async () => {hass.states[id].state = hass.states[castAudio].state = "idle";};
+    assert.equal(await speakers.leave(mini), true);
+    assert.equal(speakers.id, mini);
+  }
 });
 test("a speaker that will not let go keeps the choice where the book is", async () => {
   let now = 0;

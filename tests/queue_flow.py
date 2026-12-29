@@ -15,7 +15,7 @@ import loans
 import main
 from bookmarks import Bookmarks
 from loans import edition_url
-from shelf import player_state
+from shelf import player_state, press_pause
 
 THIRD = dict(BOOK, id="work-of:870970-basis:1005", title="Tredje", edition="870970-basis:1006")
 
@@ -281,6 +281,45 @@ class QueueFlow(StartupFixture):
                 self.assertIsNone(self.s.handoff)
                 await self.s.check_timer()
                 self.assertFalse(await self.playing())
+
+    async def test_a_tap_behind_a_move_in_line_stops_it_from_playing_on(self):
+        await self.edit()
+        async with self.remote.lock:
+            moving = asyncio.create_task(self.release())
+            await asyncio.sleep(.2)
+            tap = asyncio.create_task(self.event("playing", "paused"))
+            await asyncio.sleep(.05)
+        state = await moving
+        await tap
+        self.assertEqual(await self.follow(state), {"error": "changed"})
+        self.assertFalse(await self.playing())
+        self.assertEqual([x["id"] for x in self.s.queue.items], [OTHER["id"]])
+        # The same while the move is pausing GO!.
+        await self.start()
+        taps = []
+
+        async def pausing(page):
+            taps.append(asyncio.create_task(self.event("playing", "paused")))
+            await asyncio.sleep(.05)
+            await press_pause(page)
+        with patch("shelf.press_pause", pausing):
+            state = await self.release()
+        await asyncio.gather(*taps)
+        self.assertEqual(await self.follow(state), {"error": "changed"})
+        self.assertFalse(await self.playing())
+
+    async def test_a_move_may_end_a_recovery_that_has_not_paused_yet(self):
+        async with self.remote.lock:
+            self.s.rescue.hold()
+            moving = asyncio.create_task(self.release())
+            await asyncio.sleep(.2)
+        state = await moving
+        self.assertFalse(await self.playing())
+        reply = await self.follow(state)
+        result = await self.s.play(dict(action="resume", output=MINI, ticket=reply["ticket"]))
+        self.assertEqual(result.status, 200)
+        self.assertTrue(await self.playing())
+        self.assertEqual((self.s.link.player, self.s.sleep_until), (MINI, self.deadline))
 
     async def test_a_move_is_refused_while_the_player_cannot_be_read(self):
         key = self.s.rescue.key

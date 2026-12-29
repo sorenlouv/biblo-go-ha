@@ -1058,17 +1058,22 @@ class Shelf:
                     if action == "release":
                         # A Stop or tap ahead of this move in line has now taken effect.
                         playing = (await player_state(page))["playing"]
-                        if playing != data["playing"] or playing and (self.cleanup_pause or self.need_pause):
+                        # Ending a held recovery asks for the pause this move makes anyway.
+                        if playing != data["playing"] or playing and (
+                                self.cleanup_pause and not held or self.need_pause):
                             return fail("changed")
                     if action == "stop":
                         self.queue.clear()
+                        self.link.bind(None)
                         self.sleep_until = None
                     if action != "pause":
-                        # Before the old speaker reports away, which would clear the queue.
-                        self.link.bind(None)
                         # The timer tick retries if GO! fails to pause a book nobody can hear.
                         self.cleanup_pause = True
                     await self.pause(page)
+                    if action == "release":
+                        # Before the old speaker reports away, which would clear the queue.
+                        # A tap there still counts until now. See speaker_event.
+                        self.link.bind(None)
                     if (action == "release" and self.mark_key() and self.last_point
                             and not (self.completed or self.restore_error or self.save_error)):
                         # The next speaker never got the last seconds buffered on this one.
@@ -1139,6 +1144,9 @@ class Shelf:
         async with self.remote.lock:
             held = self.link.held
             event = self.link.accept(message)
+            if message["state"] == "paused" and not self.link.player:
+                # Paused by hand just before the book let go. It must not play on elsewhere.
+                self.handoff = None
             if not event or not self.current or self.restore_error:
                 return
             page = self.bound_page

@@ -637,7 +637,7 @@ async function selectOutput(id, after, linked) {
   const moving = active && active !== id;
   // A playing book follows the choice. A paused one waits there for Play.
   const follow = moving && !after && lastState?.playing && !lastState.finished;
-  let agreed;
+  let agreed, moved;
   if (moving) {
     try {
       // Leave the book alone until the new speaker can take it.
@@ -648,8 +648,9 @@ async function selectOutput(id, after, linked) {
       return report(error);
     }
     speakers.id = active;
-    if (!await run("release", null, {timelineId:lastState?.timelineId, sleepUntil:lastState?.sleepUntil,
-      playing:!!lastState?.playing}, {next:id})) return;
+    moved = await run("release", null, {timelineId:lastState?.timelineId, sleepUntil:lastState?.sleepUntil,
+      playing:!!lastState?.playing}, {next:id});
+    if (!moved) return;
   }
   speakers.id = id;
   if (speakers.listener) {
@@ -658,7 +659,7 @@ async function selectOutput(id, after, linked) {
   showPlayer();
   after?.();
   if (!follow) return;
-  if (lastState.handoff) run("resume", null, {}, {handoff:lastState.handoff, agreed});
+  if (lastState.handoff && !moved.paused) run("resume", null, {}, {handoff:lastState.handoff, agreed});
   else notice(errors.changed);
 }
 
@@ -981,7 +982,7 @@ async function run(action, book, options = {}, {next, handoff, agreed} = {}) {
     if (seq !== revision) return;
     update(result);
     if (action === "pause") await speakers.pause();
-    if (action === "release") await speakers.leave(next);
+    if (action === "release") return {paused:await speakers.leave(next)};
     if (action === "timer") notice(options.minutes ? "Sovetimer · " + options.minutes + " minutter" : "Sovetimer slået fra");
     return true;
   } catch (error) {
