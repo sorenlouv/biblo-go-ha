@@ -116,6 +116,7 @@ class ProfilesUI(unittest.TestCase):
         expect(self.ui.locator("#now strong")).to_have_text("Vitello")
         expect(self.ui.locator("#cards")).not_to_contain_text("Villads")
         expect(self.ui.locator("#timer small")).to_have_text("15 min")
+        self.ui.get_by_role("button", name="Lydstyrke · Nest Mini").tap()
         self.assertFalse(self.page.evaluate("calls.length"))
         self.assertFalse(self.actions)
         self.ui.get_by_role("button", name="Skru op").tap()
@@ -124,8 +125,20 @@ class ProfilesUI(unittest.TestCase):
         self.picker()
         self.ui.locator("#outputs .select-room", has_text="Nest Audio").tap()
         expect(self.ui.locator("#mine")).to_have_text("Almas lån")
+        expect(self.ui.get_by_role("button", name="Lydstyrke · Nest Audio")).to_be_visible()
+        expect(self.ui.locator("#level")).to_be_hidden()
         expect(self.ui.locator("#timer small")).to_have_text("")
         self.assertEqual(self.page.evaluate("calls.length"), 1)
+
+    def test_jump_only_moves_the_selected_story(self):
+        self.picker()
+        self.ui.locator("#outputs .select-room", has_text="Nest Mini").tap()
+        expect(self.ui.locator("#now strong")).to_have_text("Vitello")
+        with self.page.expect_response("**/second/play"):
+            self.ui.get_by_role("button", name="15 sekunder frem").tap()
+        self.assertEqual(self.actions, [("/remote/second/play", dict(
+            action="seek", sample=False, timelineId="track1", output=ROOM, position=105))])
+        self.assertFalse(self.page.evaluate("calls.length"))
 
     def test_start_a_second_story_without_replacing_the_first(self):
         self.rooms[1].update(book=None, output=None, timelineId=None, sleepUntil=None)

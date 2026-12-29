@@ -331,6 +331,8 @@ def drag_edges(browser):
 
     # With less than two rows visible the two scroll zones must stay separate.
     page.set_viewport_size(dict(width=667, height=300))
+    # Measure after the volume slider has moved back into the player.
+    frame.locator("#level").wait_for()
     row.evaluate("el => {el.style.height='';scrollBy(0,el.getBoundingClientRect().top - 45)}")
     x, y = center(grips.nth(7))
     top = frame.locator("nav").bounding_box()["height"]
@@ -346,6 +348,7 @@ def drag_edges(browser):
     cancel()
 
     page.set_viewport_size(dict(width=390, height=700))
+    frame.locator("#sound").wait_for()
     frame.evaluate("scrollTo(0, 0)")
     frame.evaluate("command={action:'pause'};showPlayer()")
     assert grips.first.is_disabled()
