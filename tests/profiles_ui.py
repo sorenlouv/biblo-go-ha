@@ -28,14 +28,15 @@ class ProfilesUI(unittest.TestCase):
         b[AUDIO]["attributes"].update(media_title="Vitello - Biblo GO!", media_album_name="Biblo GO! 2")
         states = {**a, ROOM:b[MA], MINI:b[AUDIO], "timer.example":dict(state="idle")}
         registry = {}
+        outputs = [dict(pair, label=name) for pair, name in zip(OPTIONS["speakers"], ("Nest Audio", "Nest Mini"))]
         for i, pair in enumerate(OPTIONS["speakers"]):
             states[pair["cast"]]["attributes"]["supported_features"] = 16389
             for key, platform, uid in (("player","music_assistant","ma_id"), ("cast","cast","cast_uuid")):
                 entity = pair[key]
                 registry[entity] = dict(entity_id=entity, platform=platform, unique_id=pair[uid])
             book = dict(BOOK, id=str(i+1), title=["Villads i Valby","Vitello"][i])
-            display = dict(origin=OPTIONS["ma_origin"], outputs=[dict(pair, label=["Nest Audio","Nest Mini"][i])],
-                           listener=["Alma","Max"][i], second=bool(i))
+            display = dict(origin=OPTIONS["ma_origin"], outputs=outputs,
+                           listeners=["Alma","Max"], second=bool(i))
             self.rooms.append(dict(source=[SOURCE,SECOND][i], speakers=display, output=pair["player"],
                                    held=False, loading=False, playout="ready", book=book, timelineId="track"+str(i),
                                    sleepUntil=time.time()+900 if i else None))
@@ -45,8 +46,14 @@ class ProfilesUI(unittest.TestCase):
             hass.states = {json.dumps(states)};
             hass.callService = async (...args) => {{
               calls.push(args);
-              if (args[1] === 'play_media' && args[2].entity_id === '{ROOM}') {{
-                hass.states['{ROOM}'].state = hass.states['{MINI}'].state = "playing";
+              if (args[1] === 'play_media') {{
+                const {{entity_id, media_content_id}} = args[2];
+                const player = hass.states[entity_id];
+                const cast = hass.states[entity_id === '{ROOM}' ? '{MINI}' : '{AUDIO}'];
+                const source = media_content_id === '{SECOND}' ? 'Biblo GO! 2' : 'Biblo GO!';
+                Object.assign(player.attributes, {{source, media_content_id}});
+                Object.assign(cast.attributes, {{media_title:source, media_album_name:source}});
+                player.state = cast.state = 'playing';
               }} else if (args[1].startsWith('media_')) {{
                 const cast = args[2].entity_id;
                 const player = cast === '{MINI}' ? '{ROOM}' : '{MA}';
@@ -62,7 +69,7 @@ class ProfilesUI(unittest.TestCase):
         self.page.route("**/*", self.serve)
         self.page.goto(ORIGIN + PANEL)
         self.ui = self.page.frame_locator("iframe")
-        expect(self.ui.locator("#mine")).to_have_text("Almas lån")
+        expect(self.ui.locator("#profiles [aria-pressed=true]")).to_have_text("Alma")
         expect(self.ui.locator("#now strong")).to_have_text("Villads i Valby")
 
     def serve(self, route):
@@ -87,14 +94,16 @@ class ProfilesUI(unittest.TestCase):
             return route.fulfill(json=dict(room, loaded=bool(room["book"]), playing=bool(room["book"]) and not room["held"],
                                            position=95, duration=3600, listenPosition=90, queue=[]))
         if path == "speaker":
-            pair = OPTIONS["speakers"][second]
-            return route.fulfill(json={"matched":route.request.post_data_json ==
-                {k:pair[k] for k in ("player", "cast", "ma_id", "cast_uuid")}})
+            return route.fulfill(json={"matched":any(route.request.post_data_json ==
+                {k:pair[k] for k in ("player", "cast", "ma_id", "cast_uuid")} for pair in OPTIONS["speakers"])})
         self.actions.append((url.path, route.request.post_data_json))
         if path == "play":
             if route.request.post_data_json["action"] == "prepare":
                 return route.fulfill(json={"ticket":"prepared"})
-            room.update(book=self.loans[second], output=ROOM, timelineId="new")
+            output = route.request.post_data_json["output"]
+            if self.rooms[not second]["output"] == output:
+                self.rooms[not second].update(output=None, held=True)
+            room.update(book=self.loans[second], output=output, timelineId="new", held=False)
             return route.fulfill(json=dict(room, loaded=True, playing=True, queue=[]))
         if path == "login":
             return route.fulfill(json={"state":"signed-out"})
@@ -107,12 +116,16 @@ class ProfilesUI(unittest.TestCase):
         self.ui.locator("#output").tap()
         expect(self.ui.locator("#outputs .select-room")).to_have_count(2)
 
+    def profile(self, name):
+        self.ui.locator("#profiles button", has_text=name).tap()
+        expect(self.ui.locator("#profiles [aria-pressed=true]")).to_have_text(name)
+
     def test_select_does_not_move_or_stop_a_book(self):
         expect(self.ui.locator("#output")).to_contain_text("Nest Audio")
         self.picker()
         expect(self.ui.locator("#outputs")).to_contain_text("Vitello")
-        self.ui.locator("#outputs .select-room", has_text="Nest Mini").tap()
-        expect(self.ui.locator("#mine")).to_have_text("Max’ lån")
+        self.ui.locator("#picker").get_by_role("button", name="Luk").tap()
+        self.profile("Max")
         expect(self.ui.locator("#now strong")).to_have_text("Vitello")
         expect(self.ui.locator("#cards")).not_to_contain_text("Villads")
         expect(self.ui.locator("#timer small")).to_have_text("15 min")
@@ -122,17 +135,14 @@ class ProfilesUI(unittest.TestCase):
         self.ui.get_by_role("button", name="Skru op").tap()
         self.page.wait_for_function("calls.length === 1")
         self.assertEqual(self.page.evaluate("calls[0][2].entity_id"), MINI)
-        self.picker()
-        self.ui.locator("#outputs .select-room", has_text="Nest Audio").tap()
-        expect(self.ui.locator("#mine")).to_have_text("Almas lån")
+        self.profile("Alma")
         expect(self.ui.get_by_role("button", name="Lydstyrke · Nest Audio")).to_be_visible()
         expect(self.ui.locator("#level")).to_be_hidden()
         expect(self.ui.locator("#timer small")).to_have_text("")
         self.assertEqual(self.page.evaluate("calls.length"), 1)
 
     def test_jump_only_moves_the_selected_story(self):
-        self.picker()
-        self.ui.locator("#outputs .select-room", has_text="Nest Mini").tap()
+        self.profile("Max")
         expect(self.ui.locator("#now strong")).to_have_text("Vitello")
         with self.page.expect_response("**/second/play"):
             self.ui.get_by_role("button", name="15 sekunder frem").tap()
@@ -141,13 +151,14 @@ class ProfilesUI(unittest.TestCase):
         self.assertFalse(self.page.evaluate("calls.length"))
 
     def test_start_a_second_story_without_replacing_the_first(self):
-        self.rooms[1].update(book=None, output=None, timelineId=None, sleepUntil=None)
-        self.page.evaluate("ids => ids.forEach(id => hass.states[id].state = 'idle')", [ROOM, MINI])
+        self.idle(1)
+        self.profile("Max")
         self.picker()
         choice = self.ui.locator("#outputs .select-room", has_text="Nest Mini")
-        expect(choice).to_contain_text("Max · Ledig")
+        expect(choice).to_contain_text("Ledig")
+        expect(choice).not_to_contain_text("Max")
         choice.tap()
-        expect(self.ui.locator("#mine")).to_have_text("Max’ lån")
+        expect(self.ui.locator("#profiles [aria-pressed=true]")).to_have_text("Max")
         self.ui.locator(".listen", has_text="Vitello").tap()
         expect(self.ui.locator("#toggle[aria-label=Pause]")).to_be_enabled()
         self.assertEqual(self.page.evaluate("calls"), [["media_player", "play_media",
@@ -209,30 +220,87 @@ class ProfilesUI(unittest.TestCase):
         expect(self.ui.get_by_role("button", name="Afspil · Nest Mini")).to_have_count(0)
         self.assertFalse(self.page.evaluate("calls.length"))
 
-    def test_return_to_a_specific_idle_speaker_on_a_shared_shelf(self):
-        self.picker()
-        self.ui.locator("#outputs .select-room", has_text="Nest Mini").tap()
-        expect(self.ui.locator("#mine")).to_have_text("Max’ lån")
-        first = self.rooms[0]
-        first.update(book=None, output=None, timelineId=None)
-        first["speakers"]["outputs"].append(dict(label="Stue", player="media_player.third", cast="media_player.cast_c"))
-        self.page.evaluate("""ids => ids.forEach(id => hass.states[id] = {state:'idle',attributes:{}})""",
-                           [MA, AUDIO, "media_player.third", "media_player.cast_c"])
-        self.ui.locator("#output").tap()
-        expect(self.ui.locator("#outputs .select-room")).to_have_count(3)
-        self.ui.locator("#outputs .select-room", has_text="Stue").tap()
-        expect(self.ui.locator("#mine")).to_have_text("Almas lån")
-        expect(self.ui.locator("#output")).to_contain_text("Stue")
-        self.ui.locator("#output").tap()
-        self.ui.locator("#outputs .select-room", has_text="Nest Audio").tap()
-        expect(self.ui.locator("#output")).to_contain_text("Nest Audio")
+    def idle(self, index):
+        self.rooms[index].update(book=None, output=None, timelineId=None, sleepUntil=None)
+        self.page.evaluate("ids => ids.forEach(id => hass.states[id].state = 'idle')",
+                           [ROOM, MINI] if index else [MA, AUDIO])
+
+    def test_one_speaker_is_selected_for_both_profiles(self):
+        for i, room in enumerate(self.rooms):
+            self.idle(i)
+            room["speakers"]["outputs"] = room["speakers"]["outputs"][1:]
+        for name in ("Max", "Alma"):
+            self.profile(name)
+            expect(self.ui.locator("#output")).to_contain_text("Nest Mini")
+            self.ui.locator("#output").tap()
+            expect(self.ui.locator("#outputs .select-room")).to_have_count(1)
+            self.ui.locator("#picker").get_by_role("button", name="Luk").tap()
         self.assertFalse(self.page.evaluate("calls.length"))
         self.assertFalse(self.actions)
 
+    def test_speaker_choice_is_shared_and_never_switches_profile(self):
+        self.idle(0)
+        self.idle(1)
+        self.profile("Max")
+        self.picker()
+        self.ui.locator("#outputs .select-room", has_text="Nest Mini").tap()
+        expect(self.ui.locator("#output")).to_contain_text("Nest Mini")
+        self.profile("Alma")
+        expect(self.ui.locator("#output")).to_contain_text("Nest Mini")
+        self.picker()
+        self.ui.locator("#outputs .select-room", has_text="Nest Audio").tap()
+        expect(self.ui.locator("#output")).to_contain_text("Nest Audio")
+        expect(self.ui.locator("#cards")).to_contain_text("Villads")
+        self.profile("Max")
+        expect(self.ui.locator("#output")).to_contain_text("Nest Audio")
+        expect(self.ui.locator("#cards")).to_contain_text("Vitello")
+        self.assertFalse(self.page.evaluate("calls.length"))
+        self.assertFalse(self.actions)
+
+    def test_both_profiles_can_take_turns_on_the_same_mini(self):
+        self.idle(0)
+        self.idle(1)
+        self.profile("Max")
+        self.profile("Alma")
+        self.ui.locator(".listen", has_text="Villads").tap()
+        expect(self.ui.locator("#picker h2")).to_have_text("Afspil på")
+        self.ui.locator("#outputs .select-room", has_text="Nest Mini").tap()
+        expect(self.ui.locator("#toggle[aria-label=Pause]")).to_be_enabled()
+        self.profile("Max")
+        expect(self.ui.locator("#output")).to_contain_text("Nest Mini")
+        expect(self.ui.locator("#level")).to_be_disabled()
+        self.picker()
+        expect(self.ui.locator("#outputs .select-room", has_text="Nest Mini")).to_contain_text("Alma · Afspiller")
+        self.ui.locator("#outputs .select-room", has_text="Nest Mini").tap()
+        self.assertEqual(self.page.evaluate("calls.length"), 1)
+        self.page.once("dialog", lambda d: d.dismiss())
+        self.ui.locator(".listen", has_text="Vitello").tap()
+        expect(self.ui.locator("#output")).to_be_enabled()
+        self.assertEqual(len(self.actions), 2)
+        self.assertEqual(self.page.evaluate("calls.length"), 1)
+        self.page.once("dialog", lambda d: d.accept())
+        self.ui.locator(".listen", has_text="Vitello").tap()
+        expect(self.ui.locator("#toggle[aria-label=Pause]")).to_be_enabled()
+        self.assertEqual(self.page.evaluate("calls"), [["media_player", "play_media",
+            dict(entity_id=ROOM, media_content_type="music", media_content_id=source)]
+            for source in (SOURCE, SECOND)])
+        self.assertEqual([(path, data["action"], data["output"]) for path, data in self.actions], [
+            (prefix + "play", action, ROOM) for prefix in ("/remote/", "/remote/second/")
+            for action in ("prepare", "loan")])
+
+    def test_second_listener_can_play_on_the_other_speaker(self):
+        self.idle(0)
+        self.idle(1)
+        self.profile("Max")
+        self.picker()
+        self.ui.locator("#outputs .select-room", has_text="Nest Audio").tap()
+        self.ui.locator(".listen", has_text="Vitello").tap()
+        expect(self.ui.locator("#toggle[aria-label=Pause]")).to_be_enabled()
+        self.assertEqual(self.page.evaluate("calls"), [["media_player", "play_media",
+            dict(entity_id=MA, media_content_type="music", media_content_id=SECOND)]])
+
     def test_signing_in_a_second_listener_does_not_touch_the_first(self):
-        room = self.rooms[1]
-        room.update(book=None, output=None, timelineId=None, sleepUntil=None)
-        self.page.evaluate("ids => ids.forEach(id => hass.states[id].state = 'idle')", [ROOM, MINI])
+        self.idle(1)
         steps = []
 
         def login(route):
@@ -253,8 +321,7 @@ class ProfilesUI(unittest.TestCase):
         self.ui.locator("#signin [type=submit]").tap()
         expect(self.ui.locator("#cards")).to_contain_text("Vitello")
         expect(self.ui.locator("#pin")).to_have_value("")
-        self.picker()
-        self.ui.locator("#outputs .select-room", has_text="Nest Audio").tap()
+        self.profile("Alma")
         expect(self.ui.locator("#now strong")).to_have_text("Villads i Valby")
         self.assertEqual(steps, ["prepare", "submit"])
         self.assertFalse(self.actions)
@@ -268,20 +335,18 @@ class ProfilesUI(unittest.TestCase):
         self.ui.locator(".account").tap()
         with self.page.expect_request("**/second/books"):
             self.ui.locator("#listeners button", has_text="Max").tap()
-        expect(self.ui.locator("#mine")).to_have_text("Max’ lån")
+        expect(self.ui.locator("#profiles [aria-pressed=true]")).to_have_text("Max")
         expect(self.ui.locator("#account")).not_to_be_visible()
         delayed[0].fulfill(json=dict(room, books=[], points={}))
         expect(self.ui.locator("#logout")).to_be_visible()
         self.assertFalse(self.actions)
 
     def test_disabled_second_shelf_returns_to_first(self):
-        self.picker()
-        self.ui.locator("#outputs .select-room", has_text="Nest Mini").tap()
-        expect(self.ui.locator("#mine")).to_have_text("Max’ lån")
+        self.profile("Max")
         self.page.route("**/second/status", lambda route: route.fulfill(status=410, json={"error":"retired"}))
-        self.rooms[0]["speakers"].pop("listener")
+        self.rooms[0]["speakers"].pop("listeners")
         self.page.frame(name="shelf").evaluate("void sync()")
-        expect(self.ui.locator("#mine")).to_have_text("Mine lån")
+        expect(self.ui.locator("#profiles")).to_be_hidden()
         expect(self.ui.locator("#now strong")).to_have_text("Villads i Valby")
         self.assertTrue(self.page.frame(name="shelf").url.endswith("/remote/"))
         self.assertFalse(self.actions)

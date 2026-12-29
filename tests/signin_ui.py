@@ -12,6 +12,7 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
     errors, actions = [], []
     page.on("pageerror", lambda e: errors.append(type(e).__name__))
     signed = False
+    display = dict(DISPLAY, outputs=DISPLAY["outputs"][:1])
     def handler(route):
         nonlocal signed
         req = route.request
@@ -27,10 +28,10 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
             return route.fulfill(json={"name":"Liv Søndergaard"})
         if path == "/remote/books":
             if signed:
-                return route.fulfill(json=dict(books=[],points={},speakers=DISPLAY,source=SOURCE))
+                return route.fulfill(json=dict(books=[],points={},speakers=display,source=SOURCE))
             return route.fulfill(status=409,json={"error":"login"})
         if path == "/remote/status":
-            return route.fulfill(json=dict(speakers=DISPLAY,source=SOURCE,loaded=False,playing=False))
+            return route.fulfill(json=dict(speakers=display,source=SOURCE,loaded=False,playing=False))
         if path == "/remote/login":
             assert req.method == "POST" and req.headers.get("x-biblo") == "1"
             assert req.headers.get("origin") == origin

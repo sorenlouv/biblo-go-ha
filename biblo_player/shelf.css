@@ -215,10 +215,19 @@ nav:has(#show-queue[aria-pressed=true]) {position:sticky;top:0;background:var(--
 #logout {margin-top:18px}
 #retry-login:not([hidden]) + #logout {margin-top:10px;background:var(--pale);color:var(--ink)}
 
-/* The shared shelf keeps its existing footprint. Only the picker expands. */
-#mine.named {min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
-#mine.named::after {bottom:0}
-#mine.named ~ button {flex:none}
+#profiles {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;padding:4px;background:var(--pale);border-radius:26px;min-width:0}
+#profiles button {display:block;min-width:0;padding-inline:18px;border-radius:22px;font-size:15px;overflow-wrap:anywhere}
+#profiles [aria-pressed=true] {background:var(--button);color:white}
+@media(max-width:700px) {
+  header:has(#profiles:not([hidden])) {display:grid;grid-template-columns:auto minmax(0,1fr) 42px}
+  #profiles {grid-column:1/-1;grid-row:2;margin-top:5px}
+  #profiles button {padding-inline:8px}
+  #output {justify-self:end;max-width:100%}
+}
+@media(max-width:385px) {
+  header:has(#profiles:not([hidden])) .brand {font-size:0;gap:0}
+  header:has(#profiles:not([hidden])) .brand svg {display:block}
+}
 #output .down {width:14px}
 #add-account {display:flex;margin-top:8px}
 #account-title {overflow-wrap:anywhere}
@@ -226,7 +235,7 @@ nav:has(#show-queue[aria-pressed=true]) {position:sticky;top:0;background:var(--
 .room {display:flex;align-items:center;gap:6px;border-radius:14px;background:var(--pale);margin-bottom:10px;padding:8px}
 .room.selected {box-shadow:inset 0 0 0 1.5px currentColor}
 .rooms .room button,#outputs.rooms .room button {padding:0 6px;min-height:48px;text-align:left;background:none;margin:0}
-.rooms .room button.select-room {flex:1;min-width:0;justify-content:start;gap:10px}
+.rooms .room button.select-room {flex:1;min-width:0;justify-content:start;gap:10px;overflow-wrap:anywhere}
 .rooms .room .select-room>img {width:42px;height:42px;object-fit:contain;flex:none;border-radius:8px}
 .rooms .room .meta {flex:1}
 .rooms .room .meta strong, .rooms .room .meta span {white-space:normal;overflow-wrap:anywhere}

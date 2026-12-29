@@ -89,8 +89,8 @@ async def test():
         async def launch(*args, **kwargs):
             if args[-1] == "/app/guard.py":
                 config = json.loads(kwargs["env"]["BIBLO_CONFIG"])
-                assert len(config["speakers"]) == 1
-                assert config["speakers"][0]["player"] == ("b" if config["second"] else "a")
+                assert [s["player"] for s in config["speakers"]] == ["a", "b"]
+                assert config["source"] == ("second" if config["second"] else "first")
                 assert config["source"] != config["peer_source"]
                 assert "users" not in config and len(kwargs["pass_fds"]) == 1
                 args = (*args[:-1], "-c", "import time; time.sleep(120)")
@@ -100,7 +100,7 @@ async def test():
             return await create(*args, **kwargs)
 
         config = dict(users=["demo"], source="first", go_host="go.example.dk", ma_origin="",
-                      first_name="A", second_name="B", second_player="b", second_source="second",
+                      first_name="A", second_name="B", second_source="second",
                       speakers=[dict(label=k, player=k, cast=k, ma_id=k, cast_uuid=k) for k in "ab"])
         header = sender.HEADERS[sender.PCM.size]
 

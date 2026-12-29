@@ -106,7 +106,7 @@ class PlayerFixture(unittest.IsolatedAsyncioTestCase):
 class ParallelPlayback(PlayerFixture):
     async def test_two_loans_pause_bookmark_and_sleep_independently(self):
         opts = json.loads(Path(__file__).with_name("options.json").read_text())
-        first, second = profiles(dict(opts, first_name="A", second_name="B", second_player=MINI,
+        first, second = profiles(dict(opts, first_name="A", second_name="B",
                                       second_source="vban_receiver--Second://audio_source/main"))
         other_page = await self.browser.new_page()
         other_remote = Mock(page=other_page, lock=asyncio.Lock(), input_data=AsyncMock(side_effect=lambda body: body),
@@ -148,6 +148,15 @@ class ParallelPlayback(PlayerFixture):
         self.assertEqual(b.link.player, MINI)
         self.assertGreater(b.sleep_until, deadline)
         await b.play(dict(action="stop", output=MINI))
+
+        # A can continue on the Mini that B just released.
+        result = await a.play(dict(action="resume", output=MINI))
+        self.assertEqual(result.status, 200)
+        self.assertEqual((a.link.player, b.link.player), (MINI, None))
+        self.assertTrue(await self.playing())
+        self.assertFalse((await player_state(other_page))["playing"])
+        self.assertEqual(a.current["id"], BOOK["id"])
+        self.assertEqual(b.current["id"], OTHER["id"])
 
 
 class Playback(PlayerFixture):

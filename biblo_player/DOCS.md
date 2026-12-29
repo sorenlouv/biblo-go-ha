@@ -13,30 +13,34 @@ Tilføj højttaleren i både Music Assistant (Chromecast) og Google Cast.
 
 Slå **Vis opsætning** (`setup`) til under **Konfiguration**, og genstart appen for at ændre opsætningen.
 
-## To bøger på én gang
+## To profiler
 
-Du kan lytte til forskellige bøger på to højttalere med to forskellige
-lånerkonti på samme bibliotek. Brug én konto pr. lytter. Hvis du åbner
-en anden lånt bog med samme login, kan biblioteket afbryde den første.
+Begge profiler kan bruge alle højttalere. Tryk på dit navn øverst på
+boghylden, vælg en højttaler, og start en bog. Du kan også vælge bogen
+først. Hvis du mangler at vælge en højttaler, åbner appen listen.
 
-1. Vælg mindst to højttalere i opsætningen. Stop afspilningen på dem begge.
-2. Tryk på personikonet og vælg **Tilføj bibliotekskonto**. Skriv to
-   kaldenavne, og vælg højttaleren til den anden konto. Den første konto
-   beholder de øvrige højttalere og sine bogmærker.
+Browseren husker den sidst valgte højttaler, også når du skifter profil.
+Et profilskift ændrer ikke afspilningen. Hvis du starter en bog på en
+optaget højttaler, spørger appen, om du vil erstatte afspilningen.
+
+I kan lytte samtidig på hver sin højttaler. Hver profil har egne lån,
+bogmærker, kø og sovetimer. Hvis din profil allerede afspiller en bog
+eller har sat den på pause, viser appen den tilsluttede højttaler.
+Tryk på **Stop**, før du vælger en anden højttaler til den profil.
+
+### Tilføj en profil
+
+Brug to forskellige lånerkonti på samme bibliotek. Hvis du åbner en
+anden lånt bog med samme login, kan biblioteket afbryde den første.
+
+1. Stop afspilningen på de valgte højttalere.
+2. Tryk på personikonet, og vælg **Tilføj bibliotekskonto**. Skriv to kaldenavne.
 3. Vælg **Gem og genstart appen**. Log ind med den anden låners oplysninger.
-4. Tryk på højttalernavnet for at se begge boghylder. Vælg en højttaler
-   og start en bog fra dens hylde. Du kan skifte hylde uden at flytte eller
-   stoppe den anden bog. Du kan også sætte en bog på pause direkte i listen.
 
-Hver konto har egne lån, bogmærker, kø og sovetimer. Tryk på personikonet
-og vælg et navn for at logge ind eller ud på den konto. Under **Navne og
-højttalere** kan du bytte højttalere eller vælge **Brug kun den første
-konto igen**. Log først ud af den anden konto, hvis du vil afslutte dens
-session. Deaktivering bevarer kontoens profil, bogmærker og lydkilde.
-
-Hvis en højttaler er gået i stykker, kan du fjerne den under **Vis opsætning**.
-Mangler en konto derefter en højttaler, beder appen dig bekræfte, at du vil
-fortsætte med den første konto alene.
+Tryk på personikonet, og vælg et navn for at logge ind eller ud på den
+konto. Under **Redigér profiler** kan du ændre navne eller vælge **Brug
+kun den første konto igen**. Log først ud af den anden konto, hvis du vil
+afslutte dens session. Deaktivering bevarer kontoens profil, bogmærker og lydkilde.
 
 Den anden konto bruger sin egen afspiller og en separat VBAN-modtager
 i Music Assistant, **Biblo GO! 2** på lokal UDP-port 6981. Opsætningen

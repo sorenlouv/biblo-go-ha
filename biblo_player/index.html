@@ -35,6 +35,9 @@
   </svg>
   <header>
     <div class="brand"><svg aria-hidden="true"><use href="#i-phones"/></svg>Biblo GO!</div>
+    <div id="profiles" role="group" aria-label="Vælg profil" hidden>
+      <button></button><button></button>
+    </div>
     <button id="output" aria-haspopup="dialog"><svg><use href="#i-speaker"/></svg><span>Vælg højttaler</span></button>
     <button class="account" aria-label="Bibliotekslogin" title="Bibliotekslogin" aria-haspopup="dialog"><svg><use href="#i-login"/></svg></button>
   </header>
@@ -129,7 +132,7 @@
     <form method="dialog"><button aria-label="Luk">×</button></form>
     <h2 id="accounts-title">Bibliotekskonti</h2>
     <div id="listeners" class="rooms"></div>
-    <a id="manage" class="pill" href="profiles">Navne og højttalere</a>
+    <a id="manage" class="pill" href="profiles">Redigér profiler</a>
   </dialog>
   <dialog id="book-choice" aria-labelledby="selected-title">
     <form method="dialog"><button aria-label="Luk">×</button></form>
@@ -150,7 +153,7 @@
     <form method="dialog"><button aria-label="Luk">×</button></form>
     <h2>Vælg højttaler</h2>
     <div id="outputs"></div>
-    <p id="room-help" hidden>Vælg en højttaler for at se dens boghylde. Det ændrer ikke afspilningen.</p>
+    <p id="room-help" hidden>Afspilningen ændres først, når du starter en bog.</p>
     <a href="/app/d5369777_music_assistant" target="_top">Åbn Music Assistant <svg><use href="#i-up"/></svg></a>
   </dialog>
   <dialog id="sleep">

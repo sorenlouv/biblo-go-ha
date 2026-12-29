@@ -18,41 +18,43 @@ import settings
 
 SINGLE = json.loads(Path(__file__).with_name("options.json").read_text())
 A, B = SINGLE["speakers"]
-DUAL = dict(SINGLE, first_name="Alma", second_name="Max", second_player=B["player"],
+DUAL = dict(SINGLE, first_name="Alma", second_name="Max",
             second_source="vban_receiver--Second://audio_source/main")
 
 
 class Profiles(unittest.TestCase):
-    def test_require_distinct_complete_assignments(self):
+    def test_require_distinct_names_sources_and_timers(self):
         for key in settings.PROFILE_FIELDS:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 settings.validate({**DUAL, key:""})
         for changes in (dict(first_name="mAX"), dict(second_name=" " * 4),
                         dict(second_name="a"*25), dict(second_source=SINGLE["source"]),
-                        dict(second_source="other"), dict(second_player=B["cast"]),
-                        dict(speakers=[B]), dict(speakers=[dict(A, fast=False, timer=B["timer"]), B])):
+                        dict(second_source="other"),
+                        dict(speakers=[dict(A, fast=False, timer=B["timer"]), B])):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 settings.validate({**DUAL, **changes})
 
-    def test_swapping_speakers_preserves_logins_and_sources(self):
-        settings.validate(DUAL)
+    def test_both_accounts_share_all_outputs_including_existing_installations(self):
         original, = settings.profiles(SINGLE)
         a, b = settings.profiles(DUAL)
-        swapped = settings.profiles(dict(DUAL, second_player=A["player"]))
         self.assertEqual(original.home, a.home)
         self.assertEqual(original.source, a.source)
-        self.assertEqual(original.players, a.players + b.players)
-        self.assertEqual(swapped[0].players, b.players)
-        self.assertEqual(swapped[1].players, a.players)
-        for before, after in zip((a, b), swapped):
-            self.assertEqual(before.home, after.home)
-            self.assertEqual(before.source, after.source)
+        self.assertEqual(a.players, original.players)
+        self.assertEqual(b.players, original.players)
+        for previous in (A, B):
+            legacy = dict(DUAL, second_player=previous["player"])
+            settings.validate(legacy)
+            self.assertEqual(settings.profiles(legacy), (a, b))
+            single = dict(DUAL, speakers=[previous])
+            settings.validate(single)
+            for profile in settings.profiles(single):
+                self.assertEqual(profile.players, (previous["player"],))
 
     def test_observer_allows_only_distinct_ungrouped_sessions(self):
         a, b = settings.profiles(DUAL)
         for own, peer in [(a, b), (b, a)]:
             config = dict(speakers=own.speakers, source=own.source, second=own.second,
-                          peer_players=peer.players, peer_source=peer.source)
+                          peer_source=peer.source)
             subprocess.run([sys.executable, "-B", "-c", OBSERVER], cwd=APP, check=True,
                            env={**os.environ, "BIBLO_CONFIG":json.dumps(config)})
 
@@ -61,9 +63,9 @@ OBSERVER = """
 from unittest.mock import Mock
 import cast_watch, ha_link, recovery, settings, speaker_sync
 
-player, = settings.PLAYERS
-peer, = settings.PEER_PLAYERS
-label, other = ("Biblo GO!", "Biblo GO! 2") if player.endswith("_a") else ("Biblo GO! 2", "Biblo GO!")
+player, peer = settings.PLAYERS
+label = settings.SOURCE_NAME
+other = "Biblo GO!" if label == "Biblo GO! 2" else "Biblo GO! 2"
 assert cast_watch.biblo_title("Story - Biblo GO!", label)
 assert not cast_watch.biblo_title("Story - Biblo GO!", other)
 row = dict(state="playing", attributes=dict(source=label, media_content_id=settings.SOURCE))
@@ -78,16 +80,27 @@ assert not guard.solo(player)
 del attrs["group_members"]
 attrs["media_content_id"] = settings.SOURCE
 assert not guard.solo(player)
-sink = Mock()
-link = ha_link.Link(None, sink, None)
+link = ha_link.Link(None, guard, None)
+guard.session = recovery.Session("abc", player)
+guard.session.phase = "connecting"
+guard.cancel = Mock()
 data = dict(entity_id=peer, media_content_id=settings.PEER_SOURCE, media_content_type="music")
 event = dict(time_fired="2026-01-01T10:00:00+00:00",
              data=dict(domain="media_player", service="play_media", service_data=data))
 link._service(event)
-sink.command.assert_not_called()
-data["media_content_id"] = settings.SOURCE
+guard.cancel.assert_not_called()
+data["entity_id"] = player
 link._service(event)
-sink.command.assert_called_once()
+guard.cancel.assert_called_once_with("external command")
+guard.cancel.reset_mock()
+data.update(entity_id=peer, media_content_id=settings.SOURCE)
+link._service(event)
+guard.cancel.assert_called_once_with("external command")
+guard.session = None
+guard.start_binding = "staged"
+data.update(entity_id=player, media_content_id=settings.PEER_SOURCE)
+link._service(event)
+assert guard.start_binding is None
 """
 
 
@@ -107,22 +120,25 @@ class Ingress(unittest.IsolatedAsyncioTestCase):
         for path in ("/rooms", "/second/", "/second/status", "/profiles", "/idle"):
             self.assertEqual((await self.client.get(path)).status, 403)
         rooms = await (await self.client.get("/rooms", headers=self.headers)).json()
-        self.assertEqual([r["speakers"]["listener"] for r in rooms["rooms"]], ["Alma", "Max"])
+        for i, room in enumerate(rooms["rooms"]):
+            self.assertEqual(room["speakers"]["listeners"], ["Alma", "Max"])
+            self.assertEqual(room["speakers"]["second"], bool(i))
+            self.assertEqual([s["player"] for s in room["speakers"]["outputs"]], [A["player"], B["player"]])
         self.assertNotIn("cast_uuid", str(rooms))
-        for remote, pair, other in [(self.first, A, B), (self.second, B, A)]:
+        for remote in self.remotes:
             prefix = remote.profile.prefix
             for path in ("/", "/rooms.js", "/status"):
                 response = await self.client.get(prefix + path, headers=self.headers)
                 self.assertEqual(response.status, 200)
                 await response.read()
-            for item in (pair, other):
+            for item in (A, B):
                 data = {k:item[k] for k in ("player", "cast", "ma_id", "cast_uuid")}
                 result = await self.client.post(prefix+"/speaker", headers=self.headers, json=data)
-                self.assertEqual(await result.json(), {"matched":item == pair})
+                self.assertEqual(await result.json(), {"matched":True})
             serial = remote.shelf.serial
             for action in ("prepare", "resume", "pause", "stop"):
                 result = await self.client.post(prefix+"/play", headers=self.headers,
-                    json=dict(action=action, intent="resume", output=other["player"]))
+                    json=dict(action=action, intent="resume", output="media_player.unknown"))
                 self.assertEqual((await result.json())["error"], "speaker")
                 self.assertEqual(remote.shelf.serial, serial)
 

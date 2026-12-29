@@ -17,6 +17,6 @@ og samme højttaler i integrationerne Music Assistant og Google Cast.
    Start Biblo GO! i Home Assistant, indsæt adressen, og vælg højttalere.
 3. Vælg **Gem og genstart appen**. Brug **Log ind** på boghylden. Vi anbefaler HTTPS.
 
-Med to forskellige bibliotekskonti kan I [lytte til hver sin bog på to højttalere](biblo_player/DOCS.md#to-bøger-på-én-gang).
+Med [to profiler](biblo_player/DOCS.md#to-profiler) kan I skiftes til at bruge samme højttaler eller lytte til hver sin bog på to højttalere.
 
 [Opsætning og adgang](biblo_player/DOCS.md)

@@ -374,10 +374,7 @@ class Shelf:
             self.report("unavailable")
 
     def configuration(self):
-        display = self.profile.display(ORIGIN)
-        if self.profile.name:
-            display.update(listener=self.profile.name, second=self.profile.second)
-        return dict(speakers=display, source=self.profile.source)
+        return dict(speakers=self.profile.display(ORIGIN), source=self.profile.source)
 
     async def books(self, request):
         if request.query.get("points") == "1":

@@ -16,12 +16,12 @@ class Speakers {
   configure({speakers, source}) {
     this.outputs = new Map(speakers.outputs.map(item => [item.player, item]));
     this.origin = speakers.origin;
-    this.listener = speakers.listener;
     this.second = !!speakers.second;
+    this.listener = speakers.listeners?.[Number(this.second)];
     this.sourceName = this.second ? "Biblo GO! 2" : "Biblo GO!";
     this.source = source;
     if (!this.outputs.has(this.id)) {
-      this.id = this.listener ? this.outputs.keys().next().value : null;
+      this.id = this.listener && this.outputs.size === 1 ? this.outputs.keys().next().value : null;
     }
   }
 

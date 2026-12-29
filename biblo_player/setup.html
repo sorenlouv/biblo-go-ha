@@ -32,15 +32,12 @@
         <p id="details"></p>
         </fieldset>
         <fieldset id="profiles" hidden>
-          <p>Brug to forskellige lånerkonti fra samme bibliotek.</p>
+          <p>Brug to forskellige lånerkonti fra samme bibliotek. Begge kan bruge alle højttalere.</p>
           <fieldset id="names">
             <label for="first">Navn på den første konto</label>
             <input id="first" autocomplete="off" required maxlength="24" placeholder="Fornavn eller kaldenavn">
-            <p id="first-rooms"></p>
             <label for="second">Navn på den anden konto</label>
             <input id="second" autocomplete="off" required maxlength="24" placeholder="Fornavn eller kaldenavn">
-            <label for="room">Højttaler til den anden konto</label>
-            <select id="room"></select>
           </fieldset>
           <label hidden><input type="checkbox" id="one"> Brug kun den første konto igen</label>
           <p id="retained" hidden>Den anden kontos profil, bogmærker og lydkilde bevares.</p>

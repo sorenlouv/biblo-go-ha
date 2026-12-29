@@ -117,7 +117,7 @@ const logoutButton = $("#logout");
 let attempt, accountView, hasAccount = false, loggingOut = false, loginRequests = 0;
 function updateAddAccount() {
   $("#add-account").hidden = !!loginRequests || !speakers.hass?.user?.is_admin ||
-    !!speakers.listener || speakers.outputs.size < 2;
+    !!speakers.listener || !speakers.outputs.size;
 }
 async function loginRequest(body) {
   loginRequests++;
@@ -256,7 +256,7 @@ async function openLogin() {
     if (attempt === current) loginMessage(errors.offline, true);
   }
 }
-$(".account").onclick = () => speakers.listener ? showRooms(true) : accountLogin();
+$(".account").onclick = () => speakers.listener ? $("#accounts").showModal() : accountLogin();
 function accountLogin() {
   // A loaded loan can be visible before the list arrives on a second phone.
   const loan = lastState?.book && !lastState.book.sample && !lastState.guest && libraryError !== "login";
@@ -633,7 +633,7 @@ $("#more").onclick = () => search(nextPage);
 
 function choose(after) {
   if (!speakers.available) return notice("Ingen adgang til højttalere. Åbn Biblo GO! igen i Home Assistant.");
-  if (speakers.listener) return showRooms(false);
+  if (speakers.listener) return showRooms(after);
   const choices = $("#outputs");
   choices.replaceChildren();
   for (const [id, {label}] of speakers.outputs) {
@@ -997,5 +997,5 @@ const initialLibrary = library();
 if (location.hash === "#konto") Promise.all([initialStatus, initialLibrary]).then(([state]) => {
   if (location.hash !== "#konto") return;
   navigate("#laan");
-  if (state?.speakers.listener && !document.querySelector("dialog[open]")) accountLogin();
+  if (state?.speakers.listeners && !document.querySelector("dialog[open]")) accountLogin();
 });

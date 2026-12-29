@@ -338,6 +338,10 @@ class Guard:
                 self.verified = None
             self.start_binding = None
 
+    def monitoring(self, player):
+        return (self.session is not None and self.session.player == player or
+                player == FAST and (self.stage is not None or self.start_binding is not None))
+
     def command(self, service, targets, own, at, tag=None):
         if service in ("get_queue", "browse_media", "search", "get_library"):
             return

@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 
-PROFILE_FIELDS = ("first_name", "second_name", "second_player", "second_source")
+PROFILE_FIELDS = ("first_name", "second_name", "second_source")
 SOURCE_PATTERN = r"vban_receiver--[a-zA-Z0-9]+://audio_source/main"
 
 
@@ -58,25 +58,27 @@ def validate(opts):
                 raise ValueError("fast")
             fast = True
     if any(opts.get(key) for key in PROFILE_FIELDS):
-        first, second, player, source = (opts.get(k) for k in PROFILE_FIELDS)
+        first, second, source = (opts.get(k) for k in PROFILE_FIELDS)
         if any(not isinstance(n, str) or not n.isprintable() or n != n.strip()
                or not 1 <= len(n) <= 24 for n in (first, second)) or first.casefold() == second.casefold():
             raise ValueError("names")
-        if len(speakers) < 2 or player not in {s["player"] for s in speakers}:
-            raise ValueError("second_player")
         if not isinstance(source, str) or not re.fullmatch(SOURCE_PATTERN, source) or source == opts["source"]:
             raise ValueError("second_source")
-        assigned = next(s for s in speakers if s["player"] == player)
-        if "timer" in assigned and any(s is not assigned and s.get("timer") == assigned["timer"] for s in speakers):
+        timers = [s["timer"] for s in speakers if "timer" in s]
+        if len(timers) != len(set(timers)):
             raise ValueError("timer")
 
 
 @dataclass(frozen=True)
 class Profile:
     second: bool
-    name: str
+    names: tuple
     source: str
     speakers: list
+
+    @property
+    def name(self):
+        return self.names[self.second] if self.names else ""
 
     @property
     def players(self):
@@ -91,22 +93,23 @@ class Profile:
         return "/second" if self.second else ""
 
     def display(self, origin):
-        return {"origin": origin, "outputs": [
+        display = {"origin": origin, "outputs": [
             {k: s[k] for k in ("player", "cast", "label", "timer", "fast") if k in s}
             for s in self.speakers
         ]}
+        if self.names:
+            display.update(listeners=self.names, second=self.second)
+        return display
 
 
 def profiles(opts):
-    """The original profile always owns the original data and source, even after a room swap."""
+    """Each account has a private player and source. Both can use every output."""
     speakers = opts.get("speakers", [])
-    other = opts.get("second_player")
-    first = Profile(False, opts.get("first_name") or "", opts.get("source", ""),
-                    [s for s in speakers if s["player"] != other])
-    if not other:
-        return (first,)
-    return first, Profile(True, opts["second_name"], opts["second_source"],
-                          [s for s in speakers if s["player"] == other])
+    if not opts.get("second_source"):
+        return (Profile(False, (), opts.get("source", ""), speakers),)
+    names = opts["first_name"], opts["second_name"]
+    return (Profile(False, names, opts["source"], speakers),
+            Profile(True, names, opts["second_source"], speakers))
 
 
 # Each process gets only its own settings from the launcher. Build-time
@@ -126,6 +129,5 @@ TIMERS = {s["player"]: s["timer"] for s in _speakers if "timer" in s}
 LABELS = {player: f"output {i}" for i, player in enumerate(PLAYERS, 1)}
 SOURCE_NAME = "Biblo GO! 2" if _config.get("second") else "Biblo GO!"
 PEER_SOURCE = _config.get("peer_source")
-PEER_PLAYERS = _config.get("peer_players", [])
 PROFILES = profiles(_config)
 DISPLAY = PROFILES[0].display(ORIGIN)

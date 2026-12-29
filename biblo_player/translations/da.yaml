@@ -17,7 +17,5 @@ configuration:
     name: Første låner
   second_name:
     name: Anden låner
-  second_player:
-    name: Anden låners højttaler
   second_source:
     name: Anden lydkilde i Music Assistant

@@ -56,7 +56,7 @@ async def run(opts):
                 config = dict(ma_origin=opts["ma_origin"], source=profile.source, speakers=profile.speakers)
                 if len(accounts) > 1:
                     peer = accounts[1-index]
-                    config.update(second=profile.second, peer_players=peer.players, peer_source=peer.source)
+                    config.update(second=profile.second, peer_source=peer.source)
                 observer = dict(ENV, BIBLO_CONFIG=json.dumps(config), SUPERVISOR_TOKEN=token)
                 observers.append(await spawn("observer", observer, [pipes[index][0]], "guard.py"))
         except OSError:

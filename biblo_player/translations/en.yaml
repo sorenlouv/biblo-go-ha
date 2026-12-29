@@ -17,7 +17,5 @@ configuration:
     name: First listener
   second_name:
     name: Second listener
-  second_player:
-    name: Second listener’s speaker
   second_source:
     name: Second Music Assistant source

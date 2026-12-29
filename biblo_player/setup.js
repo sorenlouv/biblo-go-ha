@@ -292,6 +292,7 @@ async function setup() {
       await unchanged();
       await checkIdle();
       const options = await prepare();
+      delete options.second_player;
       await unchanged();
       await checkIdle();
       await supervisor("options", {options});
@@ -306,13 +307,12 @@ async function setup() {
         if (ready?.ok && ready.headers.get("content-type")?.includes("application/json")) {
           if (user.profiles) {
             const {rooms} = await ready.json();
-            if (rooms?.length !== (options.second_player ? 2 : 1) ||
-                rooms[0].source !== options.source ||
-                (rooms[0].speakers.listener || "") !== (options.first_name || "")) continue;
-            if (options.second_player && (rooms[1].source !== options.second_source ||
-                rooms[1].speakers.listener !== options.second_name ||
-                rooms[1].speakers.outputs[0]?.player !== options.second_player)) continue;
-            location.replace(options.second_player && !initial.second_player ? "second/#konto" : "./");
+            if (rooms?.length !== (options.second_source ? 2 : 1) ||
+                rooms[0].source !== options.source) continue;
+            if (options.second_source && (rooms[1].source !== options.second_source ||
+                rooms[0].speakers.listeners?.[0] !== options.first_name ||
+                rooms[1].speakers.listeners?.[1] !== options.second_name)) continue;
+            location.replace(options.second_source && !initial.second_source ? "second/#konto" : "./");
           } else location.reload();
           return;
         }
@@ -326,22 +326,13 @@ async function setup() {
   }
 
   if (user.profiles) {
-    check(!initial.setup && previous.length >= 2, "Vælg først mindst to højttalere i appens opsætning.");
+    check(!initial.setup && previous.length, "Vælg først en højttaler i appens opsætning.");
     $("profiles").hidden = false;
     $("installation").disabled = $("installation").hidden = true;
     $("heading").textContent = "Bibliotekskonti";
     $("first").value = initial.first_name || "";
     $("second").value = initial.second_name || "";
-    for (const pair of previous) {
-      const duplicate = previous.some(o => o !== pair && o.label === pair.label);
-      $("room").add(new Option(duplicate ? pair.label + " (" + pair.cast + ")" : pair.label, pair.player));
-    }
-    $("room").value = initial.second_player || previous[1].player;
-    $("room").onchange = () => {
-      $("first-rooms").textContent = previous.filter(p => p.player !== $("room").value).map(p => p.label).join(", ");
-    };
-    $("room").onchange();
-    $("one").parentElement.hidden = !initial.second_player;
+    $("one").parentElement.hidden = !initial.second_source;
     $("one").onchange = () => {
       $("names").disabled = $("one").checked;
       $("retained").hidden = !$("one").checked;
@@ -355,13 +346,13 @@ async function setup() {
       apply(async () => {
         const options = {...initial};
         if ($("one").checked) {
-          Object.assign(options, {first_name:"", second_name:"", second_player:"", second_source:""});
+          Object.assign(options, {first_name:"", second_name:"", second_source:""});
         } else {
           Object.assign(options, {first_name:$("first").value.trim(), second_name:$("second").value.trim(),
-            second_player:$("room").value, second_source:"vban_receiver--Pending://audio_source/main"});
+            second_source:"vban_receiver--Pending://audio_source/main"});
         }
-        await validateOptions(options, "Vælg to forskellige navne og en højttaler til hver konto.");
-        if (options.second_player) {
+        await validateOptions(options, "Vælg to forskellige navne.");
+        if (options.second_source) {
           const session = await musicAssistant(hass);
           try {
             const pairs = await discover(hass, session.call, previous);
@@ -417,24 +408,16 @@ async function setup() {
         await checkSpeakers();
         const ma_origin = await streamOrigin(call);
         const options = {users, go_host, speakers, ma_origin, setup:false};
-        if (initial.second_player) {
-          const old = previous.find(p => p.player === initial.second_player);
-          const next = speakers.find(p => p.ma_id === old?.ma_id && p.cast_uuid === old.cast_uuid);
-          if (next && speakers.length >= 2) {
-            Object.assign(options, {first_name:initial.first_name, second_name:initial.second_name,
-              second_player:next.player, second_source:"vban_receiver--Pending2://audio_source/main"});
-          } else {
-            check(window.confirm("Der mangler en højttaler til en af kontiene. Brug kun den første konto igen? " +
-              "Den anden kontos profil, bogmærker og lydkilde bevares."), "Opsætningen blev afbrudt.");
-            Object.assign(options, {first_name:"", second_name:"", second_player:"", second_source:""});
-          }
+        if (initial.second_name) {
+          Object.assign(options, {first_name:initial.first_name, second_name:initial.second_name,
+            second_source:"vban_receiver--Pending2://audio_source/main"});
         }
         // Check the complete configuration before creating anything.
         const candidate = {...options, source:"vban_receiver--Pending://audio_source/main"};
         await validateOptions(candidate, "Kontrollér GO!-adressen og højttalerne.");
         status("Klargør lydkilden i Music Assistant…");
         options.source = await ensureSource(call);
-        if (options.second_player) options.second_source = await ensureSource(call, true);
+        if (options.second_source) options.second_source = await ensureSource(call, true);
         await validateOptions(options, "Kontrollér lydkilderne i Music Assistant.");
         await checkSpeakers();
         return options;

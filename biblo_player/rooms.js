@@ -1,7 +1,7 @@
 "use strict";
 
-// An account owns a browser and audio source. Navigation, never a global
-// "selected account" on HA, determines which shelf this phone controls.
+// Navigation selects a shelf on this phone. Each shelf keeps its own
+// playback and library session, even when both use the same speaker.
 function configureShelf(data) {
   const previous = speakers.listener;
   speakers.configure(data);
@@ -10,28 +10,52 @@ function configureShelf(data) {
     location.replace("./");
     return;
   }
-  const admin = speakers.hass?.user?.is_admin;
   updateAddAccount();
   if (!speakers.listener) return;
-  if (location.hash.startsWith("#rum-")) {
-    const index = Number(location.hash.slice(5));
-    const selected = data.speakers.outputs[index];
-    if (selected && !speakers.connected) speakers.id = selected.player;
-    history.replaceState(history.state, "", "#laan");
-  }
-  const name = speakers.listener;
-  $("#mine").classList.add("named");
-  const mine = /[sxz]$/i.test(name) ? name + "’ lån" : name + "s lån";
-  if ($("#mine").textContent !== mine) $("#mine").textContent = mine;
-  if (previous !== name) $("#account-title").textContent = "Bibliotekslogin · " + name;
-  $(".account").setAttribute("aria-label", "Bibliotekskonti");
-  if (!$("#output .down")) {
+  if (!previous) {
+    // Remember one explicit choice for this browser, shared by both profiles.
+    try {
+      const output = localStorage.getItem("biblo-go.output");
+      if (speakers.outputs.has(output)) speakers.id = output;
+    } catch {} // Storage can be disabled in an embedded browser.
     const down = icon("down");
     down.classList.add("down");
     $("#output").append(down);
+    $("#profiles").hidden = false;
+    $(".account").setAttribute("aria-label", "Bibliotekskonti");
+    $("#manage").href = speakers.second ? "../profiles" : "profiles";
   }
-  $("#manage").hidden = !admin;
-  $("#manage").href = speakers.second ? "../profiles" : "profiles";
+  $("#manage").hidden = !speakers.hass?.user?.is_admin;
+  if (previous !== speakers.listener) $("#account-title").textContent = "Bibliotekslogin · " + speakers.listener;
+  const buttons = $("#profiles").children;
+  const names = data.speakers.listeners;
+  if (names.every((name, i) => buttons[i].textContent === name)) return;
+  $("#listeners").replaceChildren();
+  names.forEach((name, i) => {
+    const current = Boolean(i) === speakers.second;
+    const select = login => {
+      if (command || loggingOut || editingQueue) return;
+      if (login) $("#accounts").close();
+      if (current) {
+        if (login) accountLogin();
+        return;
+      }
+      volume.close();
+      location.replace(otherShelf(Boolean(i)) + (login ? "#konto" : ""));
+    };
+    buttons[i].textContent = name;
+    buttons[i].setAttribute("aria-pressed", String(current));
+    buttons[i].onclick = () => select(false);
+    const row = document.createElement("div");
+    row.className = "room";
+    const button = document.createElement("button");
+    button.className = "select-room";
+    button.append(icon("login"), name);
+    if (current) button.append(icon("check"));
+    button.onclick = () => select(true);
+    row.append(button);
+    $("#listeners").append(row);
+  });
 }
 
 function otherShelf(second) {
@@ -80,100 +104,89 @@ function resumeGuard(remote, item, room) {
 }
 
 let roomView;
-async function showRooms(accounts) {
-  const dialog = accounts ? $("#accounts") : $("#picker");
-  const list = accounts ? $("#listeners") : $("#outputs");
+async function showRooms(after) {
+  const dialog = $("#picker"), list = $("#outputs");
   const token = roomView = {};
   const visible = () => dialog.open && roomView === token && !document.hidden;
   list.classList.add("rooms");
   list.textContent = "Henter…";
-  if (!accounts) {
-    $("#picker h2").textContent = "Højttalere";
-    $("#room-help").hidden = false;
-  }
+  $("#picker h2").textContent = after ? "Afspil på" : "Vælg højttaler";
+  $("#room-help").hidden = !!after;
   dialog.showModal();
   try {
     const rooms = await roomList();
     if (!visible()) return;
     list.replaceChildren();
-    for (const room of rooms) {
-      const current = room.speakers.second === speakers.second;
-      const outputs = room.speakers.outputs;
-      for (const item of outputs) {
-        const remote = new Speakers();
-        remote.configure(room);
-        remote.base = otherShelf(remote.second);
-        remote.id = item.player;
-        const linked = room.output === item.player;
-        const book = linked && room.book;
-        const state = remote.isLive(remote.hass?.states?.[remote.id]) && remote.hass.states[remote.id].state;
-        const paused = state === "paused";
-        const canResume = paused && resumeGuard(remote, item, room);
-        const selected = current && (accounts || speakers.id === item.player);
-        const row = document.createElement("div");
-        row.className = "room";
-        row.classList.toggle("selected", selected);
-        const button = document.createElement("button");
-        button.className = "select-room";
-        button.setAttribute("aria-current", String(selected));
-        const meta = document.createElement("span");
-        meta.className = "meta";
-        const title = document.createElement("strong");
-        title.textContent = accounts ? remote.listener : item.label;
-        const detail = document.createElement("span");
-        const idle = [item.player, item.cast].every(id => ["idle", "off"].includes(remote.hass?.states?.[id]?.state));
-        const mode = room.loading && (linked || !room.output) ? "Åbner…" :
-          book && paused ? (canResume() ? "På pause" : "Tjek højttaler") :
-          state === "buffering" || book && room.playout === "waiting" ? "Venter på lyd…" :
-          book && state === "playing" && room.playout === "ready" ? "Afspiller" :
-          idle && !book ? "Ledig" : "Tjek højttaler";
-        detail.textContent = accounts ? outputs.map(o => o.label).join(", ") : remote.listener + " · " + mode;
-        meta.append(title, detail);
-        if (!accounts && book) {
-          const label = document.createElement("span");
-          label.textContent = book.title;
-          meta.append(label);
-        }
-        button.append(accounts ? icon("login") : book ? cover(book) : icon("speaker"), meta);
-        if (accounts && current) button.append(icon("check"));
-        button.onclick = () => {
-          if (!visible() || command || loggingOut || editingQueue) return;
-          dialog.close();
-          if (!current) {
-            volume.close();
-            const hash = accounts ? "#konto" : outputs.length > 1 ? "#rum-" + outputs.indexOf(item) : "";
-            location.replace(remote.base + hash);
-          } else if (accounts) accountLogin();
-          else if ((speakers.connected || room.output) && (speakers.connected || room.output) !== remote.id)
-            notice(errors.other);
-          else {
-            speakers.id = remote.id;
-            showPlayer();
+    const current = rooms[Number(speakers.second)];
+    for (const item of current.speakers.outputs) {
+      const room = rooms.find(r => r.output === item.player) || current;
+      const remote = new Speakers();
+      remote.configure(room);
+      remote.base = otherShelf(remote.second);
+      remote.id = item.player;
+      const linked = room.output === item.player;
+      const book = linked && room.book;
+      const state = remote.isLive(remote.hass?.states?.[remote.id]) && remote.hass.states[remote.id].state;
+      const paused = state === "paused";
+      const canResume = paused && resumeGuard(remote, item, room);
+      const selected = speakers.id === item.player;
+      const row = document.createElement("div");
+      row.className = "room";
+      row.classList.toggle("selected", selected);
+      const button = document.createElement("button");
+      button.className = "select-room";
+      button.setAttribute("aria-current", String(selected));
+      const meta = document.createElement("span");
+      meta.className = "meta";
+      const title = document.createElement("strong");
+      title.textContent = item.label;
+      const detail = document.createElement("span");
+      const idle = [item.player, item.cast].every(id => ["idle", "off"].includes(remote.hass?.states?.[id]?.state));
+      const mode = room.loading && (linked || !room.output) ? "Åbner…" :
+        book && paused ? (canResume() ? "På pause" : "Tjek højttaler") :
+        state === "buffering" || book && room.playout === "waiting" ? "Venter på lyd…" :
+        book && state === "playing" && room.playout === "ready" ? "Afspiller" :
+        idle && !book ? "Ledig" : "Tjek højttaler";
+      detail.textContent = linked ? remote.listener + " · " + mode : mode;
+      meta.append(title, detail);
+      if (book) {
+        const label = document.createElement("span");
+        label.textContent = book.title;
+        meta.append(label);
+      }
+      button.append(book ? cover(book) : icon("speaker"), meta);
+      if (selected) button.append(icon("check"));
+      button.onclick = () => {
+        if (!visible() || command || loggingOut || editingQueue) return;
+        dialog.close();
+        const active = speakers.connected || current.output;
+        if (active && active !== item.player) return notice(errors.other);
+        speakers.id = item.player;
+        try { localStorage.setItem("biblo-go.output", item.player); } catch {}
+        showPlayer();
+        after?.();
+      };
+      row.append(button);
+      if (book && room.timelineId && !room.loading && room.held === paused &&
+          (paused ? canResume() : state === "playing") && remote.target(paused ? 16384 : 1)) {
+        const pair = remote.unchangedPair();
+        const unchanged = () => pair() && (!paused || canResume());
+        const toggle = document.createElement("button");
+        toggle.className = "room-action";
+        toggle.append(icon(paused ? "play" : "pause"));
+        toggle.setAttribute("aria-label", (paused ? "Afspil · " : "Pause · ") + item.label);
+        toggle.onclick = async () => {
+          for (const control of list.querySelectorAll("button")) control.disabled = true;
+          try {
+            await roomTap(remote, room, paused, visible, unchanged);
+            if (visible()) { dialog.close(); sync(); }
+          } catch {
+            if (visible()) { dialog.close(); notice("Tjek afspilningen på " + item.label + "."); }
           }
         };
-        row.append(button);
-        if (!accounts && book && room.timelineId && !room.loading && room.held === paused &&
-            (paused ? canResume() : state === "playing") && remote.target(paused ? 16384 : 1)) {
-          const pair = remote.unchangedPair();
-          const unchanged = () => pair() && (!paused || canResume());
-          const toggle = document.createElement("button");
-          toggle.className = "room-action";
-          toggle.append(icon(paused ? "play" : "pause"));
-          toggle.setAttribute("aria-label", (paused ? "Afspil · " : "Pause · ") + item.label);
-          toggle.onclick = async () => {
-            for (const control of list.querySelectorAll("button")) control.disabled = true;
-            try {
-              await roomTap(remote, room, paused, visible, unchanged);
-              if (visible()) { dialog.close(); sync(); }
-            } catch {
-              if (visible()) { dialog.close(); notice("Tjek afspilningen på " + item.label + "."); }
-            }
-          };
-          row.append(toggle);
-        }
-        list.append(row);
-        if (accounts) break;
+        row.append(toggle);
       }
+      list.append(row);
     }
   } catch {
     if (visible()) list.textContent = "Kunne ikke hente højttalerne. Åbn appen igen.";

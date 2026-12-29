@@ -55,7 +55,7 @@ class SetupUI(unittest.TestCase):
         self.disconnect = self.replace = False
         self.cast_available = True
         self.player_type = "player"
-        self.progress = self.dual_setup = False
+        self.progress = self.dual_setup = self.missing_second = False
         self.stale_rooms = None
         self.room_reads = 0
         self.completion_event = False
@@ -128,8 +128,9 @@ class SetupUI(unittest.TestCase):
             }
             if self.profiles or self.dual_setup:
                 second = EXAMPLE["speakers"][1]
-                responses["players/all"].append(dict(player_id=second["ma_id"], type="player",
-                    protocols=[dict(domain="chromecast", protocol_id=second["cast_uuid"])]))
+                if not self.missing_second:
+                    responses["players/all"].append(dict(player_id=second["ma_id"], type="player",
+                        protocols=[dict(domain="chromecast", protocol_id=second["cast_uuid"])]))
                 responses["music/live_sources"].append(dict(name="Biblo GO! 2", id=SECOND_SOURCE))
                 if self.profiles or self.writes.count("config/providers/setup") == 2:
                     responses["config/providers/setup"]["flow_id"] = "test2"
@@ -174,7 +175,7 @@ class SetupUI(unittest.TestCase):
             options = self.stale_rooms or self.options
             self.stale_rooms = None
             return route.fulfill(json={"rooms":[
-                dict(source=p.source, speakers=dict(p.display(options["ma_origin"]), listener=p.name))
+                dict(source=p.source, speakers=p.display(options["ma_origin"]))
                 for p in settings.profiles(options)]})
         if name == "status" and self.started:
             return route.fulfill(json={"ready": True, "speakers":{"listener":self.options.get("first_name")}})
@@ -216,16 +217,16 @@ class SetupUI(unittest.TestCase):
         self.ui.locator("#second").fill("Max")
 
     def test_add_account_and_open_its_login(self):
-        self.accounts()
-        expect(self.ui.locator("#first-rooms")).to_have_text("Speaker A")
+        self.accounts(speakers=[PAIR])
+        expect(self.ui.locator("#room")).to_have_count(0)
         self.submit()
         expect(self.ui.get_by_text("Login")).to_be_visible(timeout=6000)
         self.assertEqual(self.writes, ["config/providers/setup", "config/flows/submit",
                                        "config/providers/save", "options", "restart"])
         self.assertEqual(dict(self.requests)["config/flows/submit"]["values"],
                          dict(RECEIVER, bind_port=6981, vban_stream_name="Biblo2"))
-        self.assertEqual(self.options, dict(EXAMPLE, first_name="Alma", second_name="Max",
-            second_player=EXAMPLE["speakers"][1]["player"], second_source=SECOND_SOURCE))
+        self.assertEqual(self.options, dict(EXAMPLE, speakers=[PAIR], first_name="Alma",
+                                            second_name="Max", second_source=SECOND_SOURCE))
 
     def test_invalid_names_before_writes(self):
         self.accounts()
@@ -248,19 +249,19 @@ class SetupUI(unittest.TestCase):
         expect(self.ui.locator("#status")).to_contain_text("Stop først")
         self.assertFalse(self.writes)
 
-    def test_swap_speakers_reuses_second_receiver(self):
+    def test_rename_reuses_second_receiver_and_removes_legacy_assignment(self):
         self.accounts(first_name="Alma", second_name="Max", second_source=SECOND_SOURCE,
                       second_player=EXAMPLE["speakers"][1]["player"])
         self.receivers.append(dict(name="Biblo GO! 2", instance_id=SECOND))
         self.transport = dict(RECEIVER, bind_port=6981, vban_stream_name="Biblo2")
         self.stale_rooms = self.options.copy()
-        self.ui.locator("#room").select_option(PAIR["player"])
-        expect(self.ui.locator("#first-rooms")).to_have_text("Speaker B")
+        self.ui.locator("#second").fill("Liv")
         self.submit()
         expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=6000)
         self.assertEqual(self.writes, ["config/flows/abort", "options", "restart"])
         self.assertEqual(self.room_reads, 2)
-        self.assertEqual(self.options["second_player"], PAIR["player"])
+        self.assertNotIn("second_player", self.options)
+        self.assertEqual(self.options["second_name"], "Liv")
         self.assertEqual(self.options["source"], EXAMPLE["source"])
 
     def test_back_to_one_without_modifying_sources(self):
@@ -286,22 +287,18 @@ class SetupUI(unittest.TestCase):
         self.assertEqual(self.options["second_source"], SECOND_SOURCE)
         self.assertEqual(self.options["source"], EXAMPLE["source"])
 
-    def test_reconfigure_missing_second_speaker_requires_confirmation(self):
+    def test_removing_a_speaker_keeps_both_accounts(self):
         self.options = dict(EXAMPLE, setup=True, first_name="Alma", second_name="Max",
                             second_player=EXAMPLE["speakers"][1]["player"], second_source=SECOND_SOURCE)
-        self.receivers = [dict(name="Biblo GO!", instance_id=INSTANCE)]
+        self.dual_setup = self.missing_second = True
         self.open()
         self.ui.locator("#remove").check()
-        self.page.once("dialog", lambda dialog: dialog.dismiss())
         self.submit()
-        expect(self.ui.locator("#status")).to_contain_text("afbrudt")
-        self.assertFalse(self.writes)
-        self.page.once("dialog", lambda dialog: dialog.accept())
-        self.submit()
-        expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=6000)
+        expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=7000)
         self.assertEqual(self.options["speakers"], [PAIR])
-        self.assertTrue(all(self.options[key] == "" for key in settings.PROFILE_FIELDS))
-        self.assertEqual(self.writes, ["config/flows/abort", "options", "restart"])
+        self.assertNotIn("second_player", self.options)
+        self.assertEqual(self.options["second_source"], SECOND_SOURCE)
+        self.assertEqual([p.name for p in settings.profiles(self.options)], ["Alma", "Max"])
 
     def test_from_empty_to_player(self):
         self.open()
