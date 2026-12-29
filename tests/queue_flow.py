@@ -248,6 +248,50 @@ class QueueFlow(StartupFixture):
         self.assertTrue(await self.playing())
         self.assertEqual(self.s.link.player, NEST)
 
+    async def test_a_stop_or_tap_just_before_a_move_wins(self):
+        async def stop():
+            await self.s.play(dict(action="stop"))
+
+        async def failed_stop():
+            with patch("shelf.press_pause", side_effect=BrowserError("")):
+                await stop()
+
+        async def tap():
+            await self.event("playing", "paused")
+
+        # The other phone acts while this one still reads the player.
+        async def reading(page):
+            state = await player_state(page)
+            with patch("shelf.player_state", player_state):
+                await stop()
+            return state
+        with patch("shelf.player_state", reading):
+            await self.release(409)
+        self.assertFalse(await self.playing())
+        # It already waits for the browser when this move arrives.
+        for first in (stop, failed_stop, tap):
+            with self.subTest(first=first.__name__):
+                await self.start()
+                async with self.remote.lock:
+                    earlier = asyncio.create_task(first())
+                    await asyncio.sleep(.05)
+                    moving = asyncio.create_task(self.release(409))
+                    await asyncio.sleep(.2)
+                await asyncio.gather(earlier, moving)
+                self.assertIsNone(self.s.handoff)
+                await self.s.check_timer()
+                self.assertFalse(await self.playing())
+
+    async def test_a_move_is_refused_while_the_player_cannot_be_read(self):
+        key = self.s.rescue.key
+
+        async def busy(page):
+            await asyncio.sleep(5)
+        with patch("shelf.player_state", busy):
+            await self.release(409, playing=False)
+        self.assertTrue(await self.playing())
+        self.assertEqual((self.s.rescue.key, self.s.link.player), (key, NEST))
+
     async def test_failed_pause_never_leaves_an_unheard_book_running(self):
         for action in (dict(action="release", output=NEST, sleepUntil=self.deadline, playing=True), dict(action="stop")):
             with self.subTest(action=action["action"]):

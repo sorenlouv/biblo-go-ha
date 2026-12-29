@@ -841,12 +841,14 @@ class Shelf:
         output, book_id = data.get("output"), data.get("id")
         intent = data.get("intent") if action == "prepare" else action
         page = state = None
+        serial = self.serial
         with suppress(BrowserError, TimeoutError):
             page = self.remote.page
             if action in ("seek", "release") or action == "timer" and data["minutes"]:
                 # Bounded: a valid request must still cancel a recovery promptly.
                 # Without a reading, the locked handler decides as before.
-                async with asyncio.timeout(.5):
+                # A move without one is refused, so give a busy browser longer.
+                async with asyncio.timeout(2 if action == "release" else .5):
                     state = await player_state(page)
         latest = None
         with suppress(BrowserError):
@@ -866,8 +868,9 @@ class Shelf:
             # Another phone, a tap or the timer may have acted since this phone last looked.
             seen = None if page is None or moved else self.timeline_id
             linked = self.prepared.output if self.prepared else bound
-            if (self.loading or data.get("timelineId") != seen or data.get("sleepUntil") != self.sleep_until
-                    or linked not in (output, None) or state and state["playing"] != data.get("playing")):
+            if (serial != self.serial or self.loading or data.get("timelineId") != seen
+                    or data.get("sleepUntil") != self.sleep_until or linked not in (output, None)
+                    or not state or state["playing"] != data.get("playing")):
                 return fail("changed")
         if "handoff" in data and (not self.handoff or data["handoff"] != self.handoff):
             # Each move allows one automatic start. Any later command or timer revokes it.
@@ -1052,6 +1055,11 @@ class Shelf:
                 elif action == "prepare":
                     return await self.prepare(page, data, serial)
                 elif action in ("pause", "stop", "release"):
+                    if action == "release":
+                        # A Stop or tap ahead of this move in line has now taken effect.
+                        playing = (await player_state(page))["playing"]
+                        if playing != data["playing"] or playing and (self.cleanup_pause or self.need_pause):
+                            return fail("changed")
                     if action == "stop":
                         self.queue.clear()
                         self.sleep_until = None
