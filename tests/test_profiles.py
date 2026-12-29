@@ -23,16 +23,22 @@ DUAL = dict(SINGLE, first_name="Alma", second_name="Max",
 
 
 class Profiles(unittest.TestCase):
-    def test_require_distinct_names_sources_and_timers(self):
+    def test_require_distinct_names_and_sources(self):
         for key in settings.PROFILE_FIELDS:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 settings.validate({**DUAL, key:""})
         for changes in (dict(first_name="mAX"), dict(second_name=" " * 4),
                         dict(second_name="a"*25), dict(second_source=SINGLE["source"]),
-                        dict(second_source="other"),
-                        dict(speakers=[dict(A, fast=False, timer=B["timer"]), B])):
+                        dict(second_source="other")):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 settings.validate({**DUAL, **changes})
+
+    def test_existing_speakers_can_share_an_external_ha_timer(self):
+        third = dict(B, player="media_player.music_c", cast="media_player.cast_c",
+                     ma_id="pl000000000003", cast_uuid="00000000-0000-4000-8000-000000000003")
+        options = dict(DUAL, second_player=A["player"], speakers=[A, B, third])
+        settings.validate(options)
+        settings.validate({k:v for k, v in options.items() if k != "second_player"})
 
     def test_both_accounts_share_all_outputs_including_existing_installations(self):
         original, = settings.profiles(SINGLE)

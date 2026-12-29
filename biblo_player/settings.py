@@ -64,9 +64,6 @@ def validate(opts):
             raise ValueError("names")
         if not isinstance(source, str) or not re.fullmatch(SOURCE_PATTERN, source) or source == opts["source"]:
             raise ValueError("second_source")
-        timers = [s["timer"] for s in speakers if "timer" in s]
-        if len(timers) != len(set(timers)):
-            raise ValueError("timer")
 
 
 @dataclass(frozen=True)
