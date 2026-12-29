@@ -96,6 +96,8 @@ class Guard:
         self.verified = None
         self.states = {}
         self.cast = {}
+        self.blind = {}
+        self.played = {}
         self.delays = {}
         self.reasons = {}
         self.observed = {}
@@ -468,7 +470,8 @@ class Guard:
             if self.sparse:
                 self.send(self.sparse, self.feed[3])
 
-    def report(self, player, state, url, session, delay=None, start=None, request=None, reason=None):
+    def report(self, player, state, url, session, delay=None, start=None, request=None, reason=None,
+               blind=False):
         if player not in PLAYERS:
             return
         if self.stage and player == FAST:
@@ -483,6 +486,10 @@ class Guard:
                 state not in ACTIVE or (url, session) != self.verified[2]):
             self.verified = None
         self.cast[player] = (state, url, session)
+        # Decided where the report was made: our link may be gone by now.
+        self.blind[player] = blind
+        if state == "playing":
+            self.played[player] = session
         self.delays[player] = delay
         self.reasons[player] = reason
         self.observe(player)
@@ -711,10 +718,13 @@ class Guard:
             return
         self.consumed.append(s.original[0])
         s.outage, s.lost, s.rejoining = True, now, False
-        # Our own connection may outlive HA's view and still see a Stop. A
-        # rebuffer on the connection we armed on is still the stream we saw play.
-        seen = self.cast.get(s.player, ("",))
-        s.watched = "active" if seen[0] in ("playing", "buffering") and seen[1:] == s.original else ""
+        # Our own connection may outlive HA's view and still see a Stop. It may
+        # be newer than the one we armed on. A rebuffer counts only where that
+        # connection saw the stream play: any other reports its failure as idle.
+        raw, url, sid = self.cast.get(s.player, ("", "", ()))
+        s.watched = "active" if (raw in ("playing", "buffering") and url == s.original[0]
+                                 and sid[1:] == s.original[1][1:]
+                                 and sid == self.played.get(s.player)) else ""
         s.phase = "holding"
         s.task = asyncio.create_task(self.recover(s))
         print("GO! lost", LABELS[s.player] + ". Holding the story.")
@@ -732,7 +742,7 @@ class Guard:
         ma, cast = (self.states.get(entity, {}) for entity in (s.player, NATIVE[s.player]))
         c = cast.get("attributes", {})
         ours = url == s.original[0] and sid[1:] == s.original[1][1:]
-        linked = self.linked(s.player)
+        blind = self.blind.get(s.player)
         if "paused" in (raw, ma.get("state"), cast.get("state")):
             self.cancel("paused on the speaker")
         elif raw in ACTIVE and not ours or cast.get("state") in ACTIVE and (
@@ -743,7 +753,7 @@ class Guard:
             self.cancel("speaker muted")
         elif not self.solo(s.player):
             self.cancel("another speaker or a group")
-        elif self.stopped(s) or s.watched == "active" and raw == "away" and linked:
+        elif self.stopped(s) or s.watched == "active" and raw == "away" and not blind:
             # We saw the lost stream play on and end without an error: a Stop.
             self.cancel(f"stopped on the speaker ({self.ending(s)})")
         else:
@@ -754,7 +764,7 @@ class Guard:
             elif raw in ("error", "idle") and ours and s.watched:
                 # An idle that gets this far finished by itself.
                 s.watched = "error"
-            elif raw == "disconnected" or raw == "away" and not linked:
+            elif raw == "disconnected" or raw == "away" and blind:
                 s.watched = ""
             if self.quiet(s):
                 s.quiet_since = s.quiet_since or time.monotonic()

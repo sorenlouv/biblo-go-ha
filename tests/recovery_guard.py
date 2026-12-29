@@ -954,6 +954,130 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.link.calls, [])
                 self.assertIn(f"GO! recovery cancelled: stopped on the speaker ({ending})\n", self.logs.getvalue())
 
+    async def ended(self, reason, resumes, ending=None):
+        # HA shows the returned speaker idle. A stream that ended by itself is replaced.
+        self.link.state("idle")
+        if resumes:
+            await until(lambda: self.link.calls)
+            await self.loading(reason)
+            await self.started()
+            await until(lambda: "committed" in self.received)
+            return
+        self.assertIsNone(self.g.session)
+        await asyncio.sleep(.1)
+        self.assertEqual(self.link.calls, [])
+        ending = ending or f"Cast idle, {reason or 'unnamed'}"
+        self.assertIn(f"GO! recovery cancelled: stopped on the speaker ({ending})\n", self.logs.getvalue())
+
+    async def test_a_stop_is_seen_after_the_cast_channel_is_lost_a_second_time(self):
+        self.enterContext(patch.object(recovery, "QUIET", .03))
+        # The returned connection finds the lost stream buffering and is lost again
+        # before it plays. The channel alone goes, or the whole connection.
+        for title, lost, (reason, resumes) in itertools.product(
+                TITLES, (False, True), (("CANCELLED", False), ("INTERRUPTED", False), ("ERROR", True), (None, True))):
+            with self.subTest(title=title, lost=lost, reason=reason):
+                self.init()
+                self.clear_logs()
+                await self.wire(title)
+                await self.drop()
+                self.connect()
+                await self.packet("BUFFERING", media=self.old)
+                self.watch.channel_disconnected()
+                if lost:
+                    self.watch.new_connection_status(SimpleNamespace(status="LOST"))
+                self.connect()
+                await self.packet("IDLE", idleReason=reason, media=self.old)
+                await self.ended(reason, resumes)
+
+    async def test_a_connection_rejoined_before_ha_lost_the_speaker_still_sees_a_stop(self):
+        self.enterContext(patch.object(recovery, "QUIET", .03))
+        # What the rejoined connection saw of the stream before HA lost the
+        # speaker, and the reason the stream then goes idle with.
+        for title, (seen, reason, resumes) in itertools.product(TITLES, (
+                (("PLAYING",), None, False), (("PLAYING", "BUFFERING"), None, False),
+                (("PLAYING",), "CANCELLED", False), (("PLAYING",), "ERROR", True),
+                # A connection that never saw the stream play reports its failure as idle.
+                (("BUFFERING",), None, True), (("BUFFERING",), "ERROR", True),
+                (("BUFFERING",), "CANCELLED", False))):
+            with self.subTest(title=title, seen=seen, reason=reason):
+                self.init()
+                self.clear_logs()
+                await self.wire(title)
+                # HA is behind: it shows the speaker buffering, so the rejoin is not complete.
+                self.link.state("buffering")
+                self.watch.channel_disconnected()
+                self.connect()
+                await self.packet(seen[0], media=self.old)
+                for state in seen[1:]:
+                    await self.packet(state)
+                self.assertTrue(self.g.session.rejoining)
+                self.g.update(MINI, {"state": "unavailable", "attributes": {}}, time.time())
+                # Known at once: the Stop may be the next report, before the wait first looks.
+                self.assertEqual(self.g.session.watched, "active" if seen[0] == "PLAYING" else "")
+                self.g.update(NATIVE[MINI], {"state": "unavailable", "attributes": {}}, time.time())
+                self.assertEqual(self.received, ["outage"])
+                await self.packet("IDLE", idleReason=reason)
+                await self.ended(reason, resumes)
+
+    async def test_a_delta_ahead_of_the_full_status_does_not_hide_a_stop(self):
+        self.enterContext(patch.object(recovery, "QUIET", .03))
+        # The returned connection first gets a delta, which names no media.
+        for title, delta, (reason, resumes) in itertools.product(
+                TITLES, ("PLAYING", "BUFFERING", "IDLE"), (("CANCELLED", False), ("ERROR", True), (None, True))):
+            with self.subTest(title=title, delta=delta, reason=reason):
+                self.init()
+                self.clear_logs()
+                await self.wire(title)
+                await self.drop()
+                self.connect()
+                await self.packet(delta)
+                await self.packet("IDLE", idleReason=reason, media=self.old)
+                await self.ended(reason, resumes)
+
+    async def test_a_delta_ahead_of_the_full_status_still_disarms_outside_an_outage(self):
+        # It may be a pause that no full status ever confirms.
+        for title, delta in itertools.product(TITLES, ("PLAYING", "PAUSED", "IDLE")):
+            with self.subTest(title=title, delta=delta):
+                self.init()
+                await self.wire(title)
+                self.watch.channel_disconnected()
+                self.connect()
+                await self.packet(delta)
+                self.assertIsNone(self.g.session)
+                # The stream itself is still recognised, like one without a book title.
+                await self.packet("PLAYING", media=self.old)
+                self.assertEqual(self.g.cast[MINI], ("playing", self.link.url, self.watch.session))
+                self.assertIsNone(self.g.session)
+                self.assertEqual(self.link.calls, [])
+
+    async def test_a_stop_heard_just_before_the_cast_link_went_is_still_a_stop(self):
+        self.enterContext(patch.object(recovery, "QUIET", .03))
+        for title in TITLES:
+            with self.subTest(title=title):
+                self.init()
+                self.clear_logs()
+                await self.wire(title)
+                # HA loses the speaker while our own connection still plays the stream.
+                for entity in (MINI, NATIVE[MINI]):
+                    self.g.update(entity, {"state": "unavailable", "attributes": {}}, time.time())
+                self.assertEqual(self.received, ["outage"])
+                # Somebody stops it. Our connection is gone before the loop hears the empty status.
+                self.watch.receive_message(MSG, {"type": "MEDIA_STATUS", "status": []})
+                self.watch.new_connection_status(SimpleNamespace(status="LOST"))
+                await asyncio.sleep(0)
+                self.connect()
+                await self.ended(None, False, "Cast away")
+
+    async def test_losing_the_cast_link_is_never_taken_for_a_stop(self):
+        self.enterContext(patch.object(recovery, "QUIET", .03))
+        await self.wire(TITLES[1])
+        # While it loads another item, the observer no longer vouches for the stream it saw play.
+        await self.packet("BUFFERING", loadingItemId=2)
+        await self.drop()
+        self.assertEqual(self.g.cast[MINI], ("away", "", ()))
+        self.connect()
+        await self.ended("ERROR", True)
+
     async def test_cast_naming_a_stop_during_the_reconnect_is_final(self):
         self.enterContext(patch.object(recovery, "QUIET", .03))
         await self.wire()
@@ -1039,8 +1163,11 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
                 ("another stream's error", lambda: (self.g.report(MINI, "error", source(token="d"), (1, 3)),
                                                     empty()), True),
                 ("error", lambda: (ours("error"), empty()), False),
+                # The receiver said so before our connection went, whenever the loop hears it.
+                ("empty status heard late", lambda: (self.g.devices.pop(MINI), empty()), True),
                 # mDNS retired the speaker: our connection is gone, nobody stopped.
-                ("retired", lambda: (self.g.devices.pop(MINI), empty()), False))):
+                ("retired", lambda: (self.g.devices.pop(MINI),
+                                     self.g.report(MINI, "away", "", (), blind=True)), False))):
             with self.subTest(seen=seen, stop=name):
                 self.init()
                 self.clear_logs()

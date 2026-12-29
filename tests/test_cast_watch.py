@@ -1,5 +1,6 @@
 """Replay raw Cast packets, including deltas. No LAN, Cast or HA access."""
 import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -27,6 +28,24 @@ def source(player=MINI, fmt="mp3", token="a"):
 
 def item(url=source(), title="Biblo GO!"):
     return {"contentId": url, "metadata": {"title": title}}
+
+
+def named(url=source()):
+    # The stream once the shelf has published the book's title on it.
+    media = item(url, "En bog - Biblo GO!")
+    media["metadata"]["albumName"] = "Biblo GO!"
+    return media
+
+
+def status(state, mid=1, **fields):
+    return {"type": "MEDIA_STATUS", "status": [{"playerState": state, "mediaSessionId": mid, **fields}]}
+
+
+def record(events):
+    # Every report as the Guard takes it, defaults included.
+    def report(player, state, url, session, delay=None, start=None, request=None, reason=None, blind=False):
+        events.append((player, state, url, session, delay, start, request, reason, blind))
+    return report
 
 
 class PresentationClock(unittest.TestCase):
@@ -81,7 +100,7 @@ class PresentationClock(unittest.TestCase):
 class Packets(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.events = []
-        self.watch = cast.Observer(MINI, lambda *args: self.events.append(args))
+        self.watch = cast.Observer(MINI, record(self.events))
         self.start()
         await asyncio.sleep(0)
         self.events.clear()
@@ -185,6 +204,96 @@ class Packets(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertEqual(self.events[-1][1], "playing")
         self.assertNotEqual(self.watch.session, before)
+
+    async def test_a_stream_rejoined_before_it_plays_stays_bindable_after_the_next_loss(self):
+        # The channel alone, or the whole connection, is lost a second time.
+        for lost, mid, state, bound in ((False, 1, "BUFFERING", True), (True, 1, "BUFFERING", True),
+                                        (True, 1, "IDLE", True), (True, 2, "BUFFERING", False)):
+            self.start()
+            self.event("PLAYING", media=item())
+            self.event("PLAYING", media=named())
+            self.watch.channel_disconnected()
+            self.start()
+            self.event(state, media=named())
+            self.assertFalse(self.watch.armed)
+            await asyncio.sleep(0)
+            self.events.clear()
+            self.watch.channel_disconnected()
+            if lost:
+                self.watch.new_connection_status(SimpleNamespace(status="LOST"))
+            self.start()
+            # A Stop on the third connection. Nothing was seen playing, so the loss stays "away".
+            self.event("IDLE", mid, idleReason="CANCELLED", media=named())
+            await asyncio.sleep(0)
+            self.assertEqual([(e[1], e[7]) for e in self.events],
+                             [*[("away", None)]*(2+lost), ("idle", "CANCELLED") if bound else ("away", None)])
+        # Another stream bound in between ends it.
+        self.start()
+        self.event("PLAYING", media=item())
+        self.event("PLAYING", media=named())
+        self.watch.channel_disconnected()
+        self.start()
+        self.event("BUFFERING", media=named())
+        self.event("BUFFERING", 2, media=item())
+        self.watch.channel_disconnected()
+        self.start()
+        await asyncio.sleep(0)
+        self.events.clear()
+        for mid in (2, 1):
+            self.event("IDLE", mid, idleReason="CANCELLED", media=named())
+        await asyncio.sleep(0)
+        self.assertEqual([e[1] for e in self.events], ["away", "away"])
+
+    async def test_a_delta_before_the_full_status_leaves_the_rejoin_to_the_full_one(self):
+        for state, fields in (("PLAYING", {}), ("BUFFERING", {"media": {}}), ("PAUSED", {"media": None}),
+                              ("IDLE", {"idleReason": "CANCELLED"})):
+            self.start()
+            self.event("PLAYING", media=item())
+            self.event("PLAYING", media=named())
+            self.watch.channel_disconnected()
+            self.start()
+            await asyncio.sleep(0)
+            self.events.clear()
+            for _ in range(2):
+                self.event(state, **fields)
+                # Never bound by the identity. It may be somebody's pause, so it is still reported.
+                self.assertFalse(self.watch.session)
+            self.event("IDLE", idleReason="CANCELLED", media=named())
+            await asyncio.sleep(0)
+            self.assertEqual([(e[1], e[7]) for e in self.events], [("away", None)]*2 + [("idle", "CANCELLED")])
+        # An empty status still says the stream is gone.
+        self.start()
+        self.event("PLAYING", media=item())
+        self.event("PLAYING", media=named())
+        self.watch.channel_disconnected()
+        self.start()
+        await asyncio.sleep(0)
+        self.events.clear()
+        self.event("PLAYING")
+        self.watch.receive_message(MSG, {"type": "MEDIA_STATUS", "status": []})
+        self.event("PLAYING", media=named())
+        await asyncio.sleep(0)
+        self.assertEqual([e[1] for e in self.events], ["away", "away", "away"])
+
+    async def test_a_report_tells_a_lost_link_from_what_the_receiver_said(self):
+        self.event("PLAYING", media=item())
+        self.watch.receive_message(MSG, {"type": "MEDIA_STATUS", "status": []})
+        self.watch.new_connection_status(SimpleNamespace(status="LOST"))
+        self.start()
+        self.event("PLAYING", media=item())
+        self.watch.channel_disconnected()
+        # The receiver itself says its app is gone.
+        self.watch.new_cast_status(SimpleNamespace(**{**RECEIVER, "app_id": "other"}))
+        self.start()
+        self.event("PLAYING", media=item())
+        with patch.object(cast, "time", monotonic=lambda: 0):
+            self.watch.channel_disconnected()  # Delivered too late to say which.
+        await asyncio.sleep(0)
+        # Each start() is a new connection, then the receiver's status on it.
+        self.assertEqual([(e[1], e[8]) for e in self.events], [
+            ("playing", False), ("away", False), ("away", True), ("away", True), ("away", False),
+            ("playing", False), ("disconnected", True), ("away", False), ("away", True), ("away", False),
+            ("playing", False), ("away", False)])
 
     async def test_clock_only_attaches_to_verified_playing_media(self):
         self.event("BUFFERING", media=item(), currentTime=0)
@@ -343,7 +452,7 @@ class Packets(unittest.IsolatedAsyncioTestCase):
         self.event("PLAYING", 9, media=item())
         self.error(9)
         await asyncio.sleep(0)
-        self.assertEqual([(x[1], *x[7:]) for x in self.events], [
+        self.assertEqual([(x[1], x[7]) for x in self.events], [
             *(row for reason in reasons for row in (("buffering", None), ("idle", reason))),
             ("playing", None), ("error", None)])
 
@@ -516,7 +625,7 @@ class Discovery(unittest.IsolatedAsyncioTestCase):
                     patch.object(cast, "AsyncServiceBrowser", discover), \
                     patch.object(cast, "resolve", AsyncMock(side_effect=lambda z, n: (MINI, hosts[-1]))), \
                     patch.object(cast, "Chromecast") as chromecast, patch("builtins.print"):
-                task = asyncio.create_task(cast.watch(lambda *args: events.append(args), devices))
+                task = asyncio.create_task(cast.watch(record(events), devices))
                 try:
                     await until(lambda: discover.called)
                     advertise = lambda change: discover.call_args.kwargs["handlers"][0](
@@ -551,6 +660,93 @@ class Discovery(unittest.IsolatedAsyncioTestCase):
                 finally:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
+
+    @asynccontextmanager
+    async def speaker(self, devices):
+        # watch() over a fake mDNS. The speaker is found and connected, and can move.
+        zc = Mock(async_close=AsyncMock())
+        discover = Mock(return_value=Mock(async_cancel=AsyncMock()))
+        events, hosts, observers = [], [], []
+        with patch.object(cast, "AsyncZeroconf", return_value=zc), \
+                patch.object(cast, "AsyncServiceBrowser", discover), \
+                patch.object(cast, "resolve", AsyncMock(side_effect=lambda z, n: (MINI, hosts[-1]))), \
+                patch.object(cast, "Chromecast") as chromecast, patch("builtins.print"):
+            # PyChromecast 14.1.1 closes the channels of a socket it disconnects.
+            disconnect = chromecast.return_value.disconnect
+            disconnect.side_effect = lambda timeout: observers[-1].channel_disconnected()
+            task = asyncio.create_task(cast.watch(record(events), devices))
+
+            async def move():
+                hosts.append(f"192.0.2.{20 + len(hosts)}")
+                async with asyncio.timeout(1):
+                    while not discover.called:
+                        await asyncio.sleep(.001)
+                    discover.call_args.kwargs["handlers"][0](
+                        zc, cast.SERVICE, "speaker", cast.ServiceStateChange.Updated)
+                    while devices.get(MINI) in (None, *observers):
+                        await asyncio.sleep(.001)
+                observers.append(devices[MINI])
+                observers[-1].new_connection_status(SimpleNamespace(status="CONNECTED"))
+                observers[-1].new_cast_status(SimpleNamespace(**RECEIVER))
+                await asyncio.sleep(0)
+                return observers[-1]
+
+            try:
+                yield events, disconnect, move
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_a_disconnect_that_times_out_still_hands_the_lost_stream_on(self):
+        async with self.speaker({}) as (events, disconnect, move):
+            first = await move()
+            first.receive_message(MSG, status("PLAYING", media=item()))
+            first.receive_message(MSG, status("PLAYING", media=named()))
+            # A half-open socket: the worker never gets to close its channel.
+            disconnect.side_effect = TimeoutError
+            second = await move()
+            events.clear()
+            second.receive_message(MSG, status("IDLE", idleReason="CANCELLED", media=named()))
+            await asyncio.sleep(0)
+            self.assertEqual([(e[1], e[7]) for e in events], [("idle", "CANCELLED")])
+
+    async def test_a_speaker_that_moves_twice_keeps_the_stream_it_rejoined_before_it_played(self):
+        async with self.speaker({}) as (events, disconnect, move):
+            first = await move()
+            first.receive_message(MSG, status("PLAYING", media=item()))
+            first.receive_message(MSG, status("PLAYING", media=named()))
+            second = await move()
+            second.receive_message(MSG, status("BUFFERING", media=named()))
+            await asyncio.sleep(0)
+            self.assertEqual([e[1] for e in events], ["away", "away", "playing", "playing",
+                                                      "away", "disconnected", "buffering"])
+            events.clear()
+            third = await move()
+            third.receive_message(MSG, status("IDLE", idleReason="CANCELLED", media=named()))
+            await asyncio.sleep(0)
+            # Nothing was seen playing on the second socket, so its loss stays "away".
+            self.assertEqual([(e[1], e[7]) for e in events],
+                             [("away", None), ("away", None), ("idle", "CANCELLED")])
+
+    async def test_what_the_receiver_said_just_before_its_observer_retired_still_lands(self):
+        late = []
+
+        class Devices(dict):
+            def pop(self, *args):
+                # The worker reports while the loop is already retiring its observer.
+                while late:
+                    late.pop()()
+                return super().pop(*args)
+
+        async with self.speaker(Devices()) as (events, disconnect, move):
+            first = await move()
+            first.receive_message(MSG, status("PLAYING", media=item()))
+            await asyncio.sleep(0)
+            events.clear()
+            late.append(lambda: first.receive_message(MSG, {"type": "MEDIA_STATUS", "status": []}))
+            await move()
+            # The receiver's empty status, then the retired link.
+            self.assertEqual([(e[1], e[8]) for e in events[:2]], [("away", False), ("away", True)])
 
     async def test_only_configured_physical_uuid(self):
         info = Mock(port=8009, properties={b"id": cast.TARGETS[MINI][1].encode()})
