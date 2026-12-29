@@ -636,17 +636,20 @@ async function selectOutput(id, after, linked) {
   const active = speakers.connected || linked;
   const moving = active && active !== id;
   // A playing book follows the choice. A paused one waits there for Play.
-  const follow = moving && !after && lastState?.playing && !lastState.finished;
+  const follow = !!(moving && !after && lastState?.playing && !lastState.finished);
+  let agreed;
   if (moving) {
     try {
       // Leave the book alone until the new speaker can take it.
       speakers.check(id);
+      agreed = speakers.playing(id);
       if (follow && !speakers.mayReplace(id)) return;
     } catch (error) {
       return report(error);
     }
     speakers.id = active;
-    if (!await run("release", null, {}, {next:id})) return;
+    if (!await run("release", null, {timelineId:lastState?.timelineId, sleepUntil:lastState?.sleepUntil,
+      playing:follow}, {next:id})) return;
   }
   speakers.id = id;
   if (speakers.listener) {
@@ -654,7 +657,7 @@ async function selectOutput(id, after, linked) {
   }
   showPlayer();
   after?.();
-  if (follow) run("resume", null, {}, {agreed:true});
+  if (follow) run("resume", null, {}, {follow, agreed});
 }
 
 function choose(after) {
@@ -916,7 +919,7 @@ function play(action, book, options) {
   else start();
 }
 
-async function run(action, book, options = {}, {next, agreed} = {}) {
+async function run(action, book, options = {}, {next, follow, agreed} = {}) {
   if (command && action !== "stop") return;
   cancelQueueDrag();
   const seq = ++revision;
@@ -946,7 +949,8 @@ async function run(action, book, options = {}, {next, agreed} = {}) {
         const pausedId = paused && !lastState?.playing &&
           (same || ["loan","preview"].includes(action)) ? timeline : undefined;
         const reply = await api("play", {action:"prepare", output, intent:action, id:book?.id,
-          pausedId, stage:stage || undefined, sleepUntil:lastState?.sleepUntil, fromTimeline:options.fromTimeline});
+          pausedId, stage:stage || undefined, sleepUntil:lastState?.sleepUntil, fromTimeline:options.fromTimeline,
+          ...(follow && {follow, timelineId:timeline})});
         if (!current()) throw new Error("cancel");
         if ((reply.native ? !same || !pausedId : !reply.ticket) || (reply.reuse && !pausedId))
           throw new Error("changed");

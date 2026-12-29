@@ -83,15 +83,20 @@ test("an idle MA player cannot silently replace a playing Cast receiver", async 
   }
 });
 test("starts over a paused speaker or an agreed replacement without asking", async () => {
-  for (const [state, agreed] of [["paused",false],["playing",true]]) {
+  for (const [state, change, starts] of [["paused",false,true],["playing",false,true],["playing",true,false]]) {
     let asked = 0;
     const {calls, speakers, hass} = mount({globals:{window:{confirm:() => {asked++; return false;}}}});
     Object.defineProperty(speakers, "hass", {value:hass});
     hass.states[id] = {state, attributes:{source:"Biblo GO! 2", media_content_id:"other"}};
     hass.states[castAudio] = {state, attributes:{app_name:"Music Assistant", media_title:"Biblo GO! 2"}};
-    assert.equal(await speakers.connect(async () => ({ticket:"book"}), () => true, agreed), true);
-    assert.equal(asked, 0);
-    assert.deepEqual(calls.map(c => c[1]), ["play_media"]);
+    const agreed = speakers.playing(id);
+    // An answer about one story never covers the next.
+    if (change) hass.states[id].attributes.media_content_id = "newer";
+    const start = speakers.connect(async () => ({ticket:"book"}), () => true, agreed);
+    if (starts) assert.equal(await start, true);
+    else await assert.rejects(start, /cancel/);
+    assert.equal(asked, starts ? 0 : 1);
+    assert.deepEqual(calls.map(c => c[1]), starts ? ["play_media"] : []);
   }
 });
 test("leaving a speaker stops only this stream and waits for both its players", async () => {

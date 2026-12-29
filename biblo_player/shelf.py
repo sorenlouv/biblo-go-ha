@@ -860,6 +860,14 @@ class Shelf:
         held = self.rescue.held
         bound = None if held else self.link.player
         unrestored = self.restore_error and not held
+        if action == "release" or action == "prepare" and data.get("follow"):
+            # Another phone, a tap or the sleep timer can act before the book moves.
+            seen = None if page is None or moved else self.timeline_id
+            linked = self.prepared.output if self.prepared else bound
+            if (self.loading or data.get("timelineId") != seen or data.get("sleepUntil") != self.sleep_until
+                    or linked not in ((output, None) if action == "release" else (None,))
+                    or action == "release" and data.get("playing") and self.paused_at is not None):
+                return fail("changed")
         if action == "timer" and state and not state["loaded"]:
             return fail("book")
         if action == "seek":
@@ -962,7 +970,7 @@ class Shelf:
             self.intervene()
         serial = self.serial
         revision = self.rescue.revision
-        if action in ("pause", "stop", "release") and self.loading:
+        if action in ("pause", "stop") and self.loading:
             self.cancelled = True
         async with self.remote.lock:
             # Keep observing the ticket while queued behind an earlier
@@ -1046,6 +1054,8 @@ class Shelf:
                     if action != "pause":
                         # Before the old speaker reports away, which would clear the queue.
                         self.link.bind(None)
+                        # The timer tick retries if GO! fails to pause a book nobody can hear.
+                        self.cleanup_pause = True
                     await self.pause(page)
                     if (action == "release" and self.mark_key() and self.last_point
                             and not (self.completed or self.restore_error or self.save_error)):
@@ -1075,20 +1085,19 @@ class Shelf:
                     await self.rescue.publish_title(timing_only=not starting)
             return await self.remote.status(request)
 
-    def clear_queue_on_disconnect(self, player):
+    def taken_over(self, player):
         # A takeover can idle the speaker before the new source connects.
         # Keep the interrupted profile's queue throughout the other start.
         peer = self.peer
-        if peer:
-            output = peer.prepared.output if peer.prepared else (peer.pending or peer.link).player
-            if output == player:
-                return
-        self.queue.clear()
+        return bool(peer) and player == (
+            peer.prepared.output if peer.prepared else (peer.pending or peer.link).player)
 
     def capture_speaker(self, message):
         # Capture Pause and Stop immediately, even when an earlier tap
         # is still waiting for the browser to finish loading a book.
         stamp = message["at"]
+        # Decide on arrival. The other profile can stop before the browser lock is free.
+        message["taken"] = message["state"] == "away" and self.taken_over(message["player"])
         if self.prepared:
             self.prepared.observe(message)
             if self.prepared.stage and not self.prepared.expires:
@@ -1103,8 +1112,8 @@ class Shelf:
             if event == "pause":
                 self.pending.held = True
             elif event == "detach":
-                if self.queue_wait:
-                    self.clear_queue_on_disconnect(message["player"])
+                if self.queue_wait and not message["taken"]:
+                    self.queue.clear()
                 self.cancelled = True
             if event in ("pause", "detach"):
                 self.cancel_queue_wait()
@@ -1128,10 +1137,10 @@ class Shelf:
                     await self.pause(page)
                     self.sleep_until = None
                 elif event == "detach" and not held and self.rescue.key:
-                    self.rescue.hold(detached=True)
+                    self.rescue.hold(detached=not message["taken"])
                 elif event in ("pause", "detach"):
-                    if event == "detach":
-                        self.clear_queue_on_disconnect(message["player"])
+                    if event == "detach" and not message["taken"]:
+                        self.queue.clear()
                     if held and event == "pause" and message["before"] == "snapshot":
                         return
                     self.intervene()

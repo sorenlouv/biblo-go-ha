@@ -190,12 +190,19 @@ class Speakers {
     throw new Error("resume");
   }
 
-  // Ask only when the household would hear something stop.
-  mayReplace(id = this.id) {
-    const {cast, label} = this.outputs.get(id);
-    const silent = [id, cast].every(entity =>
-      ["idle", "off", "paused"].includes(this.hass?.states?.[entity]?.state));
-    return silent || window.confirm("Erstat afspilningen på " + label + "?");
+  // What a start would cut off here, or null when nothing can be heard.
+  playing(id) {
+    const states = [id, this.outputs.get(id).cast].map(entity => this.hass?.states?.[entity]);
+    if (states.some(s => !s || ["unknown", "unavailable"].includes(s.state))) throw new Error("speaker");
+    if (states.every(s => ["idle", "off", "paused"].includes(s.state))) return null;
+    return JSON.stringify(states.map(s => s.attributes?.media_content_id));
+  }
+
+  // One answer covers what played then, not something started since.
+  mayReplace(id, agreed) {
+    const playing = this.playing(id);
+    return !playing || playing === agreed ||
+      window.confirm("Erstat afspilningen på " + this.outputs.get(id).label + "?");
   }
 
   // End this shelf's stream here, so that another speaker can take the book.
@@ -209,7 +216,7 @@ class Speakers {
     this.id = next;
   }
 
-  async connect(prepare, current = () => true, agreed = false) {
+  async connect(prepare, current = () => true, agreed) {
     // A new start replaces whatever an earlier one left outstanding.
     this.sent = null;
     const output = this.id;
@@ -235,7 +242,7 @@ class Speakers {
       if (player.attributes.media_content_id !== this.source || !(sameStream || paused && idle(receiver.state)))
         throw new Error("changed");
       if (!paused) return false;
-    } else if (!agreed && !this.mayReplace()) throw new Error("cancel");
+    } else if (!this.mayReplace(output, agreed)) throw new Error("cancel");
     const target = paused && this.target(16384); // PLAY
     const stage = !!fast && !document.hidden &&
       idle(player.state) && idle(receiver?.state);

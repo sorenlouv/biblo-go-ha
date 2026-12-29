@@ -87,7 +87,7 @@ class Rescue:
         # check_timer retries Pause independently even if our task has not run.
         if self.detached:
             # The speaker left the source without a matching Cast failure.
-            self.s.clear_queue_on_disconnect(self.player)
+            self.s.queue.clear()
             self.detached = False
         if self.held:
             self.s.cleanup_pause = True

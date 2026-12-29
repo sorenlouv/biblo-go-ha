@@ -6,6 +6,8 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+from playwright.async_api import Error as BrowserError
+
 from playback import BOOK, EDITION, MINI, OTHER, OTHER_EDITION, NEST, library
 from recovery_flow import until
 from startup import LISTEN, StartupFixture
@@ -145,10 +147,31 @@ class QueueFlow(StartupFixture):
         self.assertFalse(self.s.queue.items)
         self.assertTrue((await player_state(peer.page))["playing"])
 
+    async def test_takeover_that_ended_before_its_report_was_handled_keeps_the_queue(self):
+        self.s.peer = peer = Mock(prepared=None, pending=None)
+        peer.link.player = NEST
+        await self.edit()
+        await self.event("playing", "paused")
+        message = dict(player=NEST, before="paused", state="away", at=time.time())
+        self.assertTrue(self.s.capture_speaker(message))
+        peer.link.player = None
+        await self.s.speaker_event(message)
+        self.assertIsNone(self.s.link.player)
+        self.assertEqual([x["id"] for x in self.s.queue.items], [OTHER["id"]])
+
+    async def release(self, status=200, **extra):
+        result = await self.s.play(dict(dict(action="release", output=NEST, timelineId=self.s.timeline_id,
+                                             sleepUntil=self.s.sleep_until, playing=True), **extra))
+        self.assertEqual(result.status, status)
+        return json.loads(result.body)
+
+    def follow(self, state):
+        return self.prepare(intent="resume", output=MINI, id=None, follow=True,
+                            timelineId=state["timelineId"], sleepUntil=state["sleepUntil"])
+
     async def test_moving_to_another_speaker_keeps_queue_timer_and_place(self):
         await self.edit()
-        result = await self.s.play(dict(action="release", output=NEST))
-        self.assertEqual(result.status, 200)
+        state = await self.release()
         self.assertFalse(await self.playing())
         self.assertIsNone(self.s.link.player)
         self.assertFalse(self.s.stopped)
@@ -159,8 +182,8 @@ class QueueFlow(StartupFixture):
         self.assertEqual(self.s.sleep_until, self.deadline)
         self.assertEqual(self.saved(), 610)
         # A second change of mind must not rewind the saved place further.
-        await self.s.play(dict(action="release", output=MINI))
-        reply = await self.prepare(intent="resume", output=MINI, id=None)
+        await self.release(output=MINI, playing=False)
+        reply = await self.follow(state)
         result = await self.s.play(dict(action="resume", output=MINI, ticket=reply["ticket"]))
         self.assertEqual(result.status, 200)
         self.assertTrue(await self.playing())
@@ -171,17 +194,53 @@ class QueueFlow(StartupFixture):
         self.assertEqual(self.saved(), 610)
         self.assertFalse(self.requests)
 
-    async def test_release_ends_a_start_still_loading(self):
+    async def test_stale_move_never_touches_a_newer_listen(self):
+        key = self.s.rescue.key
+        for stale in (dict(output=MINI), dict(timelineId="older"), dict(timelineId=None),
+                      dict(sleepUntil=None), dict(sleepUntil=self.deadline - 60)):
+            with self.subTest(stale=stale):
+                self.assertEqual(await self.release(409, **stale), {"error": "changed"})
+        self.assertTrue(await self.playing())
+        self.assertEqual((self.s.rescue.key, self.s.link.player), (key, NEST))
+        # Another phone is opening a book on the same shelf.
         self.ready.clear()
         starting = asyncio.create_task(self.s.play(dict(action="loan", id=OTHER["id"], output=NEST)))
         await until(lambda: self.requests)
-        release = asyncio.create_task(self.s.play(dict(action="release", output=NEST)))
-        await until(lambda: self.s.cancelled)
+        await self.release(409)
         self.ready.set()
-        result, released = await asyncio.gather(starting, release)
-        self.assertEqual((result.status, released.status), (409, 200))
-        self.assertFalse(await self.playing())
-        self.assertIsNone(self.s.link.player)
+        self.assertEqual((await starting).status, 200)
+        # A tap on the speaker came first. Do not carry a paused book on playing.
+        await self.event("playing", "paused")
+        await self.release(409)
+        await self.release(playing=False)
+
+    async def test_nothing_follows_after_the_timer_or_another_phone_acts(self):
+        state = await self.release()
+        self.s.sleep_until = time.time() - 1
+        await self.s.check_timer()
+        self.assertEqual(await self.follow(state), {"error": "changed"})
+        state = dict(state, sleepUntil=None)
+        other = await self.prepare(intent="resume", output=NEST, id=None)
+        self.assertEqual(await self.follow(state), {"error": "changed"})
+        result = await self.s.play(dict(action="resume", output=NEST, ticket=other["ticket"]))
+        self.assertEqual(result.status, 200)
+        self.assertEqual(await self.follow(state), {"error": "changed"})
+        self.assertTrue(await self.playing())
+        self.assertEqual(self.s.link.player, NEST)
+
+    async def test_failed_pause_never_leaves_an_unheard_book_running(self):
+        for action in (dict(action="release", output=NEST, sleepUntil=self.deadline), dict(action="stop")):
+            with self.subTest(action=action["action"]):
+                with patch("shelf.press_pause", side_effect=BrowserError("")):
+                    result = await self.s.play(dict(action, timelineId=self.s.timeline_id))
+                self.assertEqual(result.status, 503)
+                self.assertTrue(await self.playing())
+                await self.s.check_timer()
+                self.assertFalse(await self.playing())
+                self.assertFalse(self.s.sync_error or self.s.need_pause or self.s.cleanup_pause)
+                self.assertEqual(self.saved(), 610)
+                await self.start()
+                self.deadline = self.s.sleep_until
 
     async def open_at_library_position(self, position, *, delayed=False):
         # GO! can restore its own listening position after the transport mounts,

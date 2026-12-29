@@ -362,11 +362,40 @@ class ProfilesUI(unittest.TestCase):
         self.assertEqual(asked, ["Erstat afspilningen på Nest Mini?"] * 2)
         self.assertEqual(self.commands(), [("release", MA), ("prepare", ROOM), ("resume", ROOM)])
 
-    def test_an_unavailable_speaker_never_interrupts_the_book(self):
-        self.page.evaluate("id => hass.states[id].state = 'unavailable'", ROOM)
+    def test_a_story_started_there_during_the_move_is_not_replaced_unasked(self):
+        self.idle(1)
+        held, asked = [], []
+        self.page.route("**/play", held.append, times=1)
         self.choose("Nest Mini")
-        expect(self.ui.locator("#notice")).to_contain_text("ikke tilgængelig")
-        expect(self.ui.locator("#output")).to_contain_text("Nest Audio")
+        expect(self.ui.locator("#playback")).to_have_text("Skifter højttaler…")
+        self.page.evaluate("ids => ids.forEach(id => hass.states[id].state = 'playing')", [ROOM, MINI])
+        self.page.once("dialog", lambda d: (asked.append(d.message), d.dismiss()))
+        self.serve(held[0])
+        expect(self.ui.locator("#toggle[aria-label=Afspil]")).to_be_enabled()
+        expect(self.ui.locator("#output")).to_contain_text("Nest Mini")
+        self.assertEqual(asked, ["Erstat afspilningen på Nest Mini?"])
+        self.assertEqual(self.commands(), [("release", MA)])
+        self.assertEqual(self.page.evaluate("calls"), [["media_player", "media_stop", dict(entity_id=MA)]])
+
+    def test_a_move_names_the_book_and_timer_it_saw(self):
+        self.idle(1)
+        self.rooms[0]["sleepUntil"] = deadline = time.time() + 900
+        self.page.frame(name="shelf").evaluate("sync()")
+        self.choose("Nest Mini")
+        expect(self.ui.locator("#toggle[aria-label=Pause]")).to_be_enabled()
+        release, prepare = (data for _, data in self.actions[:2])
+        self.assertEqual((release["timelineId"], release["sleepUntil"], release["playing"]), ("track0", deadline, True))
+        self.assertEqual((prepare["timelineId"], prepare["sleepUntil"], prepare["follow"]), ("track0", deadline, True))
+
+    def test_an_unavailable_speaker_never_interrupts_the_book(self):
+        for entity in (ROOM, MINI):
+            before = self.page.evaluate("id => hass.states[id].state", entity)
+            self.page.evaluate("id => hass.states[id].state = 'unavailable'", entity)
+            self.choose("Nest Mini")
+            expect(self.ui.locator("#notice")).to_contain_text("ikke tilgængelig")
+            expect(self.ui.locator("#output")).to_contain_text("Nest Audio")
+            self.ui.locator("#notice-close").tap()
+            self.page.evaluate("([id, state]) => hass.states[id].state = state", [entity, before])
         self.assertFalse(self.page.evaluate("calls.length"))
         self.assertFalse(self.actions)
 
