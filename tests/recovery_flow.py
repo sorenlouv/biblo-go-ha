@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 TEST_TIMER = "timer.example"
 
-from playback import PlayerFixture, BOOK, OTHER, MINI, NEST
+from playback import PlayerFixture, BOOK, EDITION, OTHER, MINI, NEST
 from channel import Channel
 from main import listen
 from speaker_sync import Reports
@@ -829,28 +829,50 @@ class Flow(PlayerFixture):
         self.assertEqual((await self.start(output=MINI)).status, 200)
         self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
 
-    async def seek_during_recoverys_own_seek(self, hidden):
+    async def seek_during_recoverys_own_seek(self, hidden, position=900):
         import shelf
         import timeline
-        seek, read, entered = timeline.seek, shelf.player_state, asyncio.Event()
+        seek, read = timeline.seek, shelf.player_state
+        entered, release, moving, shown = asyncio.Event(), asyncio.Event(), False, 0
         await self.setup_player()
         async def slow(*args, **kw):
+            nonlocal moving, shown
             if entered.is_set():
                 return await seek(*args, **kw)
             entered.set()
-            await asyncio.sleep(10)
+            moving = True
+            try:
+                await release.wait()
+                return await seek(*args, **kw)
+            except asyncio.CancelledError:
+                # The time bar of an abandoned move comes back a moment later.
+                shown = time.monotonic() + .4
+                raise
+            finally:
+                moving = False
         async def reading(page):
             # GO! can hide its time bar while recovery moves it.
             state = await read(page)
-            return {**state, "duration": 0} if hidden and entered.is_set() and self.r.held else state
+            return {**state, "duration": 0} if hidden and (moving or time.monotonic() < shown) else state
         with (patch.object(recovery, "BACKOFF", (.12,)), patch("timeline.seek", slow),
               patch.object(shelf, "player_state", reading)):
             await self.failure()
             await asyncio.wait_for(entered.wait(), 5)
             # Recovery's own move marks the place unrestored until it lands.
             self.assertTrue(self.s.restore_error and self.r.held)
+            key = self.r.key
             response = await asyncio.wait_for(self.s.play(dict(
-                action="seek", timelineId=self.s.timeline_id, output=self.player, position=900)), 5)
+                action="seek", timelineId=self.s.timeline_id, output=self.player, position=position)), 5)
+            if position > 7200:
+                # Refused on the length the shelf already knows. Recovery carries on.
+                self.assertEqual(response.status, 400)
+                self.assertEqual((self.r.key, self.r.held), (key, True))
+                release.set()
+                await until(lambda: not self.r.held and self.g.session and self.g.session.phase == "armed")
+                self.assertTrue(await self.playing())
+                self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+                self.assertEqual(self.saved(), 610.25)
+                return
             self.assertEqual(response.status, 200)
             await until(lambda: self.g.session is None and not self.r.held)
         await self.s.check_timer()
@@ -865,6 +887,94 @@ class Flow(PlayerFixture):
 
     async def test_seek_while_recovery_hides_the_time_bar_is_honoured_and_ends_recovery(self):
         await self.seek_during_recoverys_own_seek(hidden=True)
+
+    async def test_seek_beyond_the_end_while_recovery_hides_the_time_bar_changes_nothing(self):
+        await self.seek_during_recoverys_own_seek(hidden=True, position=7201)
+
+    async def play_now(self):
+        # "Afspil nu" on another loan, in a choice dialog opened before the failure.
+        key = self.r.key
+        response = await self.start(OTHER, self.player, fromTimeline=self.s.timeline_id)
+        self.assertEqual(response.status, 200)
+        self.assertFalse(self.r.held)
+        await until(lambda: self.g.session and self.g.session.key == self.r.key != key)
+        # Nothing of the recovery it ended touches either book afterwards.
+        await asyncio.sleep(.2)
+        self.assertEqual(self.s.current["id"], OTHER["id"])
+        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertTrue(await self.playing())
+        self.assertEqual(self.saved(), 610.25)
+
+    async def test_play_now_during_recoverys_own_seek_is_honoured_and_ends_recovery(self):
+        await self.setup_player()
+        entered = asyncio.Event()
+        async def seek(*args, **kw):
+            await self.move(12)
+            entered.set()
+            await asyncio.sleep(10)
+        with patch.object(recovery, "BACKOFF", (.12,)), patch("timeline.seek", seek):
+            await self.failure()
+            await asyncio.wait_for(entered.wait(), 5)
+            # Recovery has released the speaker and its own move is under way.
+            self.assertTrue(self.r.held and self.s.restore_error and not self.s.link.player)
+            await self.play_now()
+        self.assertEqual(len(self.link.calls), 1)
+
+    async def test_play_now_before_recovery_commits_is_honoured_and_ends_recovery(self):
+        await self.setup_player()
+        done = asyncio.Event()
+        send = self.r.send
+        def delay_done(verb, *args):
+            if verb == "done":
+                done.set()
+            else:
+                send(verb, *args)
+        self.r.send = delay_done
+        with patch.object(recovery, "BACKOFF", (.12,)):
+            await self.failure()
+            await asyncio.wait_for(done.wait(), 3)
+            # Recovery has bound the speaker again. Ending it releases the speaker once more.
+            self.assertTrue(self.r.held and self.s.link.player == MINI)
+            await self.play_now()
+        self.assertEqual(len(self.link.calls), 1)
+
+    async def test_request_behind_the_tick_that_finishes_recoverys_pause_is_honoured(self):
+        import timeline
+        seek = timeline.seek
+        for action in ("resume", "prepare"):
+            with self.subTest(action=action), patch.object(recovery, "BACKOFF", (.12,)):
+                await self.fresh()
+                self.marks.clear(BOOK["id"], EDITION)
+                await self.setup_player()
+                entered = asyncio.Event()
+                async def slow(*args, **kw):
+                    if entered.is_set():
+                        return await seek(*args, **kw)
+                    entered.set()
+                    await asyncio.sleep(10)
+                with patch("timeline.seek", slow):
+                    await self.failure()
+                    await asyncio.wait_for(entered.wait(), 5)
+                    # The app's own tick waits for the browser when the tap arrives.
+                    tick = asyncio.create_task(self.s.check_timer())
+                    await asyncio.sleep(.05)
+                    self.assertFalse(tick.done())
+                    body = dict(action="resume", sample=False, output=self.player)
+                    if action == "prepare":
+                        body = dict(action="prepare", intent="resume", output=self.player,
+                                    sleepUntil=self.s.sleep_until)
+                    response = await asyncio.wait_for(self.s.play(body), 8)
+                    await tick
+                self.assertEqual(response.status, 200)
+                if action == "prepare":
+                    self.assertIn("ticket", json.loads(response.body))
+                    self.assertFalse(await self.playing())
+                    self.s.intervene()
+                    continue
+                # The accepted Play is watched like any other.
+                self.assertTrue(await self.playing())
+                await until(lambda: self.g.session and self.g.session.key == self.r.key)
+                self.assertTrue(self.r.tracking())
 
     async def test_timer_during_delay(self):
         await self.setup_player()

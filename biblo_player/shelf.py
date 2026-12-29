@@ -134,7 +134,7 @@ class Shelf:
         self.serial = 0
         self.sync_error = False
         self.forget()
-        self.loading = False
+        self.loading = self.moving = False
         self.cancelled = False
 
     def cancel_queue_wait(self):
@@ -149,8 +149,9 @@ class Shelf:
         self.rescue.cancel()
 
     def at_end(self, state):
-        if self.replay_pending:
-            # An abandoned open or move left the player somewhere arbitrary.
+        if self.replay_pending and self.last_point:
+            # An abandoned open or move left the player somewhere arbitrary,
+            # which says nothing while a saved place waits to be restored.
             return self.completed
         if finished(state):
             return True
@@ -420,15 +421,17 @@ class Shelf:
             return self.current["id"], self.edition
         return None
 
-    def can_queue(self):
-        return bool(self.mark_key() and self.link.player and not self.completed
-                    and not self.loading and not self.prepared and not self.restore_error)
+    def can_queue(self, held=False):
+        # held: the caller ends a held recovery, so the speaker that recovery
+        # released and its own unfinished seek do not count against the book.
+        return bool(self.mark_key() and (self.link.player or held) and not self.completed
+                    and not self.loading and not self.prepared and (held or not self.restore_error))
 
-    def valid_selection(self, data, page):
+    def valid_selection(self, data, page, held=False):
         if data["fromTimeline"] != self.timeline_id or not self.matches(page):
             return False
         # A failed handoff can be retried explicitly from the queue page.
-        if self.can_queue():
+        if self.can_queue(held):
             return True
         if not self.completed or not self.queue.failed or self.loading or self.prepared or not self.queue.items:
             return False
@@ -635,7 +638,8 @@ class Shelf:
         self.paused_at = time.monotonic()
         self.was_playing = False
         # A failed or unconfirmed move must not leak into a later checkpoint.
-        self.restore_error = True
+        # While its request runs it is a move under way, which a newer tap may end.
+        self.restore_error = self.moving = True
         state = await timeline.wait_ready(page)
         duration = state["duration"]
         if (not self.matches(page) or target > duration or
@@ -837,10 +841,12 @@ class Shelf:
                 # Without a reading, the locked handler decides as before.
                 async with asyncio.timeout(.5):
                     state = await player_state(page)
+        latest = None
         with suppress(BrowserError):
-            if self.remote.page is not page:
-                # Another tab took over during the reading. The locked handler decides.
-                page, state = self.remote.page, None
+            latest = self.remote.page
+        if latest is not page:
+            # Another tab took over during the reading, or none is left. The locked handler decides.
+            page, state = latest, None
         # No await below: the caller intervenes on exactly the state checked here.
         moved = page is not None and not self.matches(page)
         # As after intervene(): cancelling a held recovery releases its speaker
@@ -855,9 +861,14 @@ class Shelf:
             if (self.loading or not self.current or moved or unrestored
                     or data.get("timelineId") != self.timeline_id or bound and output != bound):
                 return fail("changed")
-            if state and (data["position"] > state["duration"] if state.get("duration") else not held):
+            duration = state and state.get("duration")
+            if state and held and not duration:
+                # The shelf knows the length from recovery's pause or the saved place.
+                duration = (self.paused_point and self.paused_point[2]
+                            or self.last_point and self.last_point["duration"])
+            if state and (data["position"] > duration if duration else not held):
                 return fail("position", 400)
-        if "fromTimeline" in data and (not page or not self.valid_selection(data, page)):
+        if "fromTimeline" in data and (not page or not self.valid_selection(data, page, held)):
             return fail("changed")
         if action == "prepare" and self.sleep_until and time.time() >= self.sleep_until:
             return fail("changed")
@@ -865,7 +876,7 @@ class Shelf:
             if moved:
                 return fail("refresh")
             intent, book_id = "loan", self.current["id"]
-        elif action == "resume" and (unrestored and not self.loading or self.current and moved):
+        elif action == "resume" and (unrestored and not self.moving or self.current and moved):
             # A move still under way is ended by this request, not a failed one.
             return fail("restore")
         if intent in ("loan", "preview") or action == "restart":
@@ -913,7 +924,7 @@ class Shelf:
                 await asyncio.sleep(.025)
             if serial != self.serial and not self.link.held:
                 return fail("changed")
-        p = None
+        p, held = None, False
         if "ticket" in data:
             p = self.prepared
             if (not p or data["ticket"] != p.ticket or output != p.output or action != p.intent
@@ -940,6 +951,9 @@ class Shelf:
             error = await self.refusal(action, data)
             if error is not None:
                 return error
+            # Ending a held recovery leaves its speaker released and its seek
+            # unfinished. The locked handler must not take those for a change.
+            held = self.rescue.held
             self.intervene()
         serial = self.serial
         revision = self.rescue.revision
@@ -963,7 +977,7 @@ class Shelf:
             page = self.remote.page
             try:
                 if "fromTimeline" in data and not p and (
-                        serial != self.serial or not self.valid_selection(data, page)):
+                        serial != self.serial or not self.valid_selection(data, page, held)):
                     return fail("changed")
                 if (action == "prepare" or p) and (serial != self.serial or
                         self.sleep_until and time.time() >= self.sleep_until):
@@ -977,6 +991,11 @@ class Shelf:
                     self.loading = True
                     self.pending = self.link
                     state = await player_state(page)
+                    until = time.monotonic() + 2
+                    while held and not state.get("duration") and time.monotonic() < until:
+                        # The seek of the recovery just ended can hide the time bar a moment longer.
+                        await asyncio.sleep(.1)
+                        state = await player_state(page)
                     if not state.get("duration") or target > state["duration"]:
                         return fail("position", 400)
                     play = (state["playing"] and not self.cleanup_pause and not self.need_pause
@@ -1027,6 +1046,8 @@ class Shelf:
             except (BrowserError, TimeoutError):
                 return fail("preview" if action == "preview" else "player", 503)
             finally:
+                # A place this request leaves unrestored is a failed move from here on.
+                self.moving = False
                 if p and p.page:
                     await self.close_background(p.page)
                 self.loading = False
@@ -1212,7 +1233,10 @@ class Shelf:
                     print("GO! sleep timer expired.")
                 elif self.link.expired():
                     print("GO! speaker reports timed out.")
-                self.intervene()
+                if expired or self.need_pause or self.link.expired() or self.rescue.key:
+                    self.intervene()
+                # Otherwise this only finishes the pause of a recovery that a
+                # request has ended. That request may be next in line.
                 if self.link.expired() or self.need_pause:
                     self.sync_error = True
                 self.link.bind(None)

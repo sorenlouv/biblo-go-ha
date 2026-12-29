@@ -218,6 +218,46 @@ class QueueFlow(StartupFixture):
         self.assertEqual(self.s.current["id"], OTHER["id"])
         self.assertFalse(self.s.queue.failed or self.link.calls)
 
+    async def test_play_now_on_an_idle_speaker_during_recovery_ends_it(self):
+        # The choice dialog opened on a live book. Its speaker failed before the tap.
+        chosen = self.s.timeline_id
+        self.link.error()
+        await until(lambda: self.s.rescue.held and self.s.paused_at)
+        # Adding to the queue is another request. It still waits for the book to play.
+        await self.edit(status=409)
+        self.assertTrue(self.s.rescue.held)
+        reply = await self.prepare(OTHER, fromTimeline=chosen)
+        self.assertIn("ticket", reply)
+        self.assertFalse(self.s.rescue.key or self.g.session)
+        self.assertEqual(await self.page.evaluate("played"), [0])
+        result = await self.s.play(dict(action="loan", id=OTHER["id"], sample=False, output=NEST,
+                                        fromTimeline=chosen, ticket=reply["ticket"]))
+        self.assertEqual(result.status, 200)
+        self.assertEqual(self.s.current["id"], OTHER["id"])
+        self.assertEqual(await self.remote.page.evaluate("played"), [0])
+        self.assertEqual(self.saved(), 610)
+        self.assertFalse(self.link.calls)
+
+    async def test_abandoned_open_at_its_end_with_no_saved_place_is_a_finished_book(self):
+        reply = await self.prepare(OTHER)
+        mount, later = loans.open_loan, []
+
+        async def mounted(page, *args, **kwargs):
+            await mount(page, *args, **kwargs)
+            # GO! restores its own place: the end of a loan the shelf holds no place for.
+            await page.evaluate("slider.setAttribute('aria-valuenow', 7200)")
+            serial = self.s.serial
+            later.append(asyncio.create_task(self.s.play(dict(action="stop"))))
+            await until(lambda: self.s.serial != serial)
+
+        with patch("loans.open_loan", side_effect=mounted):
+            result = await self.redeem(reply, OTHER)
+        self.assertEqual(json.loads(result.body), {"error": "changed"})
+        state = json.loads((await later[0]).body)
+        self.assertEqual((state["book"]["id"], state["playing"], state["finished"]), (OTHER["id"], False, True))
+        self.assertEqual((await self.redeem(await self.prepare(OTHER), OTHER)).status, 200)
+        self.assertEqual(await self.remote.page.evaluate("played"), [0])
+
     async def test_stop_supersedes_play_now_waiting_on_the_browser(self):
         await self.edit()
         serial = self.s.serial

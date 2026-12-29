@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "biblo_player"))
 from aiohttp import web
@@ -78,13 +78,13 @@ class PlayerFixture(unittest.IsolatedAsyncioTestCase):
         self.s.cache = library()
         self.marks = self.s.marks
 
-    async def start(self, book=BOOK, output=NEST, duration=7200, *, restart=False):
+    async def start(self, book=BOOK, output=NEST, duration=7200, *, restart=False, **extra):
         async def open_book(page, *args, **kwargs):
             await page.goto("about:blank")
             await page.set_content(PLAYER.replace("7200", str(duration)))
         with patch("loans.open_loan", side_effect=open_book):
             return await self.s.play({"action":"restart" if restart else "loan",
-                                      "sample":False, "id":book["id"], "output":output})
+                                      "sample":False, "id":book["id"], "output":output, **extra})
 
     async def move(self, position):
         await self.page.evaluate('p => slider.setAttribute("aria-valuenow", p)', str(position))
@@ -321,6 +321,32 @@ class Playback(PlayerFixture):
         self.assertFalse(self.s.restore_error)
         self.assertTrue(await self.playing())
 
+    async def test_resume_after_a_samples_failed_move_leaves_another_start_alone(self):
+        await self.start()
+        self.s.current = {**BOOK, "sample": True}
+        self.s.suggestions[BOOK["id"]] = BOOK
+        self.s.edition = self.s.last_point = None
+        with patch("timeline.seek", return_value=False):
+            await self.refuse(dict(action="seek", timelineId=self.s.timeline_id, output=NEST, position=15),
+                              409, "restore")
+        self.assertTrue(self.s.restore_error)
+        pause, entered, release = self.s.pause, asyncio.Event(), asyncio.Event()
+        async def waiting(page):
+            entered.set()
+            await release.wait()
+            await pause(page)
+        with patch.object(self.s, "pause", waiting):
+            starting = asyncio.create_task(self.start(OTHER))
+            await asyncio.wait_for(entered.wait(), 5)
+            # The failed move is none under way. This Play is refused and ends nothing.
+            serial = self.s.serial
+            await asyncio.wait_for(self.refuse(dict(action="resume", output=NEST), 409, "restore"), 3)
+            self.assertEqual(self.s.serial, serial)
+            release.set()
+            self.assertEqual((await starting).status, 200)
+        self.assertEqual(self.s.current["id"], OTHER["id"])
+        self.assertTrue(await self.playing())
+
     def refused(self):
         unknown = "work-of:870970-basis:9999"
         return [(dict(action="seek", timelineId=self.s.timeline_id, output=NEST, position=7201), 400, "position"),
@@ -386,6 +412,11 @@ class Playback(PlayerFixture):
             self.assertEqual((await asyncio.wait_for(self.seek(300), 3)).status, 200)
         self.assertEqual(self.saved(), 300)
         self.assertNotIn(self.s.rescue.key, (None, key))
+
+    async def test_early_reading_of_a_tab_that_closed_decides_nothing(self):
+        # No player is loaded, so this reading alone would refuse a sleep timer.
+        type(self.remote).page = PropertyMock(side_effect=[self.page, BrowserError("closed")])
+        self.assertIsNone(await self.s.refusal("timer", {"minutes": 15}))
 
     async def test_refused_request_keeps_a_waiting_ticket(self):
         # No player is loaded yet, so a sleep timer cannot be honoured.
