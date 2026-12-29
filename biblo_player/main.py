@@ -1,4 +1,4 @@
-"""HA ingress remote for each persistent Biblo browser. Start via run.sh."""
+"""HA ingress for the Biblo shelves and headless players. Start via run.sh."""
 
 import asyncio
 import logging
@@ -19,15 +19,9 @@ import onboarding
 from signin import SignIn
 from settings import NATIVE, PROFILES, TARGETS, USERS
 import shelf
-from policy import HEIGHT, WIDTH, LINKS, HOME, allowed, authorized, valid
+from policy import HEIGHT, WIDTH, HOME, allowed, authorized
 
 HERE = Path(__file__).parent
-FOCUS = """() => {
-    const el = document.activeElement;
-    return !!el && (el.isContentEditable || el.tagName === 'TEXTAREA' ||
-      (el.tagName === 'INPUT' && ['text', 'search', 'tel', 'number',
-       'email', 'password', 'url'].includes(el.type)));
-}"""
 HEADERS = {
     "Cache-Control": "private, no-store",
     "Referrer-Policy": "no-referrer",
@@ -74,7 +68,7 @@ class Remote:
         try:
             await self.page.goto(HOME, wait_until="commit", timeout=15000)
         except BrowserError:
-            print("Library unavailable at startup. Retry with Home.")
+            print("Library unavailable at startup. Refresh the shelf to retry.")
 
     @web.middleware
     async def ingress(self, request, handler):
@@ -91,26 +85,7 @@ class Remote:
     async def static(self, request):
         # Only the explicit static routes registered below reach this handler.
         route = request.path.removeprefix(self.profile.prefix)
-        if route == "/browser":
-            await self.signin.dismiss_own_form("ingress:" + request.headers["X-Remote-User-Name"])
-            if self.signin.active:
-                raise web.HTTPConflict()
-            # A parent may sign out or change account in GO!. Leave the
-            # development login paused across restarts until confirmed.
-            self.pause_local_login()
-            self.shelf.clear_library()
-        name = {"/": "index.html", "/browser": "browser.html"}.get(route, route[1:])
-        return web.FileResponse(HERE / name)
-
-    async def frame(self, request):
-        if self.signin.active:
-            raise web.HTTPConflict()
-        async with self.lock:
-            page = self.page
-            focused = await page.evaluate(FOCUS)
-            image = await page.screenshot(type="jpeg", quality=78, timeout=3000)
-        return web.Response(body=image, content_type="image/jpeg",
-                            headers={"X-Biblo-Input": "1" if focused else "0"})
+        return web.FileResponse(HERE / (route[1:] or "index.html"))
 
     async def status(self, request):
         data = report(SECOND_SIGNAL) if self.profile.second else report()
@@ -156,16 +131,16 @@ class Remote:
         return data
 
     @staticmethod
-    def same_origin(request, *, allow_http=False):
+    def same_origin(request):
         headers = request.headers
         host = headers.get("X-Forwarded-Host")
         scheme = headers.get("X-Forwarded-Proto")
-        return (host and (scheme == "https" or (allow_http and scheme == "http"))
+        return (host and scheme in ("http", "https")
                 and headers.get("Origin") == f"{scheme}://{host}"
                 and headers.get("Sec-Fetch-Site", "same-origin") == "same-origin")
 
     async def login(self, request):
-        if not self.same_origin(request, allow_http=True):
+        if not self.same_origin(request):
             raise web.HTTPForbidden()
         data = await self.input_data(request)
         owner = "ingress:" + request.headers["X-Remote-User-Name"]
@@ -197,68 +172,16 @@ class Remote:
         except OSError:
             raise web.HTTPServiceUnavailable() from None
 
-    async def control(self, request):
-        data = await self.input_data(request)
-        if not valid(data):
-            raise web.HTTPBadRequest()
-        if data["action"] == "text" and not self.same_origin(request):
-            raise web.HTTPForbidden()
-        if self.signin.active:
-            raise web.HTTPConflict()
-        # A status check may have confirmed the old account since this
-        # browser was opened. Never undo a subsequent deliberate sign-out.
-        if data["action"] in ("click", "key", "text"):
-            self.pause_local_login()
-        self.shelf.intervene()
-        async with self.lock:
-            if self.shelf.cleanup_pause:
-                await self.shelf.pause(self.page)
-            await self.perform(data)
-        return web.json_response({"ok": True})
-
-    async def perform(self, data):
-        action = data["action"]
-        page = self.page
-        if action in LINKS or action in ("back", "reload"):
-            await self.shelf.checkpoint()
-            self.shelf.forget()
-        if action in LINKS:
-            # Close any authentication popup before intentionally changing the book.
-            for popup in self.tabs[1:]:
-                await popup.close()
-            page = self.page
-            await page.goto(LINKS[action], wait_until="commit")
-        elif action == "reload":
-            await page.reload(wait_until="commit")
-        elif action == "back":
-            if len(self.tabs) > 1:
-                await page.close()
-            else:
-                await page.go_back(wait_until="commit")
-        elif action == "click":
-            await page.mouse.click(data["x"], data["y"])
-        elif action == "scroll":
-            await page.mouse.move(data["x"], data["y"])
-            await page.mouse.wheel(0, data["dy"])
-        elif action == "pause":
-            await self.shelf.pause(page)
-        elif action == "key":
-            await page.keyboard.press(data["key"])
-        elif action == "text":
-            if not allowed(page.url, True) or not await page.evaluate(FOCUS):
-                raise web.HTTPConflict()
-            await page.keyboard.insert_text(data["text"])
-
     def routes(self, app):
         # Bind each URL to one immutable account. Selecting a room on one
         # phone cannot retarget another client's outstanding requests.
         prefix = self.profile.prefix
-        for route in ["/", "/browser", "/app.js", "/app.css", "/shelf.js", "/shelf.css",
+        for route in ["/", "/shelf.js", "/shelf.css",
                       "/speakers.js", "/volume.js", "/queue.js", "/rooms.js"]:
             app.router.add_get(prefix + route, self.static)
-        for route, handler in (("/frame", self.frame), ("/status", self.status), ("/books", self.shelf.books)):
+        for route, handler in (("/status", self.status), ("/books", self.shelf.books)):
             app.router.add_get(prefix + route, handler)
-        for route, handler in (("/login", self.login), ("/control", self.control), ("/speaker", self.speaker),
+        for route, handler in (("/login", self.login), ("/speaker", self.speaker),
                                ("/search", self.shelf.search), ("/queue", self.shelf.edit_queue),
                                ("/play", self.shelf.play)):
             app.router.add_post(prefix + route, handler)

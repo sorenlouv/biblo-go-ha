@@ -9,7 +9,7 @@ Tilføj højttaleren i både Music Assistant (Chromecast) og Google Cast.
 1. Vælg din kommune på [biblogo.dk](https://biblogo.dk/), og kopiér adressen på bibliotekets GO!-side.
 2. Indsæt adressen i Biblo GO! i Home Assistant, og vælg højttalere.
 3. Vælg **Gem og genstart appen**.
-4. Vælg **Log ind i GO!** på boghylden.
+4. Vælg **Log ind** på boghylden.
 
 Slå **Vis opsætning** (`setup`) til under **Konfiguration**, og genstart appen for at ændre opsætningen.
 
@@ -32,9 +32,9 @@ Hver konto har egne lån, bogmærker, kø og sovetimer. Tryk på personikonet
 og vælg et navn for at logge ind eller ud på den konto. Under **Navne og
 højttalere** kan du bytte højttalere eller vælge **Brug kun den første
 konto igen**. Log først ud af den anden konto, hvis du vil afslutte dens
-session. Deaktivering bevarer dens browserprofil, bogmærker og lydkilde.
+session. Deaktivering bevarer kontoens profil, bogmærker og lydkilde.
 
-Den anden konto bruger en ekstra Firefox-browser og en separat VBAN-modtager
+Den anden konto bruger sin egen afspiller og en separat VBAN-modtager
 i Music Assistant, **Biblo GO! 2** på lokal UDP-port 6981. Opsætningen
 opretter modtageren, hvis den mangler. Den første bruger fortsat port 6980.
 
@@ -46,7 +46,7 @@ via Home Assistant til Bibliotekslogin. De gemmes ikke i appens indstillinger.
 Login virker både med HTTP og HTTPS. Med HTTP sendes dit bruger-id og din
 pinkode ukrypteret fra din enhed til Home Assistant. Forbindelsen videre
 til Bibliotekslogin bruger altid HTTPS.
-Firefox på Home Assistant beholder din session, når du lukker siden på telefonen.
+Du forbliver logget ind, når du lukker siden på telefonen.
 Biblioteket kan kræve nyt login efter en genstart eller opdatering.
 
 Tryk på personikonet og vælg **Log ud**, også mens du lytter eller har sat
@@ -55,10 +55,10 @@ ud, gemmer appen din plads, stopper afspilningen og rydder køen og sovetimeren
 for alle, der bruger den konto. Hvis appen ikke kan gemme din plads,
 får du besked og bliver stadig logget ud.
 
-Vælg **Åbn GO! i browseren** under personikonet for at håndtere
-beskeder fra biblioteket. Vend tilbage med **Til boghylden**.
-Hvis du skal skrive i selve GO!-browseren, kræver det HTTPS.
-Åbning af browseren rydder køen. Det gør personikonet alene ikke.
+Hvis appen ikke kan se, om du er logget ind, kan du vælge **Prøv igen**
+eller **Log ud** under personikonet.
+Hvis biblioteket kræver en ekstra bekræftelse, kan du ikke give den på
+boghylden. Kontakt biblioteket, hvis du har brug for hjælp.
 
 ## Afspil flere lydbøger i træk
 
@@ -77,8 +77,8 @@ Sovetimeren gælder for hele køen. Hvis du ser
 Du kan først fjerne en bog eller ændre rækkefølgen. Når du opdaterer dine lån,
 forsvinder afleverede og udløbne lån fra køen.
 
-Alle på samme konto deler køen. Pause bevarer den. Stop, genstart af appen og åbning
-af GO! i browseren rydder den.
+Alle på samme konto deler køen. Pause bevarer den. Køen ryddes, når du
+trykker på **Stop**, logger ud eller genstarter appen.
 
 ## Lydstyrke på Android
 
@@ -93,7 +93,7 @@ Tilføj andre administratorers Home Assistant-brugernavne under **Konfiguration 
 Alle med adgang til appen kan bruge begge konti og se deres lån og bogmærker.
 
 Bogtitler kan vises på Cast-enheder og i Home Assistants historik.
-Browserprofiler og bogmærker indgår ikke i appens backup.
+Login-sessioner og bogmærker indgår ikke i appens backup.
 
 ### Valgfrit login under udvikling
 
@@ -103,8 +103,8 @@ En administrator kan oprette undermappen `login` som root med rettighederne
 Den er som standard slået fra og åbner ingen netværksport. Den tilbyder kun
 status, kontrol af login og en enkelt loginhandling til en lokal root-proces.
 Den lokale funktion gælder kun den første konto og kræver ro på begge hylder.
-Når du logger ud eller åbner GO! i browseren på den første konto, sætter
-appen automatisk login på pause. Du kan bekræfte dit kontovalg på den
+Når du logger ud af den første konto, sætter appen automatisk login på
+pause. Du kan bekræfte dit kontovalg på den
 betroede computer for at logge ind én gang. Hvis et automatisk login
 bliver afbrudt eller afvist, skal du selv logge ind på boghylden.
 Brug kun funktionen, hvis du har tillid til alle apps med root-adgang til mappen.

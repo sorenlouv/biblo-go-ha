@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from playwright.async_api import ElementHandle, Error as BrowserError, Page
 
 import loans
-from policy import HOME, LINKS
+from policy import HOME, PROFILE_URL
 from shelf import player_state
 
 PROVIDER = "https://login.bib.dk"
@@ -120,7 +120,6 @@ class SignIn:
         # signs out. Its old result must not re-enable automatic login.
         if revision != self.shelf.library_revision:
             return "unknown"
-        # Also recognize a parent who completed a challenge in GO!.
         self.confirmed()
         return "signed-in"
 
@@ -278,7 +277,7 @@ class SignIn:
             return False
         # The Login button alone can be temporary. GO! redirects guests
         # away from the protected profile to the front page.
-        profile = await page.goto(LINKS["loans"], wait_until="domcontentloaded", timeout=15000)
+        profile = await page.goto(PROFILE_URL, wait_until="domcontentloaded", timeout=15000)
         if (not profile or not profile.ok or not profile.request.redirected_from
                 or page.url.split("?", 1)[0] != HOME):
             return False

@@ -34,7 +34,8 @@ async def player():
         await page.route("**/*", lambda route: route.fulfill(content_type="text/html", body="<title>GO!</title>"))
         await page.goto(main.HOME)
         await page.evaluate("name => localStorage.setItem('reader', name)", self.profile.name)
-        assert (await self.frame(None)).content_type == "image/jpeg"
+        assert await page.title() == "GO!"
+        assert not json.loads((await self.status(None)).text)["loaded"]
 
     async def exercise(shelf):
         page = shelf.remote.page

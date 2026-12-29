@@ -69,14 +69,14 @@ article:nth-child(3n) .cover {background:#e8a8703d}
 #empty svg {width:48px;height:48px;margin-bottom:16px}
 #empty p {margin-top:8px;font-size:16px}
 #empty .pill {width:max-content}
-#empty a,#outputs button:active {background:var(--button);color:white}
+#library-action,#outputs button:active {background:var(--button);color:white}
 main {padding-bottom:32px}
 body:has(footer.volume-only) {--footer-height:61px}
 body:has(footer:not([hidden])) main {padding-bottom:calc(var(--footer-height, 166px) + 32px + env(safe-area-inset-bottom))}
 #notice {position:fixed;left:50%;transform:translateX(-50%);bottom:calc(18px + env(safe-area-inset-bottom));background:#182f2c;color:white;border-radius:16px;gap:12px;padding:8px 14px;font-size:14px;z-index:2;max-width:620px;width:94%;box-shadow:0 5px 25px #0002}
 #notice span {flex:1}
-#notice a {color:var(--accent)}
-#notice button {font-size:24px;width:32px}
+#notice-login {color:var(--accent)}
+#notice-close {font-size:24px;width:32px}
 body:has(footer:not([hidden])) #notice {bottom:calc(var(--footer-height, 166px) + 21px + env(safe-area-inset-bottom))}
 footer {position:fixed;z-index:1;bottom:0;inset-inline:0;background:var(--surface);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);box-shadow:0 -4px 26px #14292309}
 #player {padding-block:13px;display:grid;gap:10px 12px;grid-template-columns:minmax(0,1fr) auto}
@@ -195,7 +195,7 @@ nav:has(#show-queue[aria-pressed=true]) {position:sticky;top:0;background:var(--
 #privacy {font-size:13px;margin:14px 0 18px;line-height:1.45}
 #signin [type=submit],#retry-login,#logout {width:100%;background:var(--button);color:white;min-height:48px;border-radius:26px;margin-bottom:0}
 #logout {margin-top:18px}
-#advanced {display:flex;margin:12px 0 -8px}
+#retry-login:not([hidden]) + #logout {margin-top:10px;background:var(--pale);color:var(--ink)}
 
 /* The shared shelf keeps its existing footprint. Only the picker expands. */
 #mine.named {min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}

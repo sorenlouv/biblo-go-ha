@@ -208,7 +208,7 @@ class Shelf:
 
     def visible(self, page):
         # Firefox publishes a new page before new_page() returns it. Neither
-        # the profile nor an uncommitted book may become the remote control.
+        # the profile nor an uncommitted book may become the active player.
         return page not in self.hidden and (self.opening is None or page in self.opening)
 
     async def background_page(self):
@@ -327,7 +327,7 @@ class Shelf:
             try:
                 async with asyncio.timeout(45):
                     books = await loans.get_loans(profile)
-                # The account view may have opened during this read.
+                # The account may have changed during this read.
                 if revision != self.library_revision:
                     raise loans.LoanError("refresh")
                 self.cache = books
@@ -460,7 +460,7 @@ class Shelf:
             state = await player_state(page)
         if not state.get("loaded") or not state.get("duration"):
             return
-        # Manual navigation in the account view can replace this player.
+        # Navigation can replace the player while its position is being read.
         if page.url != self.bound_url:
             return
         pos, duration = state["position"], state["duration"]

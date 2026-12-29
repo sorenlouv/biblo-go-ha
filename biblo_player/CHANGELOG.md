@@ -1,6 +1,5 @@
-## 1.5.0
+## 1.5.1
 
-- Lyt til to forskellige bøger samtidig på hver sin højttaler med to lånerkonti fra samme bibliotek.
-- Tilføj en konto under personikonet. Hver konto har sin egen boghylde, kø, sovetimer og egne bogmærker.
-- Tryk på højttalernavnet for at skifte hylde eller sætte den anden bog på pause.
-- Bruger du Androids fysiske lydstyrkeknapper, skal du også opdatere den valgfrie Home Assistant-pakke for at styre den anden højttaler.
+- Login, logout og fejlbeskeder bliver på boghylden for begge konti.
+- Hvis dine lån ikke kan hentes, kan du vælge **Prøv igen**. Du kan stadig søge efter lydbøger.
+- Hvis appen ikke kan se, om du er logget ind, kan du stadig vælge **Log ud** under personikonet.

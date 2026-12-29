@@ -9,7 +9,7 @@ from urllib.parse import quote
 from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
 from catalogue import WORK_ID, cover_url, work_url
-from policy import HOME, LINKS
+from policy import HOME, PROFILE_URL
 
 _OTHER_MEDIA = {"EBOOK", "BOOK_ELECTRONIC", "COMIC_ONLINE", "COMIC_ELECTRONIC",
                 "GRAPHIC_NOVEL_ONLINE", "GRAPHIC_NOVEL_ELECTRONIC", "PICTURE_BOOK_ONLINE",
@@ -164,9 +164,9 @@ async def get_loans(page):
     try:
         await page.set_viewport_size({"width": 1280, "height": 850})
         for attempt in range(2):
-            await page.goto(LINKS["loans"], wait_until="domcontentloaded", timeout=15000)
+            await page.goto(PROFILE_URL, wait_until="domcontentloaded", timeout=15000)
             path = page.url.split("?", 1)[0].rstrip("/")
-            if path == LINKS["loans"]:
+            if path == PROFILE_URL:
                 return await _read_profile(page, lookups)
             # A redirect home can itself finish signing in. Retry only when
             # GO! actually displays its signed-in profile control.

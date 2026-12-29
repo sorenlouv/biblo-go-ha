@@ -3,23 +3,23 @@
 const $ = selector => document.querySelector(selector);
 const speakers = new Speakers();
 const errors = {
-  login: "Log ind i GO! for at se dine lån.",
+  login: "Log ind for at se dine lån.",
   busy: "Et andet login er i gang. Prøv igen om lidt.",
   search: "Søgningen mislykkedes. Prøv igen.",
-  library: "Kunne ikke hente lån. Tjek GO! eller opdatér listen.",
+  library: "Kunne ikke hente dine lån. Prøv at opdatere listen.",
   unmatched: "GO! viser lån, som ikke kunne genkendes. Prøv at opdatere listen.",
-  unavailable: "GO! kunne ikke åbne lånet. Opdatér dine lån, eller se bogen i GO!",
-  session: "GO! har brug for dit svar, før bogen kan åbnes.",
+  unavailable: "Kunne ikke åbne lånet. Opdatér dine lån, og prøv igen.",
+  session: "GO! afventer en bekræftelse. Kontakt biblioteket, hvis problemet fortsætter.",
   refresh: "Opdatér listen, og vælg bogen igen.",
   preview: "GO! kunne ikke afspille lydprøven.",
-  player: "Tjek afspilleren i GO!, og prøv igen.",
+  player: "Kunne ikke starte afspilleren. Prøv igen.",
   speaker: "Højttaleren er ikke tilgængelig. Vælg en anden.",
   volume: "Kunne ikke bekræfte lydstyrken. Tjek højttaleren, før du starter bogen.",
   pause: "Bogen er sat på pause. Højttaleren bekræftede ikke pausen.",
   resume: "Kunne ikke bekræfte afspilningen. Tjek højttaleren, før du prøver igen.",
   group: "Højttaleren er i en gruppe. Tjek Music Assistant.",
   other: "En anden højttaler bruger Biblo GO! Stop den, før du skifter.",
-  restore: "Kunne ikke finde det gemte sted. Tryk på bogen igen, eller åbn GO!",
+  restore: "Kunne ikke finde det gemte sted. Tryk på bogen igen.",
   position: "Kunne ikke flytte afspilningen. Prøv igen.",
   changed: "Afspilleren har ændret sig. Prøv igen.",
   save: "Kunne ikke gemme det nye sted. Afspilningen er sat på pause.",
@@ -80,21 +80,18 @@ async function api(path, body, signal) {
   return data;
 }
 
-function notice(message, link = false) {
+function notice(message, login = false) {
   clearTimeout(notifyTimer);
   $("#notice span").textContent = message;
-  $("#notice a").hidden = !link;
-  const login = message === errors.login;
-  $("#notice a").textContent = login ? "Log ind" : "Åbn GO!";
-  $("#notice a").onclick = login ? event => { event.preventDefault(); openLogin(); } : null;
+  $("#notice-login").hidden = !login;
   $("#notice").hidden = false;
   notifyTimer = setTimeout(() => { $("#notice").hidden = true; }, 7500);
 }
 function report(error) {
-  if (error.message !== "cancel") notice(errors[error.message] || errors.offline,
-    ["login","session","player","unavailable","library","restore"].includes(error.message));
+  if (error.message !== "cancel") notice(errors[error.message] || errors.offline, error.message === "login");
 }
-$("#notice button").onclick = () => { $("#notice").hidden = true; };
+$("#notice-login").onclick = openLogin;
+$("#notice-close").onclick = () => { $("#notice").hidden = true; };
 
 // One explicit submission. The ticket only identifies this user's hidden
 // form. A closed or superseded dialog must never submit a late response.
@@ -133,12 +130,13 @@ function loginMessage(message, retry = false) {
   logoutButton.hidden = true;
   $("#branch").textContent = message;
   $("#retry-login").hidden = !retry;
-  $("#advanced").hidden = false;
 }
-function showAccount() {
-  loginMessage(lastState?.loaded || lastState?.loading || lastState?.queue?.length
-    ? "Du er logget ind. Når du logger ud, stopper afspilningen, og køen ryddes."
-    : "Du er logget ind.");
+function showAccount(state) {
+  const unknown = state === "unknown";
+  let message = unknown ? "Kunne ikke se, om du er logget ind." : "Du er logget ind.";
+  if (unknown || lastState?.loaded || lastState?.loading || lastState?.queue?.length)
+    message += " Når du logger ud, stopper afspilningen, og køen ryddes.";
+  loginMessage(message, unknown);
   logoutButton.hidden = false;
 }
 function signedOut() {
@@ -157,7 +155,6 @@ logoutButton.onclick = async () => {
   const before = revision;
   clearTimeout(poll);
   loginMessage("Logger ud…");
-  $("#advanced").hidden = true;
   const reply = await api("login", {action:"logout"}).catch(() => ({}));
   loggingOut = false;
   // Only release the speaker when the server actually closed the player.
@@ -191,7 +188,7 @@ async function openLogin() {
   const current = attempt = {};
   $("#notice").hidden = true;
   clearLogin();
-  logoutButton.hidden = $("#retry-login").hidden = $("#advanced").hidden = true;
+  logoutButton.hidden = $("#retry-login").hidden = true;
   signin.hidden = false;
   loginButton.textContent = "Log ind";
   $("#branch").textContent = "Henter bibliotek…";
@@ -201,17 +198,17 @@ async function openLogin() {
     const reply = await api("login", {action:"prepare"});
     if (reply.state === "ready") current.ticket = reply.ticket;
     if (attempt !== current || !account.open) return cancelLogin(current);
-    if (reply.state === "signed-in") {
-      showAccount();
-      if (libraryError) library();
+    if (reply.state === "signed-in" || reply.state === "unknown") {
+      // Logging out remains possible even when GO! cannot load the profile.
+      showAccount(reply.state);
+      if (reply.state === "signed-in" && libraryError) library();
     } else if (reply.state === "busy") {
       loginMessage(errors.busy, true);
     } else if (current.ticket) {
       $("#branch").textContent = reply.library;
       loginButton.disabled = false;
-      $("#advanced").hidden = false;
     } else {
-      loginMessage("Kunne ikke åbne Bibliotekslogin. Prøv igen, eller åbn GO! i browseren.", true);
+      loginMessage("Kunne ikke hente Bibliotekslogin. Prøv igen om lidt.", true);
     }
   } catch {
     if (attempt === current) loginMessage(errors.offline, true);
@@ -223,22 +220,17 @@ function accountLogin() {
   const loan = lastState?.book && !lastState.book.sample && !lastState.guest && libraryError !== "login";
   if (loggingOut || !(hasAccount || loan)) return openLogin();
   $("#notice").hidden = true;
-  showAccount();
+  showAccount("signed-in");
   account.showModal();
 }
 $("#retry-login").onclick = openLogin;
-$("#empty a").onclick = event => {
-  if (libraryError === "login") { event.preventDefault(); openLogin(); }
+$("#library-action").onclick = () => {
+  if (libraryError === "login") openLogin();
+  else library(true);
 };
 $("#reveal").onclick = () => hidePin(pin.type !== "password");
 account.onclose = () => { if (!account.open) dismissLogin(); };
 window.addEventListener("pagehide", () => { dismissLogin(); account.close(); });
-$("#advanced").onclick = async event => {
-  event.preventDefault();
-  const href = event.currentTarget.href;
-  await dismissLogin();
-  location.assign(href);
-};
 signin.onsubmit = async event => {
   event.preventDefault();
   const current = attempt;
@@ -247,7 +239,7 @@ signin.onsubmit = async event => {
   current.ticket = null;
   const result = api("login", {action:"submit", ticket, user:borrower.value, pin:pin.value});
   clearLogin();
-  $("#advanced").hidden = signin.hidden = true;
+  signin.hidden = true;
   $("#branch").textContent = "Logger ind…";
   const reply = await result.catch(() => ({}));
   if (reply.state === "signed-in") {
@@ -256,7 +248,7 @@ signin.onsubmit = async event => {
     library(false, true);
   } else if (attempt === current) {
     loginMessage(reply.state === "expired" ? "Login er udløbet. Prøv igen." :
-      "Login kunne ikke bekræftes. Tjek dine oplysninger, eller åbn GO! i browseren.", true);
+      "Login kunne ikke bekræftes. Tjek dine oplysninger, og prøv igen.", true);
   }
 };
 
@@ -477,9 +469,12 @@ function render() {
   $("#empty").hidden = searchMode || books.length > 0 || fetching;
   $("#empty h2").textContent = libraryError === "login" ? "Log ind på biblioteket" :
     libraryError ? "Dine lån kunne ikke hentes" : "Ingen lånte lydbøger";
-  $("#empty p").textContent = libraryError ? (["login", "unmatched"].includes(libraryError) ? errors[libraryError] : errors.library) :
-    "Lån en lydbog på GO!, og opdatér din boghylde her.";
-  $("#empty a").textContent = libraryError === "login" ? "Log ind i GO!" : "Åbn GO!";
+  $("#empty p").textContent = libraryError === "login" ? "Brug dit lånernummer, bruger-id eller CPR og din pinkode." :
+    libraryError === "unmatched" ? errors.unmatched :
+    libraryError ? "Prøv igen om lidt. Du kan stadig søge efter lydbøger." :
+    "Når du har lånt en lydbog, kan du opdatere listen her.";
+  $("#library-action").hidden = !libraryError;
+  $("#library-action").textContent = libraryError === "login" ? "Log ind" : "Prøv igen";
   $("#feedback").textContent = searchMode ?
     (searching ? "Søger…" : query && !cards.length ? "Ingen lydbøger fundet." : "") :
     (fetching && !books.length ? "Henter dine lån…" : libraryError && books.length ? errors.library : "");
@@ -493,8 +488,7 @@ async function library(force = false, signedIn = false) {
   try {
     const data = await api(force ? "books?refresh=1" : "books");
     if (read !== libraryRead) return;
-    // Cover taps already have an output picker if the initial GO! browser
-    // status read is still in flight.
+    // Let cover taps open the output picker while the first player status is pending.
     configureShelf(data);
     hasAccount = true;
     books = data.books;

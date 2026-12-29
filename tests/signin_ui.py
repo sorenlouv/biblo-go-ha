@@ -57,7 +57,9 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
     page.route("**/*",handler)
     page.goto(origin+PANEL)
     frame=page.frame(name="shelf")
-    frame.locator("#empty a").tap()
+    assert not frame.locator("#empty a, #notice a").count()
+    assert frame.locator("#account a").evaluate_all("links => links.map(a => a.getAttribute('href'))") == ["profiles"]
+    frame.locator("#empty").get_by_role("button", name="Log ind").tap()
     dialog=frame.locator("#account")
     dialog.wait_for()
     privacy = dialog.locator("#privacy").inner_text()
@@ -92,11 +94,72 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
             assert pin.input_value()==user.input_value()==""
     dialog.wait_for(state="hidden")
     frame.get_by_text("Ingen lånte lydbøger").wait_for()
+    assert not frame.locator("#library-action").is_visible()
+    frame.get_by_role("button", name="Find lydbøger").tap()
+    frame.locator("#query").wait_for()
+    frame.get_by_role("button", name="Mine lån").tap()
     frame.locator(".account").tap()
     dialog.get_by_role("button", name="Log ud").tap()
     frame.get_by_text("Log ind på biblioteket").wait_for()
     assert actions == ["prepare","cancel","prepare","submit","prepare","submit","logout"]
     assert not errors and not page.evaluate("calls.length")
+    page.close()
+
+
+def native_retries(browser, capture=None):
+    state = dict(loaded=False, playing=False, source=SOURCE)
+    page, _, errors = start(browser, 320, {}, SOURCE, playback=state)
+    responses = iter(["library", "login"])
+    page.route("**/remote/books*",
+               lambda route: route.fulfill(status=409, json={"error":next(responses)}))
+    actions = []
+    replies = iter(["busy", None, "unknown", "unknown"])
+
+    def login(route):
+        body = route.request.post_data_json
+        actions.append(body["action"])
+        if body == {"action":"logout"}:
+            return route.fulfill(json=dict(state="signed-out", stopped=True))
+        assert body == {"action":"prepare"}
+        reply = next(replies)
+        if reply is None:
+            return route.abort()
+        return route.fulfill(json={"state":reply})
+
+    page.route("**/remote/login", login)
+    page.reload()
+    frame = page.frame(name="shelf")
+    frame.get_by_text("Dine lån kunne ikke hentes").wait_for()
+    frame.locator(".account").tap()
+    dialog = frame.locator("#account")
+    retry = dialog.get_by_role("button", name="Prøv igen")
+    logout = dialog.get_by_role("button", name="Log ud")
+    for reason in ("Et andet login er i gang", "Ingen forbindelse"):
+        dialog.get_by_text(reason).wait_for()
+        assert not logout.is_visible()
+        retry.tap()
+    logout.wait_for()
+    assert retry.is_visible() and "Kunne ikke se" in dialog.inner_text()
+    assert "stopper afspilningen" in dialog.inner_text() and "køen ryddes" in dialog.inner_text()
+    if capture:
+        page.screenshot(path=capture)
+    dialog.get_by_role("button", name="Luk").tap()
+    frame.wait_for_function("!attempt")
+    frame.locator("#empty").get_by_role("button", name="Prøv igen").tap()
+    frame.locator("#empty").get_by_role("button", name="Log ind").wait_for()
+    for reason in ("session", "library", "restore", "player", "unavailable"):
+        frame.evaluate("reason => report(new Error(reason))", reason)
+        assert frame.locator("#notice").is_visible()
+        assert not frame.locator("#notice-login").is_visible()
+    frame.evaluate("report(new Error('login'))")
+    frame.locator("#notice-login").tap()
+    retry.wait_for()
+    assert not frame.locator("#notice").is_visible()
+    logout.tap()
+    dialog.wait_for(state="hidden")
+    frame.get_by_text("Log ind på biblioteket").wait_for()
+    assert actions == ["prepare"] * 4 + ["logout"]
+    assert frame.url.endswith("/remote/") and not errors and not page.evaluate("calls.length")
     page.close()
 
 
@@ -183,7 +246,7 @@ def other_phone(browser):
     late[0].fulfill(json=dict(books=[BOOK], points={}, speakers=DISPLAY, source=SOURCE))
     frame.evaluate("oldRead")
     assert frame.evaluate("!hasAccount && !books.length && !fetching")
-    # After a browser login the first status may still reflect the prior guest.
+    # After signing in on another phone the first status may still reflect the prior guest.
     # A slow but successful loan read must win over that earlier observation.
     page.route("**/remote/books", late.append)
     page.reload()
@@ -204,6 +267,7 @@ if __name__=="__main__":
         exercise(browser,320,"light")
         exercise(browser,390,"dark")
         exercise(browser,320,"light","http://192.0.2.1:8123",admin=True)
+        native_retries(browser)
         during_story(browser, True)
         during_story(browser, False)
         refused_logout(browser)

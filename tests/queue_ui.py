@@ -240,7 +240,7 @@ def drag_queue(browser):
     frame.wait_for_function("!editingQueue && lastState.queueVersion === 15")
     assert titles.first.inner_text() == initial[2]
     assert len(edits) == 3 and queue.version == 15
-    frame.locator("#notice button").click()
+    frame.get_by_role("button", name="Luk besked").click()
     frame.locator("#notice").wait_for(state="hidden")
 
     # Dragging past the player scrolls the queue and keeps the lifted book visible.

@@ -13,29 +13,32 @@ import main
 class IngressTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.page = Mock(url=main.HOME)
-        self.page.evaluate = AsyncMock(return_value=True)
-        self.page.keyboard.insert_text = AsyncMock()
-        self.page.screenshot = AsyncMock(return_value=b"frame")
         self.remote = main.Remote(Mock(pages=[self.page]), Mock())
-        self.request = Mock(remote="172.30.32.2", headers={"X-Remote-User-Name": "demo"})
+        self.request = Mock(path="/", remote="172.30.32.2", headers={"X-Remote-User-Name": "demo"})
 
     async def test_no_access_by_username_alone(self):
         self.request.remote = "192.0.2.30"
         with self.assertRaises(web.HTTPForbidden):
-            await self.remote.ingress(self.request, self.remote.frame)
+            await self.remote.ingress(self.request, self.remote.static)
 
     async def test_service_account_never_allowed(self):
         self.request.headers["X-Remote-User-Name"] = "service-user"
         with self.assertRaises(web.HTTPForbidden):
-            await self.remote.ingress(self.request, self.remote.frame)
-        self.page.screenshot.assert_not_called()
+            await self.remote.ingress(self.request, self.remote.static)
 
-    async def test_owner_gets_uncached_pixels_only(self):
-        response = await self.remote.ingress(self.request, self.remote.frame)
+    async def test_owner_gets_uncached_shelf(self):
+        response = await self.remote.ingress(self.request, self.remote.static)
         self.assertIn("no-store", response.headers["Cache-Control"])
-        self.assertEqual(response.headers["X-Biblo-Input"], "1")
-        self.assertEqual(response.body, b"frame")
-        self.assertEqual(response.content_type, "image/jpeg")
+        self.assertIsInstance(response, web.FileResponse)
+
+    async def test_only_shelf_assets_and_player_actions_are_exposed(self):
+        app = web.Application()
+        self.remote.routes(app)
+        routes = app.router.routes()
+        self.assertEqual({(r.method, r.resource.canonical) for r in routes if r.method != "HEAD"},
+                         {("GET", path) for path in ("/", "/shelf.js", "/shelf.css", "/speakers.js",
+                                                      "/volume.js", "/queue.js", "/rooms.js", "/status", "/books")} |
+                         {("POST", path) for path in ("/login", "/speaker", "/play", "/search", "/queue")})
 
     async def test_compact_player_pause_is_one_way(self):
         # The compact player's button is excluded from role queries.
@@ -43,15 +46,15 @@ class IngressTest(unittest.IsolatedAsyncioTestCase):
         pause.count = AsyncMock(side_effect=[1, 0])
         pause.first.click = AsyncMock()
         pause.first.wait_for = AsyncMock()
-        await self.remote.perform({"action": "pause"})
-        await self.remote.perform({"action": "pause"})
+        await main.shelf.press_pause(self.page)
+        await main.shelf.press_pause(self.page)
         self.page.locator.assert_called_with('button[aria-label="Pause"]:visible')
         pause.first.click.assert_awaited_once()
 
     async def test_no_cross_site_form_actions(self):
         self.request.content_type = "application/json"
         with self.assertRaises(web.HTTPForbidden):
-            await self.remote.control(self.request)
+            await self.remote.speaker(self.request)
 
     async def test_speaker_requires_the_configured_pair(self):
         self.request.content_type = "application/json"
@@ -64,20 +67,6 @@ class IngressTest(unittest.IsolatedAsyncioTestCase):
             self.request.json = AsyncMock(return_value=data)
             response = await self.remote.speaker(self.request)
             self.assertEqual(json.loads(response.body), {"matched": key is None})
-
-    async def test_send_text_only_with_focus_on_approved_page(self):
-        text = {"action": "text", "text": "test"}
-        self.page.evaluate.return_value = False
-        with self.assertRaises(web.HTTPConflict):
-            await self.remote.perform(text)
-        self.page.evaluate.return_value = True
-        self.page.url = "https://example.net/"
-        with self.assertRaises(web.HTTPConflict):
-            await self.remote.perform(text)
-        self.page.keyboard.insert_text.assert_not_called()
-        self.page.url = "https://login.bib.dk/"
-        await self.remote.perform(text)
-        self.page.keyboard.insert_text.assert_awaited_once_with(text["text"])
 
 
 if __name__ == "__main__":

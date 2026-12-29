@@ -16,7 +16,7 @@ from bookmarks import Bookmarks
 import loans
 from main import Remote
 from playback import BOOK, EDITION, NEST, OTHER, PLAYER, library
-from policy import HOME, LINKS
+from policy import HOME, PROFILE_URL
 from signin import SignIn, PROVIDER
 
 GUEST = """<button data-cy="profile-button" aria-label="Login">Login</button>
@@ -70,7 +70,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             return await route.fulfill(content_type="text/html", body="Account prompt")
         if req.url == PROVIDER + "/login":
             html = self.form
-        elif req.url in (HOME, LINKS["loans"]):
+        elif req.url in (HOME, PROFILE_URL):
             html = PROFILE if self.logged else GUEST
         else:
             return await route.abort()
@@ -106,8 +106,6 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.remote.tabs, [self.page])
         self.assertEqual((await self.login.prepare("local"))["state"], "busy")
         self.assertEqual(await self.login.submit("local", ticket, fixture_fields()), "expired")
-        with self.assertRaises(web.HTTPConflict):
-            await self.remote.frame(None)
         action = dict(action="submit", ticket=ticket, **fixture_fields())
         self.assertEqual(await self.call(**action), {"state":"signed-in"})
         self.assertEqual(self.remote.shelf.reported, "empty")
@@ -135,11 +133,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.context.pages, [self.page])
         self.assertFalse(self.login.active)
 
-    async def test_http_does_not_enable_remote_typing_or_cross_origin_login(self):
-        request = self.request({"action":"text", "text":"test"})
-        request.headers.update({"X-Forwarded-Proto":"http", "Origin":"http://ha.example"})
-        with self.assertRaises(web.HTTPForbidden):
-            await self.remote.ingress(request, self.remote.control)
+    async def test_http_rejects_cross_origin_login(self):
         for origin in ("http://other.invalid", "http://ha.example:8123", "https://ha.example", "null"):
             request = self.request({"action":"prepare"})
             request.headers.update({"X-Forwarded-Proto":"http", "Origin":origin})
@@ -217,7 +211,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         async with TestServer(app) as server:
             home = str(server.make_url("/"))
             await self.context.route(home + "**", lambda route: route.continue_())
-            with patch("signin.HOME", home), patch("signin.LINKS", {"loans":home + "user/profile"}):
+            with patch("signin.HOME", home), patch("signin.PROFILE_URL", home + "user/profile"):
                 return await self.call(action="logout")
 
     async def logout_during_story(self, playing):
@@ -323,7 +317,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.block.exists())  # Earlier releases respect this too.
         self.login = SignIn(self.remote, self.block)
         self.assertEqual(await self.login.prepare("local"), {"state":"manual"})
-        self.block.touch()  # Even visiting the account view cannot allow another attempt.
+        self.block.touch()  # A sign-out pause cannot override a failed submission.
         self.assertEqual(await self.login.prepare("confirmed"), {"state":"manual"})
         self.reject = False
         ticket = await self.ready()
@@ -340,9 +334,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.login.cancel(USER, first)
         self.assertEqual(await self.login.submit(USER, first, fixture_fields()), "expired")
         self.assertEqual(self.login.pending.ticket, second)
-        request = self.request({})
-        request.path = "/browser"
-        await self.remote.static(request)
+        self.assertEqual(await self.call(action="cancel", ticket=second), {"state":"cancelled"})
         self.assertFalse(self.login.active)
         self.assertEqual(self.context.pages, [self.page])
         self.assertEqual(self.posts, 0)
@@ -361,21 +353,14 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.login.account(fresh=True), "unknown")
         self.assertTrue(self.block.exists())
 
-    async def test_browser_signout_survives_restart_until_confirmed_login(self):
-        request = self.request({})
-        request.path = "/browser"
-        await self.remote.static(request)
+    async def test_explicit_logout_dismisses_my_open_form_and_pauses_automatic_signin(self):
+        ticket = await self.ready()
+        self.assertEqual(await self.logout(), {"state":"signed-out", "stopped":True})
+        self.assertFalse(self.login.active)
+        self.assertEqual(await self.login.submit(USER, ticket, fixture_fields()), "expired")
         self.assertTrue(self.block.exists())
-        self.login = self.remote.signin = SignIn(self.remote, self.block)
-        self.remote.shelf.guest_at = time.monotonic()
-        self.assertEqual(await self.login.prepare("local"), {"state":"account-paused"})
         self.assertEqual(self.posts, 0)
-        self.logged = True  # A parent completed the prompt on GO!.
-        self.assertEqual(await self.login.account(fresh=True), "signed-in")
-        self.assertFalse(self.block.exists())
-        with patch.object(self.remote, "perform"):
-            await self.remote.control(self.request({"action":"click","x":10,"y":10}))
-        self.assertTrue(self.block.exists())
+        self.assertEqual(self.context.pages, self.remote.tabs)
 
     async def test_failed_native_submission_leaves_retry_to_the_parent(self):
         ticket = await self.ready()

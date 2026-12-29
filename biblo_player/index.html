@@ -64,12 +64,16 @@
       <div id="empty" hidden>
         <svg><use href="#i-phones"/></svg>
         <h2></h2><p></p>
-        <a href="browser" class="pill">Åbn GO!</a>
+        <button id="library-action" class="pill" hidden></button>
         <button id="discover" class="pill">Find lydbøger</button>
       </div>
     </div>
   </main>
-  <div id="notice" role="alert" hidden><span></span><a href="browser">Åbn GO!</a><button aria-label="Luk besked">×</button></div>
+  <div id="notice" role="alert" hidden>
+    <span></span>
+    <button id="notice-login" hidden>Log ind</button>
+    <button id="notice-close" aria-label="Luk besked">×</button>
+  </div>
   <footer hidden>
     <div id="player">
       <div id="now"><div id="art"></div><div class="meta"><strong></strong><span id="playback" role="status"></span></div></div>
@@ -109,10 +113,9 @@
       <p id="privacy">Appen sender dine oplysninger til Bibliotekslogin via Home Assistant og gemmer dem ikke.</p>
       <button type="submit" disabled>Log ind</button>
     </form>
-    <button class="pill" id="logout" hidden>Log ud</button>
     <button class="pill" id="retry-login" hidden>Prøv igen</button>
+    <button class="pill" id="logout" hidden>Log ud</button>
     <a href="profiles" id="add-account" hidden>Tilføj bibliotekskonto</a>
-    <a href="browser" id="advanced">Åbn GO! i browseren</a>
   </dialog>
   <dialog id="accounts" aria-labelledby="accounts-title">
     <form method="dialog"><button aria-label="Luk">×</button></form>
