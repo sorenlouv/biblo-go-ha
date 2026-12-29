@@ -136,8 +136,8 @@ class Speakers {
     return {cast, stream:idle ? null : a.media_content_id, level:Math.round(volume.volume_level * 100)};
   }
 
-  conflict() {
-    const {id, outputs, hass, source} = this;
+  conflict(id = this.id) {
+    const {outputs, hass, source} = this;
     const cast = outputs.get(id).cast;
     // Include group coordinators and other active MA players. No fallback to
     // whichever room happens to be playing when a delayed command arrives.
@@ -190,7 +190,26 @@ class Speakers {
     throw new Error("resume");
   }
 
-  async connect(prepare, current = () => true) {
+  // Ask only when the household would hear something stop.
+  mayReplace(id = this.id) {
+    const {cast, label} = this.outputs.get(id);
+    const silent = [id, cast].every(entity =>
+      ["idle", "off", "paused"].includes(this.hass?.states?.[entity]?.state));
+    return silent || window.confirm("Erstat afspilningen på " + label + "?");
+  }
+
+  // End this shelf's stream here, so that another speaker can take the book.
+  async leave(next) {
+    if (this.connected) await this.stop();
+    const until = Date.now() + 5000;
+    while (this.conflict(next) === "other") {
+      if (Date.now() >= until) throw new Error("other");
+      await new Promise(resolve => setTimeout(resolve, 120));
+    }
+    this.id = next;
+  }
+
+  async connect(prepare, current = () => true, agreed = false) {
     // A new start replaces whatever an earlier one left outstanding.
     this.sent = null;
     const output = this.id;
@@ -216,8 +235,7 @@ class Speakers {
       if (player.attributes.media_content_id !== this.source || !(sameStream || paused && idle(receiver.state)))
         throw new Error("changed");
       if (!paused) return false;
-    } else if ((!idle(player.state) || !idle(receiver.state)) &&
-        !window.confirm("Erstat afspilningen på " + this.name + "?")) throw new Error("cancel");
+    } else if (!agreed && !this.mayReplace()) throw new Error("cancel");
     const target = paused && this.target(16384); // PLAY
     const stage = !!fast && !document.hidden &&
       idle(player.state) && idle(receiver?.state);

@@ -18,7 +18,7 @@ const errors = {
   pause: "Bogen er sat på pause. Højttaleren bekræftede ikke pausen.",
   resume: "Kunne ikke bekræfte afspilningen. Tjek højttaleren, før du prøver igen.",
   group: "Højttaleren er i en gruppe. Tjek Music Assistant.",
-  other: "En anden højttaler bruger Biblo GO! Stop den, før du skifter.",
+  other: "En anden højttaler bruger stadig Biblo GO! Stop den, og prøv igen.",
   restore: "Kunne ikke finde det gemte sted. Tryk på bogen igen.",
   position: "Kunne ikke flytte afspilningen. Prøv igen.",
   changed: "Afspilleren har ændret sig. Prøv igen.",
@@ -631,16 +631,30 @@ $("#examples").onclick = event => {
 };
 $("#more").onclick = () => search(nextPage);
 
-function selectOutput(id, after, linked) {
+async function selectOutput(id, after, linked) {
   $("#picker").close();
   const active = speakers.connected || linked;
-  if (active && active !== id) return notice(errors.other);
+  const moving = active && active !== id;
+  // A playing book follows the choice. A paused one waits there for Play.
+  const follow = moving && !after && lastState?.playing && !lastState.finished;
+  if (moving) {
+    try {
+      // Leave the book alone until the new speaker can take it.
+      speakers.check(id);
+      if (follow && !speakers.mayReplace(id)) return;
+    } catch (error) {
+      return report(error);
+    }
+    speakers.id = active;
+    if (!await run("release", null, {}, {next:id})) return;
+  }
   speakers.id = id;
   if (speakers.listener) {
     try { localStorage.setItem("biblo-go.output", id); } catch {}
   }
   showPlayer();
   after?.();
+  if (follow) run("resume", null, {}, {agreed:true});
 }
 
 function choose(after) {
@@ -777,13 +791,15 @@ function showPlayer() {
   const state = lastState || {};
   const busy = command || state.loading;
   const book = command?.book || state.book;
-  const playing = state.playing && !["pause","stop"].includes(command?.action);
+  const playing = state.playing && !["pause","stop","release"].includes(command?.action);
   const connected = speakers.connected;
   if (!busy && connected) speakers.id = connected;
   const phase = playbackPhase(state);
   document.body.classList.toggle("waiting", !busy && phase === "waiting");
   $("#queue").disabled = !!(editingQueue || busy);
   $("#output").disabled = !!busy;
+  // Leaving the page would abandon a start or a move halfway.
+  for (const button of $("#profiles").children) button.disabled = !!command;
   $("#output span").textContent = speakers.name;
   $("#output").classList.toggle("live", !!connected);
   const showTransport = !!(busy || state.loaded || connected || book);
@@ -800,6 +816,7 @@ function showPlayer() {
   $("#now strong").textContent = book?.title || "Biblo GO!";
   const mode = command?.action === "seek" ? "Flytter…"
     : command?.action === "restart" ? "Starter forfra…"
+    : command?.action === "release" ? "Skifter højttaler…"
     : busy ? (command?.action === "pause" ? "Pause…" : command?.action === "stop" ? "Stopper…" : "Åbner…")
     : state.queueError ? "Tjek køen"
     : state.finished ? "Færdig"
@@ -899,7 +916,7 @@ function play(action, book, options) {
   else start();
 }
 
-async function run(action, book, options = {}) {
+async function run(action, book, options = {}, {next, agreed} = {}) {
   if (command && action !== "stop") return;
   cancelQueueDrag();
   const seq = ++revision;
@@ -935,7 +952,7 @@ async function run(action, book, options = {}) {
           throw new Error("changed");
         ticket = reply.ticket;
         return reply;
-      }, current);
+      }, current, agreed);
       if (!current()) return;
       if (result === "native") {
         // The player resumes GO! on the speaker report, even if the phone leaves.
@@ -957,7 +974,9 @@ async function run(action, book, options = {}) {
     if (seq !== revision) return;
     update(result);
     if (action === "pause") await speakers.pause();
+    if (action === "release") await speakers.leave(next);
     if (action === "timer") notice(options.minutes ? "Sovetimer · " + options.minutes + " minutter" : "Sovetimer slået fra");
+    return true;
   } catch (error) {
     if (seq !== revision) return;
     if (connected && error.message !== "changed" && output === speakers.id) await speakers.stop().catch(() => {});

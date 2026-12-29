@@ -905,7 +905,7 @@ class Shelf:
             return fail("action", 400)
         if (starting or action == "prepare" or output is not None) and output not in self.profile.players:
             return fail("speaker", 400)
-        if not starting and action not in ("prepare", "seek", "pause", "stop", "timer"):
+        if not starting and action not in ("prepare", "seek", "pause", "stop", "release", "timer"):
             return fail("action", 400)
         target = data.get("position")
         if action == "seek":
@@ -962,7 +962,7 @@ class Shelf:
             self.intervene()
         serial = self.serial
         revision = self.rescue.revision
-        if action in ("pause", "stop") and self.loading:
+        if action in ("pause", "stop", "release") and self.loading:
             self.cancelled = True
         async with self.remote.lock:
             # Keep observing the ticket while queued behind an earlier
@@ -1039,12 +1039,18 @@ class Shelf:
                         self.queue.failed = False
                 elif action == "prepare":
                     return await self.prepare(page, data, serial)
-                elif action in ("pause", "stop"):
+                elif action in ("pause", "stop", "release"):
                     if action == "stop":
                         self.queue.clear()
-                        self.link.bind(None)
                         self.sleep_until = None
+                    if action != "pause":
+                        # Before the old speaker reports away, which would clear the queue.
+                        self.link.bind(None)
                     await self.pause(page)
+                    if (action == "release" and self.mark_key() and self.last_point
+                            and not (self.completed or self.restore_error or self.save_error)):
+                        # The next speaker never got the last seconds buffered on this one.
+                        self.replay_pending = True
                     self.stopped = action == "stop" and serial == self.serial
                 elif action == "timer":
                     if minutes and not (await player_state(page))["loaded"]:

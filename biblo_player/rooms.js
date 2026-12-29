@@ -112,6 +112,8 @@ async function showRooms(after) {
   list.textContent = "Henter…";
   $("#picker h2").textContent = after ? "Afspil på" : "Vælg højttaler";
   $("#room-help").hidden = !!after;
+  $("#room-help").textContent = (speakers.connected || lastState?.output) && !lastState?.finished ?
+    "Din bog flytter med til den højttaler, du vælger." : "Afspilningen ændres først, når du starter en bog.";
   dialog.showModal();
   try {
     const rooms = await roomList();
@@ -145,11 +147,13 @@ async function showRooms(after) {
       title.textContent = item.label;
       const detail = document.createElement("span");
       const idle = [item.player, item.cast].every(id => ["idle", "off"].includes(remote.hass?.states?.[id]?.state));
+      const busy = [item.player, item.cast].some(id =>
+        ["playing", "paused", "buffering"].includes(remote.hass?.states?.[id]?.state));
       const mode = room.loading && (linked || !room.output) ? "Åbner…" :
         book && paused ? (canResume() ? "På pause" : "Tjek højttaler") :
         state === "buffering" || book && room.playout === "waiting" ? "Venter på lyd…" :
         book && state === "playing" && room.playout === "ready" ? "Afspiller" :
-        idle && !book ? "Ledig" : "Tjek højttaler";
+        idle && !book ? "Ledig" : busy && !linked ? "I brug" : "Tjek højttaler";
       detail.textContent = linked ? remote.listener + " · " + mode : mode;
       meta.append(title, detail);
       if (book) {

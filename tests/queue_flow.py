@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from playback import BOOK, EDITION, OTHER, OTHER_EDITION, NEST, library
+from playback import BOOK, EDITION, MINI, OTHER, OTHER_EDITION, NEST, library
 from recovery_flow import until
 from startup import LISTEN, StartupFixture
 import loans
@@ -144,6 +144,44 @@ class QueueFlow(StartupFixture):
         await self.s.play(dict(action="stop"))
         self.assertFalse(self.s.queue.items)
         self.assertTrue((await player_state(peer.page))["playing"])
+
+    async def test_moving_to_another_speaker_keeps_queue_timer_and_place(self):
+        await self.edit()
+        result = await self.s.play(dict(action="release", output=NEST))
+        self.assertEqual(result.status, 200)
+        self.assertFalse(await self.playing())
+        self.assertIsNone(self.s.link.player)
+        self.assertFalse(self.s.stopped)
+        # The old speaker reports its Stop only after the book let go of it.
+        await self.event("playing", "away")
+        await self.s.check_timer()
+        self.assertEqual([x["id"] for x in self.s.queue.items], [OTHER["id"]])
+        self.assertEqual(self.s.sleep_until, self.deadline)
+        self.assertEqual(self.saved(), 610)
+        # A second change of mind must not rewind the saved place further.
+        await self.s.play(dict(action="release", output=MINI))
+        reply = await self.prepare(intent="resume", output=MINI, id=None)
+        result = await self.s.play(dict(action="resume", output=MINI, ticket=reply["ticket"]))
+        self.assertEqual(result.status, 200)
+        self.assertTrue(await self.playing())
+        self.assertEqual(await self.page.evaluate("played"), [0, 605])
+        self.assertEqual(self.s.link.player, MINI)
+        self.assertEqual(self.s.sleep_until, self.deadline)
+        self.assertEqual([x["id"] for x in self.s.queue.items], [OTHER["id"]])
+        self.assertEqual(self.saved(), 610)
+        self.assertFalse(self.requests)
+
+    async def test_release_ends_a_start_still_loading(self):
+        self.ready.clear()
+        starting = asyncio.create_task(self.s.play(dict(action="loan", id=OTHER["id"], output=NEST)))
+        await until(lambda: self.requests)
+        release = asyncio.create_task(self.s.play(dict(action="release", output=NEST)))
+        await until(lambda: self.s.cancelled)
+        self.ready.set()
+        result, released = await asyncio.gather(starting, release)
+        self.assertEqual((result.status, released.status), (409, 200))
+        self.assertFalse(await self.playing())
+        self.assertIsNone(self.s.link.player)
 
     async def open_at_library_position(self, position, *, delayed=False):
         # GO! can restore its own listening position after the transport mounts,

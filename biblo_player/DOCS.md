@@ -20,15 +20,16 @@ boghylden, vælg en højttaler, og start en bog. Du kan også vælge bogen
 først. Hvis du mangler at vælge en højttaler, åbner appen listen.
 
 Browseren husker den sidst valgte højttaler, også når du skifter profil.
-Et profilskift ændrer ikke afspilningen. Hvis du starter en bog på en
-optaget højttaler, spørger appen, om du vil erstatte afspilningen.
-Hvis du overtager højttaleren, sættes den anden profils bog på pause.
-Den anden profil beholder sit bogmærke og sin kø.
+Et profilskift ændrer ikke afspilningen. Hvis højttaleren allerede spiller
+noget, spørger appen, før den erstatter det. Overtager du den fra den
+anden profil, sættes den profils bog på pause og beholder sit bogmærke og sin kø.
+
+Vælg en anden højttaler, mens du lytter, for at flytte bogen dertil. Den
+fortsætter fra samme sted, og køen og appens sovetimer følger med.
+En bog på pause venter på den nye højttaler, til du trykker på afspil.
 
 I kan lytte samtidig på hver sin højttaler. Hver profil har egne lån,
-bogmærker, kø og sovetimer. Hvis din profil allerede afspiller en bog
-eller har sat den på pause, viser appen den tilsluttede højttaler.
-Tryk på **Stop**, før du vælger en anden højttaler til den profil.
+bogmærker, kø og sovetimer.
 
 ### Tilføj en profil
 

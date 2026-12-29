@@ -54,6 +54,10 @@ class ProfilesUI(unittest.TestCase):
                 Object.assign(player.attributes, {{source, media_content_id}});
                 Object.assign(cast.attributes, {{media_title:source, media_album_name:source}});
                 player.state = cast.state = 'playing';
+              }} else if (args[1] === 'media_stop') {{
+                const player = args[2].entity_id;
+                hass.states[player].state = 'idle';
+                hass.states[player === '{ROOM}' ? '{MINI}' : '{AUDIO}'].state = 'off';
               }} else if (args[1].startsWith('media_')) {{
                 const cast = args[2].entity_id;
                 const player = cast === '{MINI}' ? '{ROOM}' : '{MA}';
@@ -100,6 +104,9 @@ class ProfilesUI(unittest.TestCase):
         if path == "play":
             if route.request.post_data_json["action"] == "prepare":
                 return route.fulfill(json={"ticket":"prepared"})
+            if route.request.post_data_json["action"] == "release":
+                room.update(output=None, held=True)
+                return route.fulfill(json=dict(room, loaded=True, playing=False, queue=[]))
             output = route.request.post_data_json["output"]
             if self.rooms[not second]["output"] == output:
                 self.rooms[not second].update(output=None, held=True)
@@ -295,6 +302,94 @@ class ProfilesUI(unittest.TestCase):
         self.assertEqual([(path, data["action"], data["output"]) for path, data in self.actions], [
             (prefix + "play", action, ROOM) for prefix in ("/remote/", "/remote/second/")
             for action in ("prepare", "loan")])
+
+    def choose(self, name):
+        self.picker()
+        self.ui.locator("#outputs .select-room", has_text=name).tap()
+
+    def commands(self):
+        return [(data["action"], data["output"]) for _, data in self.actions]
+
+    def test_a_playing_book_moves_to_the_chosen_speaker(self):
+        self.idle(1)
+        self.picker()
+        expect(self.ui.locator("#room-help")).to_contain_text("flytter med")
+        self.ui.locator("#outputs .select-room", has_text="Nest Mini").tap()
+        expect(self.ui.locator("#output")).to_contain_text("Nest Mini")
+        expect(self.ui.locator("#toggle[aria-label=Pause]")).to_be_enabled()
+        self.assertEqual(self.page.evaluate("calls"), [
+            ["media_player", "media_stop", dict(entity_id=MA)],
+            ["media_player", "play_media", dict(entity_id=ROOM, media_content_type="music",
+                                                media_content_id=SOURCE)]])
+        self.assertEqual(self.commands(), [("release", MA), ("prepare", ROOM), ("resume", ROOM)])
+        self.profile("Max")
+        expect(self.ui.locator("#output")).to_contain_text("Nest Mini")
+
+    def test_a_paused_book_waits_on_the_new_speaker_even_over_a_paused_one(self):
+        self.pause_second()
+        self.rooms[0].update(held=True)
+        self.page.evaluate("ids => ids.forEach(id => hass.states[id].state = 'paused')", [MA, AUDIO])
+        self.page.frame(name="shelf").evaluate("sync()")
+        expect(self.ui.locator("#toggle[aria-label=Afspil]")).to_be_enabled()
+        self.choose("Nest Mini")
+        expect(self.ui.locator("#output")).to_contain_text("Nest Mini")
+        expect(self.ui.locator("#playback")).to_have_text("På pause")
+        self.assertEqual(self.page.evaluate("calls"), [["media_player", "media_stop", dict(entity_id=MA)]])
+        self.assertEqual(self.commands(), [("release", MA)])
+        # Max is only paused there. Taking turns needs no warning.
+        self.ui.locator("#toggle").tap()
+        expect(self.ui.locator("#toggle[aria-label=Pause]")).to_be_enabled()
+        self.assertEqual(self.commands()[1:], [("prepare", ROOM), ("resume", ROOM)])
+        self.assertEqual(self.page.evaluate("calls[1][2]"), dict(
+            entity_id=ROOM, media_content_type="music", media_content_id=SOURCE))
+
+    def test_moving_to_a_playing_speaker_asks_once_and_can_be_declined(self):
+        asked = []
+
+        def answer(accept):
+            self.page.once("dialog", lambda d: (asked.append(d.message), d.accept() if accept else d.dismiss()))
+
+        answer(False)
+        self.choose("Nest Mini")
+        expect(self.ui.locator("#output")).to_contain_text("Nest Audio")
+        expect(self.ui.locator("#playback")).to_have_text("Afspiller")
+        self.assertFalse(self.page.evaluate("calls.length"))
+        self.assertFalse(self.actions)
+        answer(True)
+        self.choose("Nest Mini")
+        expect(self.ui.locator("#output")).to_contain_text("Nest Mini")
+        expect(self.ui.locator("#toggle[aria-label=Pause]")).to_be_enabled()
+        self.assertEqual(asked, ["Erstat afspilningen på Nest Mini?"] * 2)
+        self.assertEqual(self.commands(), [("release", MA), ("prepare", ROOM), ("resume", ROOM)])
+
+    def test_an_unavailable_speaker_never_interrupts_the_book(self):
+        self.page.evaluate("id => hass.states[id].state = 'unavailable'", ROOM)
+        self.choose("Nest Mini")
+        expect(self.ui.locator("#notice")).to_contain_text("ikke tilgængelig")
+        expect(self.ui.locator("#output")).to_contain_text("Nest Audio")
+        self.assertFalse(self.page.evaluate("calls.length"))
+        self.assertFalse(self.actions)
+
+    def test_profiles_wait_for_a_move_to_finish(self):
+        self.idle(1)
+        held = []
+        self.page.route("**/play", held.append, times=1)
+        self.choose("Nest Mini")
+        expect(self.ui.locator("#playback")).to_have_text("Skifter højttaler…")
+        for button in self.ui.locator("#profiles button").all():
+            expect(button).to_be_disabled()
+        self.serve(held[0])
+        expect(self.ui.locator("#toggle[aria-label=Pause]")).to_be_enabled()
+        self.profile("Max")
+
+    def test_picker_tells_other_sound_from_a_missing_speaker(self):
+        self.idle(1)
+        for state, label in (("playing", "I brug"), ("paused", "I brug"), ("unavailable", "Tjek højttaler")):
+            self.page.evaluate("""([ids, state]) => { for (const id of ids) hass.states[id] = {state,
+                attributes:{app_name:"Radio", media_title:"Nyheder"}}; }""", [[ROOM, MINI], state])
+            self.picker()
+            expect(self.ui.locator("#outputs .select-room", has_text="Nest Mini")).to_contain_text(label)
+            self.ui.locator("#picker").get_by_role("button", name="Luk").tap()
 
     def test_second_listener_can_play_on_the_other_speaker(self):
         self.idle(0)

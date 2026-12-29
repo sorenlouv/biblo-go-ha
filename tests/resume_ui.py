@@ -247,21 +247,16 @@ def change_room(browser):
         requests.clear()
         frame.locator("#output").tap()
         frame.locator("#outputs button", has_text=pick).tap()
-        # A picker tap cannot redirect a live stream or create a group.
-        assert frame.locator("#notice").is_visible()
-        assert not requests and not page.evaluate("calls")
-        frame.locator("#stop").tap()
         page.wait_for_function("calls.length === 1")
         assert page.evaluate("calls[0]") == ["media_player", "media_stop", {"entity_id": old}]
+        # The old speaker still reports the stream. Never start or group a second one.
+        page.wait_for_timeout(300)
+        assert requests == [("release", old)] and page.evaluate("calls.length") == 1
         page.evaluate("Object.values(hass.states).forEach(s => s.state='idle')")
-        frame.locator("#toggle[aria-label=Afspil]:enabled").wait_for()
-        frame.locator("#output").tap()
-        frame.locator("#outputs button", has_text=pick).tap()
-        frame.locator("#toggle").tap()
         page.wait_for_function("calls.length === 2")
         assert page.evaluate("calls[1]") == ["media_player", "play_media", dict(
             entity_id=new, media_content_type="music", media_content_id=SOURCE)]
-        assert requests == [("stop", old), ("prepare", new)]
+        assert requests == [("release", old), ("prepare", new)]
         page.evaluate("v => Object.assign(hass.states, v)",
                       {new:speakers()[MA], (native if new == mini else AUDIO):speakers(new)[AUDIO]})
         frame.locator("#toggle[aria-label=Pause]:enabled").wait_for()

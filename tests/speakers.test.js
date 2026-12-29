@@ -74,13 +74,51 @@ test("only offers VBAN sources", () => {
     assert.equal(mount({uri}).speakers.available, false);
   }
 });
-test("an idle MA player cannot silently replace a busy Cast receiver", async () => {
-  for (const state of ["playing","paused","buffering"]) {
+test("an idle MA player cannot silently replace a playing Cast receiver", async () => {
+  for (const state of ["playing","buffering"]) {
     const {calls, speakers, hass} = mount();
     hass.states[castAudio] = {state, attributes:{app_name:"Other"}};
     await assert.rejects(speakers.connect(assert.fail), /cancel/);
     assert.deepEqual(calls, []);
   }
+});
+test("starts over a paused speaker or an agreed replacement without asking", async () => {
+  for (const [state, agreed] of [["paused",false],["playing",true]]) {
+    let asked = 0;
+    const {calls, speakers, hass} = mount({globals:{window:{confirm:() => {asked++; return false;}}}});
+    Object.defineProperty(speakers, "hass", {value:hass});
+    hass.states[id] = {state, attributes:{source:"Biblo GO! 2", media_content_id:"other"}};
+    hass.states[castAudio] = {state, attributes:{app_name:"Music Assistant", media_title:"Biblo GO! 2"}};
+    assert.equal(await speakers.connect(async () => ({ticket:"book"}), () => true, agreed), true);
+    assert.equal(asked, 0);
+    assert.deepEqual(calls.map(c => c[1]), ["play_media"]);
+  }
+});
+test("leaving a speaker stops only this stream and waits for both its players", async () => {
+  const {speakers, hass} = mount();
+  hass.states[id] = biblo("playing");
+  hass.states[castAudio] = cast("playing");
+  hass.states[mini] = {state:"idle", attributes:{}};
+  hass.states[castMini] = {state:"idle", attributes:{}};
+  const calls = [];
+  hass.callService = async (...args) => {
+    calls.push(args);
+    hass.states[id].state = "idle";
+    setTimeout(() => hass.states[castAudio].state = "off", 200);
+  };
+  await speakers.leave(mini);
+  assert.equal(hass.states[castAudio].state, "off");
+  assert.equal(speakers.id, mini);
+  assert.equal(JSON.stringify(calls), JSON.stringify([["media_player", "media_stop", {entity_id:id}]]));
+});
+test("a speaker that will not let go keeps the choice where the book is", async () => {
+  let now = 0;
+  const {speakers, hass} = mount({globals:{Date:{now:() => now += 1000, parse:Date.parse}}});
+  hass.states[id] = biblo("playing");
+  hass.states[castAudio] = cast("playing");
+  hass.callService = async () => {};
+  await assert.rejects(speakers.leave(mini), /other/);
+  assert.equal(speakers.id, id);
 });
 test("a Biblo label cannot authorize a different source, app or stream owner", async () => {
   for (const change of [
