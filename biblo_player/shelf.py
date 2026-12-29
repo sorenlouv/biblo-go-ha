@@ -992,12 +992,13 @@ class Shelf:
                     self.pending = self.link
                     state = await player_state(page)
                     until = time.monotonic() + 2
-                    while held and not state.get("duration") and not self.cancelled and time.monotonic() < until:
+                    while (held and not state.get("duration") and serial == self.serial
+                            and time.monotonic() < until):
                         # The seek of the recovery just ended can hide the time bar a moment longer.
                         await asyncio.sleep(.1)
                         state = await player_state(page)
-                    if self.cancelled and not state.get("duration"):
-                        # Never keep a Stop or a sign-out waiting for the time bar.
+                    if serial != self.serial and not state.get("duration"):
+                        # Never keep a later Stop or sign-out waiting for the time bar.
                         return fail("changed")
                     if not state.get("duration") or target > state["duration"]:
                         return fail("position", 400)

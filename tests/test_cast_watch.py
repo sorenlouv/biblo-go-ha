@@ -588,7 +588,8 @@ class Discovery(unittest.IsolatedAsyncioTestCase):
                 return await super().wait()
 
         def observe(player, host, callback, rejoin=None):
-            observer, cc = Mock(player=player, latest=("away", "", ())), Mock()
+            observer, cc = Mock(player=player), Mock()
+            observer.handover.return_value = None, "away"
             observers.append((observer, cc))
             return observer, cc
 
@@ -751,6 +752,17 @@ class Discovery(unittest.IsolatedAsyncioTestCase):
             first.receive_message(MSG, status("PLAYING", media=named()))
             # A half-open socket: the worker never gets to close its channel.
             disconnect.side_effect = TimeoutError
+            handover = first.handover
+
+            def outlived():
+                # It can still take in a packet, though nothing of it counts any more.
+                handed = handover()
+                first.new_cast_status(SimpleNamespace(**RECEIVER))
+                first.receive_message(MSG, status("PLAYING", 2, media=item()))
+                return handed
+
+            first.connection = "still up"
+            first.handover = outlived
             second = await move()
             # Reported by the watcher itself, then by the new observer.
             self.assertEqual([e[1] for e in events][-3:], ["playing", "disconnected", "disconnected"])
@@ -810,6 +822,53 @@ class Discovery(unittest.IsolatedAsyncioTestCase):
             info.port = 8009
             info.properties[b"id"] = b"ffffffff-ffff-ffff-ffff-ffffffffffff"
             self.assertIsNone(await cast.resolve(None, "name"))
+
+    async def test_an_app_closed_on_a_live_link_ends_its_stream_like_a_stop(self):
+        # PyChromecast's own dispatch closes the channel before it passes on the receiver's status.
+        from pychromecast.socket_client import CastMessage, NS_CONNECTION
+
+        def apps(*found):
+            return {"type": "RECEIVER_STATUS", "status": {"applications": [
+                {"appId": app, "sessionId": session, "transportId": session,
+                 "namespaces": [{"name": "urn:x-cast:com.google.cast.media"}]} for app, session in found]}}
+
+        for last, ended in (({"playerState": "PLAYING"}, False),
+                            ({"playerState": "BUFFERING", "loadingItemId": 2}, False),
+                            ({"playerState": "IDLE", "idleReason": "FINISHED"}, True)):
+            for how in ("gone", "other app", "new session", "close", "link lost"):
+                with self.subTest(last=last, how=how):
+                    events = []
+                    with patch("socket.create_connection", side_effect=AssertionError), \
+                            patch.object(cast.Chromecast, "start"), patch("builtins.print"):
+                        observer, cc = cast.observe(MINI, "192.0.2.20", record(events))
+                        client = cc.socket_client
+                        receiver = CastMessage(namespace=client.receiver_controller.namespace,
+                                               source_id="receiver-0", destination_id="sender-0")
+                        with patch.object(client, "send_message"):
+                            try:
+                                client._report_connection_status(SimpleNamespace(status="CONNECTED"))
+                                client._route_message(receiver, apps((cast.MA_APP, "app")))
+                                msg = CastMessage(namespace=observer.namespace, source_id="app", destination_id="*")
+                                for row in ({"playerState": "PLAYING", "media": item()}, last):
+                                    client._route_message(msg, {"type": "MEDIA_STATUS", "status": [
+                                        {"mediaSessionId": 1, **row}]})
+                                await asyncio.sleep(0)
+                                events.clear()
+                                if how == "close":
+                                    client._route_message(CastMessage(
+                                        namespace=NS_CONNECTION, source_id="app", destination_id="sender-0"),
+                                        {"type": "CLOSE"})
+                                if how == "link lost":
+                                    client._report_connection_status(SimpleNamespace(status="LOST"))
+                                    client._report_connection_status(SimpleNamespace(status="CONNECTED"))
+                                client._route_message(receiver, apps(*{
+                                    "other app": [("other", "b")], "new session": [(cast.MA_APP, "b")]}.get(how, [])))
+                                await asyncio.sleep(0)
+                            finally:
+                                client._cleanup()
+                    told = [(e[1], e[7]) for e in events if e[1] != "disconnected"]
+                    self.assertEqual(events[0][1], "disconnected")
+                    self.assertEqual(told, [("away", None if ended or how == "link lost" else "CANCELLED")])
 
     async def test_pinned_library_dispatch_sends_no_playback_commands(self):
         # Exercise PyChromecast’s actual dispatch and built-in channel hooks,

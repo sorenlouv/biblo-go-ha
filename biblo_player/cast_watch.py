@@ -134,6 +134,7 @@ class Observer(BaseController):
         self.closed = False
         self.connection = self.receiver = None
         self.rejoin = None
+        self.unended = False
         self.session = self.failed = ()
         self.started_session = None
         self.loading_since = None
@@ -169,7 +170,7 @@ class Observer(BaseController):
     def lost(self):
         return self.latest and self.latest[0] == "disconnected"
 
-    def clear(self, *, disconnected=False):
+    def clear(self, *, disconnected=False, reason=None):
         if not disconnected:
             self.rejoin = None
         elif self.session and not self.pending:
@@ -183,13 +184,14 @@ class Observer(BaseController):
             self.retired.append(self.session)
         self.pending = self.loading_since = self.request = self.replaced = None
         self.session, self.url, self.armed = (), "", False
-        self.emit("disconnected" if lost else "away")
+        self.unended = False
+        self.emit("disconnected" if lost else "away", reason=reason)
 
     @serialized
     def handover(self):
         # A disconnect that timed out never closed the channel.
         self.clear(disconnected=True)
-        return self.rejoin
+        return self.rejoin, self.latest[0]
 
     @serialized
     def new_connection_status(self, status):
@@ -203,7 +205,9 @@ class Observer(BaseController):
     @serialized
     def channel_disconnected(self):
         self.receiver = None
+        unended = self.unended or self.latest and self.latest[0] in ("playing", "buffering", "paused")
         self.clear(disconnected=True)
+        self.unended = unended
         # A Cast channel can reopen without a new TCP connection. Retire
         # commands from the previous channel even if the media IDs survive.
         if self.connection:
@@ -217,7 +221,10 @@ class Observer(BaseController):
             receiver = (self.connection, status.session_id, status.transport_id)
         if self.receiver != receiver or self.connection and self.lost() and not receiver:
             if not (receiver and self.rejoin and receiver[1:] == self.rejoin[0][:2]):
-                self.clear()
+                # PyChromecast closes the channel before it tells us that the app
+                # has gone. On a live link the app then ended a stream that had
+                # not ended by itself, which is a Stop.
+                self.clear(reason="CANCELLED" if self.unended else None)
             self.receiver = receiver
 
     @serialized
@@ -517,8 +524,9 @@ async def watch(report, devices):
             observer.closed = True
         # A speaker found again can still be replaying the stream this socket
         # lost. Its next observer may bind it by the same full match only.
-        rejoins[player] = observer.handover()
-        report(player, observer.latest[0], "", ())
+        # A worker that outlived the timeout can still change the observer.
+        rejoins[player], state = observer.handover()
+        report(player, state, "", ())
 
     async def reconcile():
         # An mDNS rename can advertise two names for the same endpoint.

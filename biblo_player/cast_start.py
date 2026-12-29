@@ -48,7 +48,7 @@ class Startup:
             and not g.devices[FAST].closed
             and g.solo(FAST)
             and all(g.states.get(entity, {}).get("state") in ("idle", "off") for entity in (FAST, NATIVE))
-            and g.cast.get(FAST, ("away",))[0] in ("away", "idle")
+            and g.cast.get(FAST, ("away",))[0] in SILENT
         )
 
     def finish(self, result, why=""):

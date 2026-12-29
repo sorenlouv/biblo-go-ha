@@ -378,7 +378,9 @@ class Start(CastFixture):
             self.o.channel_disconnected()
             await asyncio.sleep(0)
             self.assertEqual(self.g.cast[AUDIO][0], "disconnected")
-            self.assertTrue(self.g.stage, before)
+            if before == "stage":
+                self.call()
+            self.assertEqual(self.g.stage.phase, "loading")
             self.o.new_cast_status(SimpleNamespace(**{**RECEIVER, "session_id": before}))
             await asyncio.sleep(0)
             self.assertEqual(self.g.cast[AUDIO][0], "away")

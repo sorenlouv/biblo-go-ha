@@ -844,7 +844,7 @@ class Flow(PlayerFixture):
         self.assertEqual((await self.start(output=MINI)).status, 200)
         self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
 
-    async def seek_during_recoverys_own_seek(self, hidden, position=900, slow_reading=False, then=None):
+    async def seek_during_recoverys_own_seek(self, hidden, position=900, slow_reading=False, then=None, queued=False):
         import shelf
         import timeline
         seek, read = timeline.seek, shelf.player_state
@@ -878,13 +878,24 @@ class Flow(PlayerFixture):
             # Recovery's own move marks the place unrestored until it lands.
             self.assertTrue(self.s.restore_error and self.r.held)
             key = self.r.key
+            free = asyncio.Event()
+            async def busy():
+                async with self.s.remote.lock:
+                    await free.wait()
+            if queued:
+                # Something else is next in line for the browser.
+                asyncio.create_task(busy())
+                await asyncio.sleep(0)
             tapped = asyncio.create_task(self.s.play(dict(
                 action="seek", timelineId=self.s.timeline_id, output=self.player, position=position)))
             if then:
-                await until(lambda: self.s.loading)
+                await until(lambda: not self.r.held if queued else self.s.loading)
                 await asyncio.sleep(.2)
                 started = time.monotonic()
-                await then()
+                later = asyncio.create_task(then())
+                await asyncio.sleep(.05)
+                free.set()
+                await later
                 self.assertLess(time.monotonic() - started, 1)
                 self.assertEqual((await tapped).status, 409)
                 await until(lambda: self.g.session is None and not self.r.held)
@@ -924,10 +935,14 @@ class Flow(PlayerFixture):
     async def test_seek_beyond_the_end_is_refused_even_when_go_answers_too_slowly(self):
         await self.seek_during_recoverys_own_seek(hidden=False, position=7201, slow_reading=True)
 
+    async def stop(self):
+        self.assertEqual((await self.s.play({"action": "stop"})).status, 200)
+
     async def test_stop_never_waits_for_a_time_bar_that_stays_hidden(self):
-        async def stop():
-            self.assertEqual((await self.s.play({"action": "stop"})).status, 200)
-        await self.seek_during_recoverys_own_seek(hidden=True, then=stop)
+        await self.seek_during_recoverys_own_seek(hidden=True, then=self.stop)
+
+    async def test_stop_behind_a_waiting_seek_never_waits_for_a_hidden_time_bar(self):
+        await self.seek_during_recoverys_own_seek(hidden=True, then=self.stop, queued=True)
 
     async def play_now(self):
         # "Afspil nu" on another loan, in a choice dialog opened before the failure.

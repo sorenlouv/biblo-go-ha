@@ -1061,8 +1061,8 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_stop_heard_just_before_the_cast_link_went_is_still_a_stop(self):
         self.enterContext(patch.object(recovery, "QUIET", .03))
-        for title in TITLES:
-            with self.subTest(title=title):
+        for title, how in itertools.product(TITLES, ("empty status", "app closed", "app reopened")):
+            with self.subTest(title=title, how=how):
                 self.init()
                 self.clear_logs()
                 await self.wire(title)
@@ -1070,12 +1070,29 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
                 for entity in (MINI, NATIVE[MINI]):
                     self.g.update(entity, {"state": "unavailable", "attributes": {}}, time.time())
                 self.assertEqual(self.received, ["outage"])
-                # Somebody stops it. Our connection is gone before the loop hears the empty status.
-                self.watch.receive_message(MSG, {"type": "MEDIA_STATUS", "status": []})
+                # Somebody stops it. Our connection is gone before the loop hears of it.
+                if how == "empty status":
+                    self.watch.receive_message(MSG, {"type": "MEDIA_STATUS", "status": []})
+                else:
+                    self.watch.channel_disconnected()
+                    self.watch.new_cast_status(SimpleNamespace(**{**RECEIVER, **(
+                        {"app_id": None} if how == "app closed" else {"session_id": "new"})}))
                 self.watch.new_connection_status(SimpleNamespace(status="LOST"))
                 await asyncio.sleep(0)
                 self.connect()
                 await self.ended(None, False, "Cast away")
+
+    async def test_an_app_that_did_not_survive_the_outage_is_not_a_stop(self):
+        self.enterContext(patch.object(recovery, "QUIET", .03))
+        await self.wire()
+        await self.drop()
+        self.watch.new_connection_status(SimpleNamespace(status="CONNECTED"))
+        self.watch.new_cast_status(SimpleNamespace(**{**RECEIVER, "app_id": None}))
+        await asyncio.sleep(0)
+        self.assertEqual(self.g.cast[MINI], ("away", "", ()))
+        self.assertIsNotNone(self.g.session)
+        self.link.state("idle")
+        await until(lambda: self.link.calls)
 
     async def test_losing_the_cast_link_is_never_taken_for_a_stop(self):
         self.enterContext(patch.object(recovery, "QUIET", .03))
