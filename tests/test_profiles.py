@@ -107,6 +107,13 @@ guard.start_binding = "staged"
 data.update(entity_id=player, media_content_id=settings.PEER_SOURCE)
 link._service(event)
 assert guard.start_binding is None
+guard.stage = Mock()
+data["entity_id"] = peer
+link._service(event)
+guard.stage.command.assert_not_called()
+data["entity_id"] = player
+link._service(event)
+guard.stage.command.assert_called_once()
 """
 
 

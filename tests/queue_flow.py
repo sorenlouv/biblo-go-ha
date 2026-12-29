@@ -1,15 +1,19 @@
-"""One real shelf and Firefox, fake GO! loans and an offline Cast observer."""
+"""Real shelves in Firefox, fake GO! loans and an offline Cast observer."""
 import asyncio
+from dataclasses import replace
 import json
 import time
 import unittest
 from unittest.mock import Mock, patch
 
-from playback import BOOK, EDITION, OTHER, OTHER_EDITION, NEST
+from playback import BOOK, EDITION, OTHER, OTHER_EDITION, NEST, library
 from recovery_flow import until
-from startup import StartupFixture
+from startup import LISTEN, StartupFixture
 import loans
+import main
+from bookmarks import Bookmarks
 from loans import edition_url
+from shelf import player_state
 
 THIRD = dict(BOOK, id="work-of:870970-basis:1005", title="Tredje", edition="870970-basis:1006")
 
@@ -112,6 +116,34 @@ class QueueFlow(StartupFixture):
         await self.s.play(dict(action="stop"))
         self.assertFalse(self.s.queue.items)
         await self.edit(status=409)
+
+    async def test_other_profile_takes_over_a_paused_book_without_clearing_its_queue(self):
+        profile = replace(self.s.profile, second=True, names=("A", "B"),
+                          source="vban_receiver--Second://audio_source/main")
+        peer = main.Remote(await self.browser.new_context(), Mock(), profile)
+        main.application([self.remote, peer])
+        peer.input_data = self.remote.input_data
+        peer.shelf.marks = Bookmarks(self.path.with_name("second.db"))
+        peer.shelf.cache = library()
+        await peer.context.new_page()
+        await peer.context.route("**/*", lambda route: route.fulfill(content_type="text/html", body=LISTEN))
+
+        await self.edit()
+        await self.event("playing", "paused")
+        selection = dict(id=OTHER["id"], output=NEST)
+        reply = await peer.shelf.play(dict(action="prepare", intent="loan", **selection))
+        await self.event("paused", "away")
+        result = await peer.shelf.play(dict(action="loan", ticket=json.loads(reply.body)["ticket"], **selection))
+        self.assertEqual(result.status, 200)
+        self.assertTrue((await player_state(peer.page))["playing"])
+        self.assertFalse(await self.playing())
+        self.assertIsNone(self.s.link.player)
+        self.assertEqual(self.saved(), 610)
+        self.assertEqual(self.s.sleep_until, self.deadline)
+        self.assertEqual([x["id"] for x in self.s.queue.items], [OTHER["id"]])
+        await self.s.play(dict(action="stop"))
+        self.assertFalse(self.s.queue.items)
+        self.assertTrue((await player_state(peer.page))["playing"])
 
     async def open_at_library_position(self, position, *, delayed=False):
         # GO! can restore its own listening position after the transport mounts,

@@ -240,6 +240,9 @@ def application(remotes):
 
         app.router.add_get("/second/", home)
         app.router.add_get("/second/status", retired)
+    else:
+        first, second = (remote.shelf for remote in remotes)
+        first.peer, second.peer = second, first
     app.router.add_get("/rooms", rooms)
     app.router.add_get("/idle", idle)
     onboarding.register_setup(app, USERS, profiles=True)

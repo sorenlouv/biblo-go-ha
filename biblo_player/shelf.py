@@ -114,6 +114,7 @@ async def press_pause(page):
 class Shelf:
     def __init__(self, remote, send, bookmarks=None, *, profile=PROFILES[0]):
         self.profile = profile
+        self.peer = None
         self.remote = remote
         self.cache = {}
         self.queue = BookQueue()
@@ -1068,6 +1069,16 @@ class Shelf:
                     await self.rescue.publish_title(timing_only=not starting)
             return await self.remote.status(request)
 
+    def clear_queue_on_disconnect(self, player):
+        # A takeover can idle the speaker before the new source connects.
+        # Keep the interrupted profile's queue throughout the other start.
+        peer = self.peer
+        if peer:
+            output = peer.prepared.output if peer.prepared else (peer.pending or peer.link).player
+            if output == player:
+                return
+        self.queue.clear()
+
     def capture_speaker(self, message):
         # Capture Pause and Stop immediately, even when an earlier tap
         # is still waiting for the browser to finish loading a book.
@@ -1087,7 +1098,7 @@ class Shelf:
                 self.pending.held = True
             elif event == "detach":
                 if self.queue_wait:
-                    self.queue.clear()
+                    self.clear_queue_on_disconnect(message["player"])
                 self.cancelled = True
             if event in ("pause", "detach"):
                 self.cancel_queue_wait()
@@ -1114,7 +1125,7 @@ class Shelf:
                     self.rescue.hold(detached=True)
                 elif event in ("pause", "detach"):
                     if event == "detach":
-                        self.queue.clear()
+                        self.clear_queue_on_disconnect(message["player"])
                     if held and event == "pause" and message["before"] == "snapshot":
                         return
                     self.intervene()

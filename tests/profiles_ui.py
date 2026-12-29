@@ -169,6 +169,14 @@ class ProfilesUI(unittest.TestCase):
         expect(self.ui.locator("#outputs .room-action")).to_have_count(2)
         expect(self.ui.locator("#outputs")).to_contain_text("Villads i Valby")
 
+    def test_picker_shows_the_live_source_during_a_takeover(self):
+        self.rooms[0]["output"] = ROOM
+        self.picker()
+        mini = self.ui.locator("#outputs .select-room", has_text="Nest Mini")
+        expect(mini).to_contain_text("Max · Afspiller")
+        expect(mini).to_contain_text("Vitello")
+        expect(self.ui.get_by_role("button", name="Pause · Nest Mini")).to_be_visible()
+
     def test_pause_resume_the_other_room(self):
         self.picker()
         self.ui.get_by_role("button", name="Pause · Nest Mini").tap()

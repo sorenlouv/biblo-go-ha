@@ -631,6 +631,18 @@ $("#examples").onclick = event => {
 };
 $("#more").onclick = () => search(nextPage);
 
+function selectOutput(id, after, linked) {
+  $("#picker").close();
+  const active = speakers.connected || linked;
+  if (active && active !== id) return notice(errors.other);
+  speakers.id = id;
+  if (speakers.listener) {
+    try { localStorage.setItem("biblo-go.output", id); } catch {}
+  }
+  showPlayer();
+  after?.();
+}
+
 function choose(after) {
   if (!speakers.available) return notice("Ingen adgang til højttalere. Åbn Biblo GO! igen i Home Assistant.");
   if (speakers.listener) return showRooms(after);
@@ -639,17 +651,7 @@ function choose(after) {
   for (const [id, {label}] of speakers.outputs) {
     const button = document.createElement("button");
     button.append(icon("speaker"), label);
-    button.onclick = () => {
-      if (speakers.connected && speakers.connected !== id) {
-        $("#picker").close();
-        notice(errors.other);
-        return;
-      }
-      speakers.id = id;
-      showPlayer();
-      $("#picker").close();
-      after?.();
-    };
+    button.onclick = () => selectOutput(id, after);
     choices.append(button);
   }
   $("#picker h2").textContent = after ? "Afspil på" : "Vælg højttaler";

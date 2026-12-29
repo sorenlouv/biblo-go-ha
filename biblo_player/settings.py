@@ -74,10 +74,6 @@ class Profile:
     speakers: list
 
     @property
-    def name(self):
-        return self.names[self.second] if self.names else ""
-
-    @property
     def players(self):
         return tuple(s["player"] for s in self.speakers)
 

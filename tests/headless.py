@@ -33,7 +33,7 @@ async def player():
         page = self.page
         await page.route("**/*", lambda route: route.fulfill(content_type="text/html", body="<title>GO!</title>"))
         await page.goto(main.HOME)
-        await page.evaluate("name => localStorage.setItem('reader', name)", self.profile.name)
+        await page.evaluate("source => localStorage.setItem('reader', source)", self.profile.source)
         assert await page.title() == "GO!"
         assert not json.loads((await self.status(None)).text)["loaded"]
 
@@ -41,7 +41,7 @@ async def player():
         page = shelf.remote.page
         # Both pages are on the same origin. A library session must stay
         # private to its Firefox profile even after the other page opens.
-        assert await page.evaluate("localStorage.getItem('reader')") == shelf.profile.name
+        assert await page.evaluate("localStorage.getItem('reader')") == shelf.profile.source
         await page.evaluate("""async frequency => {
           window.ctx = new AudioContext();
           const source = ctx.createOscillator(), gain = ctx.createGain();

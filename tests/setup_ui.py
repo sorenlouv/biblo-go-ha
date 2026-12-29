@@ -298,7 +298,7 @@ class SetupUI(unittest.TestCase):
         self.assertEqual(self.options["speakers"], [PAIR])
         self.assertNotIn("second_player", self.options)
         self.assertEqual(self.options["second_source"], SECOND_SOURCE)
-        self.assertEqual([p.name for p in settings.profiles(self.options)], ["Alma", "Max"])
+        self.assertEqual(settings.profiles(self.options)[0].names, ("Alma", "Max"))
 
     def test_from_empty_to_player(self):
         self.open()

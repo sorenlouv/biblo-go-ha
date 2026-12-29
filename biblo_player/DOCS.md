@@ -22,6 +22,8 @@ først. Hvis du mangler at vælge en højttaler, åbner appen listen.
 Browseren husker den sidst valgte højttaler, også når du skifter profil.
 Et profilskift ændrer ikke afspilningen. Hvis du starter en bog på en
 optaget højttaler, spørger appen, om du vil erstatte afspilningen.
+Hvis du overtager højttaleren, sættes den anden profils bog på pause.
+Den anden profil beholder sit bogmærke og sin kø.
 
 I kan lytte samtidig på hver sin højttaler. Hver profil har egne lån,
 bogmærker, kø og sovetimer. Hvis din profil allerede afspiller en bog

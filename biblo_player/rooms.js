@@ -119,7 +119,10 @@ async function showRooms(after) {
     list.replaceChildren();
     const current = rooms[Number(speakers.second)];
     for (const item of current.speakers.outputs) {
-      const room = rooms.find(r => r.output === item.player) || current;
+      // Both shelves can still report this speaker during a takeover.
+      const source = speakers.hass?.states?.[item.player]?.attributes?.media_content_id;
+      const matches = rooms.filter(r => r.output === item.player);
+      const room = matches.find(r => r.source === source) || matches[0] || current;
       const remote = new Speakers();
       remote.configure(room);
       remote.base = otherShelf(remote.second);
@@ -158,13 +161,7 @@ async function showRooms(after) {
       if (selected) button.append(icon("check"));
       button.onclick = () => {
         if (!visible() || command || loggingOut || editingQueue) return;
-        dialog.close();
-        const active = speakers.connected || current.output;
-        if (active && active !== item.player) return notice(errors.other);
-        speakers.id = item.player;
-        try { localStorage.setItem("biblo-go.output", item.player); } catch {}
-        showPlayer();
-        after?.();
+        selectOutput(item.player, after, current.output);
       };
       row.append(button);
       if (book && room.timelineId && !room.loading && room.held === paused &&
