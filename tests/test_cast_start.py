@@ -366,6 +366,25 @@ class Start(CastFixture):
         await self.wait(lambda: ("staging", KEY, stamp) in self.sent)
         return s
 
+    async def test_the_old_app_closing_as_the_new_load_opens_keeps_the_stage(self):
+        for before in ("stage", "load"):
+            self.reset()
+            # An ended stream is still bound. Opening the app anew closes its channel.
+            await self.packet("idle", mid=71, url=source(AUDIO, "wav", token="f"))
+            self.assertEqual(self.g.cast[AUDIO][0], "idle")
+            self.g.message("stage", KEY, 0)
+            if before == "load":
+                self.call()
+            self.o.channel_disconnected()
+            await asyncio.sleep(0)
+            self.assertEqual(self.g.cast[AUDIO][0], "disconnected")
+            self.assertTrue(self.g.stage, before)
+            self.o.new_cast_status(SimpleNamespace(**{**RECEIVER, "session_id": before}))
+            await asyncio.sleep(0)
+            self.assertEqual(self.g.cast[AUDIO][0], "away")
+            self.assertTrue(self.g.stage, before)
+        self.g.offline()
+
     async def test_success_and_transfer_to_recovery(self):
         await self.holding()
         self.g.message("proceed", KEY)

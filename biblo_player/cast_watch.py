@@ -134,7 +134,6 @@ class Observer(BaseController):
         self.closed = False
         self.connection = self.receiver = None
         self.rejoin = None
-        self.rejoined = False
         self.session = self.failed = ()
         self.started_session = None
         self.loading_since = None
@@ -148,7 +147,7 @@ class Observer(BaseController):
         self.armed = False
         self.clock = ReceiverClock()
 
-    def emit(self, state, pending=None, delay=None, start=False, reason=None, blind=False):
+    def emit(self, state, pending=None, delay=None, start=False, reason=None):
         stamp = time.monotonic()
         session, url = pending or (self.session, self.url)
         request = self.request
@@ -157,14 +156,18 @@ class Observer(BaseController):
         def deliver():
             if self.closed:
                 return
-            if time.monotonic() - stamp > 1:
-                self.report(self.player, "away", "", ())
+            if time.monotonic() - stamp > 1 and state != "disconnected":
+                # Too old to vouch for a stream. What a person did to it still counts.
+                self.report(self.player, "away", "", (), reason="PAUSED" if state == "paused" else reason)
             else:
                 self.report(self.player, state, url, session, delay, stamp if start else None,
-                            request if state == "paused" else None, reason, blind)
+                            request if state == "paused" else None, reason)
 
         if not self.closed:
             self.loop.call_soon_threadsafe(deliver)
+
+    def lost(self):
+        return self.latest and self.latest[0] == "disconnected"
 
     def clear(self, *, disconnected=False):
         if not disconnected:
@@ -172,22 +175,19 @@ class Observer(BaseController):
         elif self.session and not self.pending:
             # Only a full report for this exact app, transport, media and URL
             # may establish the title again. Never inherit a delta or a command.
-            # A stream bound that way stays bindable after every later loss.
-            # Only one seen playing or paused here is reported as disconnected.
-            seen = self.armed or self.latest[0] == "paused"
-            if seen or self.rejoined:
-                self.rejoin = self.session[1:], self.url, seen
+            self.rejoin = self.session[1:], self.url
+        # Only the receiver's own word on a live link can tell how a stream ended.
+        # Until it comes, a stream that was here is disconnected, never away.
+        lost = disconnected and (self.session or self.pending or self.rejoin or self.lost())
         if self.session:
             self.retired.append(self.session)
         self.pending = self.loading_since = self.request = self.replaced = None
-        self.session, self.url, self.armed, self.rejoined = (), "", False, False
-        # Only the receiver's own word on a live link can tell how a stream ended.
-        self.emit("disconnected" if self.rejoin and self.rejoin[2] else "away", blind=disconnected)
+        self.session, self.url, self.armed = (), "", False
+        self.emit("disconnected" if lost else "away")
 
     @serialized
     def handover(self):
-        # A disconnect that timed out never closed the channel. This observer
-        # is closed by now, so nothing is reported.
+        # A disconnect that timed out never closed the channel.
         self.clear(disconnected=True)
         return self.rejoin
 
@@ -215,7 +215,7 @@ class Observer(BaseController):
         if (self.connection and status and status.app_id == MA_APP
                 and status.session_id and status.transport_id):
             receiver = (self.connection, status.session_id, status.transport_id)
-        if self.receiver != receiver or (self.rejoin and not receiver):
+        if self.receiver != receiver or self.connection and self.lost() and not receiver:
             if not (receiver and self.rejoin and receiver[1:] == self.rejoin[0][:2]):
                 self.clear()
             self.receiver = receiver
@@ -396,10 +396,9 @@ class Observer(BaseController):
         url = media.get("contentId", prior)
         metadata = media.get("metadata", {})
         title = metadata.get("title", SOURCE_NAME if prior else None)
-        rejoined = bool(rejoin) and rejoin[:2] == (session[1:], url)
         if (not valid_url(self.player, url) or not biblo_title(title, metadata.get("albumName"))
                 or not prior and title != SOURCE_NAME and not (
-                    state in ("PLAYING", "PAUSED", "BUFFERING", "IDLE") and rejoined)
+                    state in ("PLAYING", "PAUSED", "BUFFERING", "IDLE") and rejoin == (session[1:], url))
                 or (prior and url != prior)):
             self.clear()
             return
@@ -417,7 +416,6 @@ class Observer(BaseController):
         if self.session and not same:
             self.retired.append(self.session)
         self.session, self.url = session, url
-        self.rejoined = rejoined or same and self.rejoined
         if state == "IDLE":
             if same and self.armed and row.get("idleReason") == "ERROR" and session != self.failed:
                 self.failed = session
@@ -505,19 +503,22 @@ async def watch(report, devices):
     async def retire(player):
         _, observer, cc = live.pop(player)
         devices.pop(player, None)
-        # What the receiver said before this is already queued. Let it land first.
-        await asyncio.sleep(0)
-        observer.closed = True
-        report(observer.player, "away", "", (), blind=True)
+        # Until its socket has closed the receiver can still report a Stop.
+        # Nothing new starts meanwhile: the speaker is no longer listed.
         try:
             # PyChromecast 14.1.1's Chromecast.join explicitly checks
             # Thread.is_alive() and raises TimeoutError after a timed join.
             await asyncio.to_thread(cc.disconnect, timeout=7)
+            # A thread that is already done returns before its reports have landed.
+            await asyncio.sleep(0)
         except TimeoutError:
             print("GO! Cast observer disconnect timed out.")
+        finally:
+            observer.closed = True
         # A speaker found again can still be replaying the stream this socket
         # lost. Its next observer may bind it by the same full match only.
         rejoins[player] = observer.handover()
+        report(player, observer.latest[0], "", ())
 
     async def reconcile():
         # An mDNS rename can advertise two names for the same endpoint.

@@ -862,11 +862,11 @@ class Shelf:
                     or data.get("timelineId") != self.timeline_id or bound and output != bound):
                 return fail("changed")
             duration = state and state.get("duration")
-            if state and held and not duration:
+            if held and not duration:
                 # The shelf knows the length from recovery's pause or the saved place.
                 duration = (self.paused_point and self.paused_point[2]
                             or self.last_point and self.last_point["duration"])
-            if state and (data["position"] > duration if duration else not held):
+            if (data["position"] > duration) if duration else (state and not held):
                 return fail("position", 400)
         if "fromTimeline" in data and (not page or not self.valid_selection(data, page, held)):
             return fail("changed")
@@ -992,10 +992,13 @@ class Shelf:
                     self.pending = self.link
                     state = await player_state(page)
                     until = time.monotonic() + 2
-                    while held and not state.get("duration") and time.monotonic() < until:
+                    while held and not state.get("duration") and not self.cancelled and time.monotonic() < until:
                         # The seek of the recovery just ended can hide the time bar a moment longer.
                         await asyncio.sleep(.1)
                         state = await player_state(page)
+                    if self.cancelled and not state.get("duration"):
+                        # Never keep a Stop or a sign-out waiting for the time bar.
+                        return fail("changed")
                     if not state.get("duration") or target > state["duration"]:
                         return fail("position", 400)
                     play = (state["playing"] and not self.cleanup_pause and not self.need_pause

@@ -96,7 +96,6 @@ class Guard:
         self.verified = None
         self.states = {}
         self.cast = {}
-        self.blind = {}
         self.played = {}
         self.delays = {}
         self.reasons = {}
@@ -470,8 +469,7 @@ class Guard:
             if self.sparse:
                 self.send(self.sparse, self.feed[3])
 
-    def report(self, player, state, url, session, delay=None, start=None, request=None, reason=None,
-               blind=False):
+    def report(self, player, state, url, session, delay=None, start=None, request=None, reason=None):
         if player not in PLAYERS:
             return
         if self.stage and player == FAST:
@@ -486,8 +484,6 @@ class Guard:
                 state not in ACTIVE or (url, session) != self.verified[2]):
             self.verified = None
         self.cast[player] = (state, url, session)
-        # Decided where the report was made: our link may be gone by now.
-        self.blind[player] = blind
         if state == "playing":
             self.played[player] = session
         self.delays[player] = delay
@@ -742,7 +738,6 @@ class Guard:
         ma, cast = (self.states.get(entity, {}) for entity in (s.player, NATIVE[s.player]))
         c = cast.get("attributes", {})
         ours = url == s.original[0] and sid[1:] == s.original[1][1:]
-        blind = self.blind.get(s.player)
         if "paused" in (raw, ma.get("state"), cast.get("state")):
             self.cancel("paused on the speaker")
         elif raw in ACTIVE and not ours or cast.get("state") in ACTIVE and (
@@ -753,7 +748,7 @@ class Guard:
             self.cancel("speaker muted")
         elif not self.solo(s.player):
             self.cancel("another speaker or a group")
-        elif self.stopped(s) or s.watched == "active" and raw == "away" and not blind:
+        elif self.stopped(s) or s.watched == "active" and raw == "away":
             # We saw the lost stream play on and end without an error: a Stop.
             self.cancel(f"stopped on the speaker ({self.ending(s)})")
         else:
@@ -764,7 +759,7 @@ class Guard:
             elif raw in ("error", "idle") and ours and s.watched:
                 # An idle that gets this far finished by itself.
                 s.watched = "error"
-            elif raw == "disconnected" or raw == "away" and blind:
+            elif raw == "disconnected":
                 s.watched = ""
             if self.quiet(s):
                 s.quiet_since = s.quiet_since or time.monotonic()
@@ -785,6 +780,9 @@ class Guard:
         # One we did see play may only fail or finish by itself, which nobody
         # can do to a live stream. An idle without a reason may be a Stop.
         raw, url, sid = self.cast.get(s.player, ("", "", ()))
+        if raw == "away":
+            # A report that came too late names only what a person did.
+            return self.reasons.get(s.player) in (*STOPPED, "PAUSED")
         if raw != "idle":
             return False
         ours = url == s.original[0] and sid[1:] == s.original[1][1:]
@@ -797,7 +795,7 @@ class Guard:
         # "disconnected" stays until the reconnected receiver reports its media.
         raw, url, sid = self.cast.get(s.player, ("", "", ()))
         ours = url == s.original[0] and sid[1:] == s.original[1][1:]
-        return (raw in ("away", "disconnected") and not url and s.watched != "active"
+        return (raw in ("away", "disconnected") and not url and s.watched != "active" and not self.stopped(s)
                 or raw == "idle" and ours and not self.stopped(s) or raw == "error" and ours)
 
     def missing(self, s):

@@ -14,6 +14,8 @@ from cast_watch import MA_APP, valid_url
 NATIVE = RECEIVERS.get(FAST)
 # The fast output's first Play can last less than half a second before it rebuffers.
 HOLD = 0.24
+# What the observer reports of a speaker before the new load shows up.
+SILENT = "away", "idle", "disconnected"
 
 
 class Startup:
@@ -151,11 +153,11 @@ class Startup:
 
     def packet(self, state, url, sid, start, request):
         if self.phase == "waiting":
-            if state not in ("away", "idle"):
+            if state not in SILENT:
                 self.abort("early stream")
             return
         if self.phase == "loading":
-            if not self.url and state in ("idle", "away"):
+            if not self.url and state in SILENT:
                 return
             if (
                 state not in ("playing", "buffering")

@@ -844,7 +844,7 @@ class Flow(PlayerFixture):
         self.assertEqual((await self.start(output=MINI)).status, 200)
         self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
 
-    async def seek_during_recoverys_own_seek(self, hidden, position=900):
+    async def seek_during_recoverys_own_seek(self, hidden, position=900, slow_reading=False, then=None):
         import shelf
         import timeline
         seek, read = timeline.seek, shelf.player_state
@@ -861,13 +861,15 @@ class Flow(PlayerFixture):
                 return await seek(*args, **kw)
             except asyncio.CancelledError:
                 # The time bar of an abandoned move comes back a moment later.
-                shown = time.monotonic() + .4
+                shown = time.monotonic() + (30 if then else .4)
                 raise
             finally:
                 moving = False
         async def reading(page):
             # GO! can hide its time bar while recovery moves it.
             state = await read(page)
+            if slow_reading and moving:
+                await asyncio.sleep(1)  # Longer than a refusal waits for it.
             return {**state, "duration": 0} if hidden and (moving or time.monotonic() < shown) else state
         with (patch.object(recovery, "BACKOFF", (.12,)), patch("timeline.seek", slow),
               patch.object(shelf, "player_state", reading)):
@@ -876,8 +878,21 @@ class Flow(PlayerFixture):
             # Recovery's own move marks the place unrestored until it lands.
             self.assertTrue(self.s.restore_error and self.r.held)
             key = self.r.key
-            response = await asyncio.wait_for(self.s.play(dict(
-                action="seek", timelineId=self.s.timeline_id, output=self.player, position=position)), 5)
+            tapped = asyncio.create_task(self.s.play(dict(
+                action="seek", timelineId=self.s.timeline_id, output=self.player, position=position)))
+            if then:
+                await until(lambda: self.s.loading)
+                await asyncio.sleep(.2)
+                started = time.monotonic()
+                await then()
+                self.assertLess(time.monotonic() - started, 1)
+                self.assertEqual((await tapped).status, 409)
+                await until(lambda: self.g.session is None and not self.r.held)
+                self.assertFalse(await self.playing())
+                self.assertEqual(self.saved(), 610.25)
+                self.assertEqual(await self.page.evaluate("played"), [0])
+                return
+            response = await asyncio.wait_for(tapped, 5)
             if position > 7200:
                 # Refused on the length the shelf already knows. Recovery carries on.
                 self.assertEqual(response.status, 400)
@@ -905,6 +920,14 @@ class Flow(PlayerFixture):
 
     async def test_seek_beyond_the_end_while_recovery_hides_the_time_bar_changes_nothing(self):
         await self.seek_during_recoverys_own_seek(hidden=True, position=7201)
+
+    async def test_seek_beyond_the_end_is_refused_even_when_go_answers_too_slowly(self):
+        await self.seek_during_recoverys_own_seek(hidden=False, position=7201, slow_reading=True)
+
+    async def test_stop_never_waits_for_a_time_bar_that_stays_hidden(self):
+        async def stop():
+            self.assertEqual((await self.s.play({"action": "stop"})).status, 200)
+        await self.seek_during_recoverys_own_seek(hidden=True, then=stop)
 
     async def play_now(self):
         # "Afspil nu" on another loan, in a choice dialog opened before the failure.
