@@ -1,5 +1,7 @@
-## 1.5.1
+## 1.5.2
 
-- Login, logout og fejlbeskeder bliver på boghylden for begge konti.
-- Hvis dine lån ikke kan hentes, kan du vælge **Prøv igen**. Du kan stadig søge efter lydbøger.
-- Hvis appen ikke kan se, om du er logget ind, kan du stadig vælge **Log ud** under personikonet.
+- **Afspil nu** starter den valgte bog, også mens appen er ved at genoptage den gamle. Før kunne den gamle bog starte igen.
+- Når du flytter tiden, mens appen genoptager bogen, gælder dit valg, og bogen forbliver på pause.
+- Stopper du bogen på højttaleren, mens den er ved at vende tilbage til netværket, bliver den oftere på pause i stedet for at starte igen.
+- **Stop** lige efter **Afspil** virker også på en bog, der har været længe på pause.
+- En bog tæt på slutningen beholder sin plads, hvis du stopper den, mens den åbner.
