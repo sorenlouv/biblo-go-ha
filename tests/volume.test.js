@@ -37,7 +37,7 @@ async function mount(android = true) {
   const window = {parent:{document,location}, frameElement:{checkVisibility:() => env.visible}};
   const {v, speakers} = vm.runInNewContext(code + `
     const speakers = new Speakers();
-    speakers.configure({speakers:config, source:"${source}"});
+    speakers.configure({speakers:config, source:"${source}", profile:1});
     speakers.id = "${living}";
     const v = new Volume(speakers, () => env.active, level => env.level = level, () => env.failed = true);
     ({v, speakers})`, {

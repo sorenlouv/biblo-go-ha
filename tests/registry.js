@@ -14,7 +14,7 @@ function stream(player = speakers[0].player, session = "a".repeat(32)) {
 }
 
 async function api(path, data) {
-  return {matched:path === "speaker" && speakers.some(s =>
+  return {matched:path === "../1/speaker" && speakers.some(s =>
     ["player","cast","ma_id","cast_uuid"].every(k => data[k] === s[k]))};
 }
 

@@ -10,18 +10,16 @@ class Speakers {
     this.source = null;
     this.sent = null;
     this.sourceName = "Biblo GO!";
-    this.base = "";
   }
 
-  configure({speakers, source}) {
+  configure({speakers, source, profile}) {
     this.outputs = new Map(speakers.outputs.map(item => [item.player, item]));
     this.origin = speakers.origin;
-    this.second = !!speakers.second;
-    this.listener = speakers.listeners?.[Number(this.second)];
-    this.sourceName = this.second ? "Biblo GO! 2" : "Biblo GO!";
+    this.profile = profile;
+    this.sourceName = profile > 1 ? "Biblo GO! " + profile : "Biblo GO!";
     this.source = source;
     if (!this.outputs.has(this.id)) {
-      this.id = this.listener && this.outputs.size === 1 ? this.outputs.keys().next().value : null;
+      this.id = this.outputs.size === 1 ? this.outputs.keys().next().value : null;
     }
   }
 
@@ -88,7 +86,7 @@ class Speakers {
     if (ma?.entity_id !== player || ma.platform !== "music_assistant" || ma.disabled_by ||
         receiver?.entity_id !== cast || receiver.platform !== "cast" || receiver.disabled_by)
       throw new Error("changed");
-    const {matched} = await api(this.base + "speaker", {player, cast, ma_id:ma.unique_id,
+    const {matched} = await api("../" + this.profile + "/speaker", {player, cast, ma_id:ma.unique_id,
       cast_uuid:receiver.unique_id}, timeout);
     if (!matched || !this.hass || !current() || this.hass.connection !== hass.connection ||
         this.hass.connected === false || hass.connection?.connected === false)

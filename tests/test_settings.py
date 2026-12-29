@@ -24,8 +24,8 @@ class Settings(unittest.TestCase):
         self.assertEqual(repo["url"], "https://github.com/sorenlouv/biblo-go-ha")
         config = yaml.safe_load((APP / "config.yaml").read_text())
         self.assertEqual(config["slug"], APP.name)
-        self.assertEqual(config["options"], {"users": [], "speakers": [], "setup": False})
-        self.assertEqual(set(config["schema"]), set(FIXTURE) | set(settings.PROFILE_FIELDS))
+        self.assertEqual(config["options"], {"users": [], "profiles": [], "speakers": [], "setup": False})
+        self.assertEqual(set(config["schema"]), set(FIXTURE))
         self.assertNotIn("stdin", config)
         self.assertTrue(runner.setup_mode(config["options"]))
         self.assertTrue(runner.setup_mode({**FIXTURE, "setup": True}))
@@ -43,10 +43,10 @@ class Settings(unittest.TestCase):
     def test_bad_options_fail_closed(self):
         for field, value in [
             ("go_host", "example.dk"), ("go_host", "go.example.dk/other"),
-            ("go_host", "go.example.dk@other.net"), ("source", "https://example.net"),
+            ("go_host", "go.example.dk@other.net"),
             ("ma_origin", "http://ha.local:8097/source/"), ("ma_origin", "http://ha.local:65536"),
             ("ma_origin", "http://user@ha.local:8097"), ("users", [""]), ("users", "demo"),
-            ("speakers", []),
+            ("speakers", []), ("profiles", []),
         ]:
             with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                 settings.validate({**FIXTURE, field: value})
@@ -62,8 +62,9 @@ class Settings(unittest.TestCase):
 
     def test_no_identity_in_display_config(self):
         settings.validate(FIXTURE)
-        self.assertEqual(settings.DISPLAY["origin"], FIXTURE["ma_origin"])
-        for output in settings.DISPLAY["outputs"]:
+        display = settings.PROFILES[0].display(settings.ORIGIN)
+        self.assertEqual(display["origin"], FIXTURE["ma_origin"])
+        for output in display["outputs"]:
             self.assertNotIn("ma_id", output)
             self.assertNotIn("cast_uuid", output)
 

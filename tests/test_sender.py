@@ -164,7 +164,7 @@ class SenderTest(unittest.TestCase):
                 sender.main()
             socket_factory.assert_any_call(fileno=0)
             for call in relay.call_args_list:
-                self.assertEqual(call.args[2:4], (("127.0.0.1", 6980), Path("/dev/shm/signal.json")))
+                self.assertEqual(call.args[2:4], (("127.0.0.1", 6980), Path("/dev/shm/signal-1.json")))
             self.assertEqual(launch.call_count, 2)
             for args in launch.call_args_list:
                 command = args.args[0]

@@ -1,5 +1,5 @@
 name: Biblo GO!
-version: "1.7.0"
+version: "2.0.0"
 slug: biblo_player
 description: Uofficiel boghylde til bibliotekets GO!-lydbøger med Music Assistant og Google Cast
 url: https://github.com/sorenlouv/biblo-go-ha
@@ -10,6 +10,7 @@ host_network: true
 homeassistant_api: true
 ingress: true
 ingress_port: 8973
+timeout: 20
 panel_icon: mdi:book-music
 map:
   - type: app_config
@@ -19,16 +20,17 @@ backup_exclude:
 options:
   setup: false
   users: []
+  profiles: []
   speakers: []
 schema:
   setup: bool
   users: [str]
   go_host: "str?"
-  source: "str?"
   ma_origin: "str?"
-  first_name: "str?"
-  second_name: "str?"
-  second_source: "str?"
+  profiles:
+    - id: "int(1,10)"
+      name: str
+      source: str
   speakers:
     - label: str
       player: str

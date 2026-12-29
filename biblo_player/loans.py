@@ -1,9 +1,10 @@
 """Read GO!'s digital loan cards and open an existing audiobook in its own player.
 
-Read only book metadata and the visible name on the signed-in profile.
+Read only book metadata, and the name and end of the login.
 """
 
 import asyncio
+import math
 import re
 import unicodedata
 from urllib.parse import quote
@@ -38,7 +39,7 @@ class LoanError(Exception):
 
 # The digital slider's UserLoans component looks up all its editions in one
 # catalogue query. Read only this query on this tab. Never inspect headers,
-# account API responses, provider checkout requests or browser storage.
+# other account responses, provider checkout requests or browser storage.
 def _lookup(response):
     if response.url != HOME + "ap-service/fbi" or response.request.method != "POST":
         return None
@@ -154,28 +155,24 @@ async def _read_profile(page, lookups):
     return await _from_catalogue(lookups, cards)
 
 
-async def profile_name(page):
-    """Read GO!'s visible name, never the login input or adjacent support ID."""
+async def login(page):
+    """Ask GO! who is signed in on this tab, and until when. Never read its tokens or IDs."""
     try:
-        # A streamed page can contain a second, hidden copy of the header.
-        async with asyncio.timeout(.5):
-            name = await page.locator(
-                'h1:text-is("Min side"):visible + p.text-typo-heading-2:visible'
-            ).evaluate_all(r"""(nodes, profile) => {
-                if (location.origin + location.pathname.replace(/\/$/, '') !== profile ||
-                    nodes.length !== 1 || nodes[0].children.length) return null;
-                return nodes[0].innerText;
-            }""", PROFILE_URL)
+        async with asyncio.timeout(3):
+            name, expires = await page.evaluate("""async () => {
+                const {isLoggedIn, user, expires} = await (await fetch("/auth/session")).json();
+                return [user?.name, isLoggedIn === false ? 0 : Date.parse(expires) / 1000];
+            }""")
     except (BrowserError, TimeoutError):
         return None
-    if not name:
-        return None
-    name = unicodedata.normalize("NFC", " ".join(name.split()))
+    if type(expires) not in (int, float) or not math.isfinite(expires):
+        expires = None
+    name = unicodedata.normalize("NFC", " ".join(name.split())) if isinstance(name, str) else ""
     # Reject numeric identifiers, contact details and unexpected labels.
-    if (1 <= len(name) <= 100 and name[0].isalpha()
-            and all(c.isalpha() or c in " .-'’" for c in name)):
-        return name
-    return None
+    if (not 1 <= len(name) <= 100 or not name[0].isalpha()
+            or not all(c.isalpha() or c in " .-'’" for c in name)):
+        name = None
+    return {"name": name, "expires": expires}
 
 
 async def get_loans(page):

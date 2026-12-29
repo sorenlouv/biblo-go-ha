@@ -43,10 +43,10 @@ def build():
     return digest.hexdigest()
 
 
-async def serve(login, reader, writer, *, others=()):
-    ticket = None
+async def serve(players, reader, writer):
+    login = ticket = None
 
-    async def send(result):
+    async def send(**result):
         writer.write(json.dumps(result).encode() + b"\n")
         await writer.drain()
 
@@ -55,32 +55,35 @@ async def serve(login, reader, writer, *, others=()):
             peer = writer.get_extra_info("socket").getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
             if struct.unpack("3i", peer)[1] != 0:
                 return
-            action = await reader.readline()
-            for other in others:
-                if other.active or not await other.idle():
-                    await send(dict(state="busy", build=build(), host=GO_HOST))
-                    return
-            if action in (b"status\n", b"check\n"):
-                state = "idle" if await login.idle() and not login.active else "busy"
-                if action == b"check\n" and state == "idle":
-                    state = await login.account(fresh=True)
-                await send(dict(state=state, build=build(), host=GO_HOST))
+            action, _, number = (await reader.readline()).decode().removesuffix("\n").partition(" ")
+            app = dict(build=build(), host=GO_HOST)
+            if action == "status":
+                await send(**app, profiles=[dict(id=p.profile.id, name=p.profile.name, **p.login(),
+                                                 state="idle" if await p.idle() else "busy") for p in players])
                 return
-            if action not in (b"restore\n", b"confirm\n"):
-                return
-            owner = "confirmed" if action == b"confirm\n" else "local"
-            result = await login.prepare(owner)
-            ticket = result.get("ticket")
-            await send(dict(result, build=build(), host=GO_HOST))
-            if ticket:
-                line = await asyncio.wait_for(reader.readline(), 15)
-                if line.endswith(b"\n") and isinstance(fields := json.loads(line), dict):
-                    del line
-                    await send(dict(state=await login.submit(owner, ticket, fields)))
+            player, = (p for p in players if str(p.profile.id) == number)
+            # Another profile can have taken this number since the helper asked.
+            # It checks the name before it sends a login.
+            app = {**app, "name": player.profile.name}
+            if action == "check":
+                login = (await player.open()).signin
+                state = await login.account(fresh=True) if await player.idle() else "busy"
+                await send(**app, state=state, **player.login())
+            elif action == "restore":
+                login = (await player.open()).signin
+                result = await login.prepare("local")
+                ticket = result.get("ticket")
+                await send(**app, **result, **player.login())
+                if ticket:
+                    line = await asyncio.wait_for(reader.readline(), 15)
+                    if line.endswith(b"\n") and isinstance(fields := json.loads(line), dict):
+                        del line
+                        state = await login.submit("local", ticket, fields)
+                        await send(state=state, **player.login())
     except Exception:
         # Never log a malformed message, account value or browser exception.
         return
     finally:
         writer.close()
         if ticket:
-            await login.cancel(owner, ticket)
+            await login.cancel("local", ticket)

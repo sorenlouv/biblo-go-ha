@@ -98,7 +98,8 @@ class StagedBook(PlayerFixture):
 
     async def test_timing_follows_rewind_and_seek_not_pause_or_timer(self):
         feed = "d"*24
-        def meter():
+        def meter(path):
+            self.assertEqual(path, self.s.profile.signal)
             return dict(updated_at=time.time(), offset=-17.5, feed=feed)
         def titles():
             return [value for verb, _, value in self.sent if verb == "title"]

@@ -14,6 +14,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from bookmarks import Bookmarks
 import loans
+import main
 from main import Remote
 from playback import BOOK, EDITION, NEST, OTHER, PLAYER, library
 from policy import HOME, PROFILE_URL
@@ -22,9 +23,7 @@ from signin import SignIn, PROVIDER
 GUEST = """<button data-cy="profile-button" aria-label="Login">Login</button>
 <button data-cy="login-sheet-adgangsplatformen-button" onclick="location.href='https://login.bib.dk/login'">Log ind</button>"""
 PROFILE = """<button data-cy="profile-button" aria-label="Tilgå profilsiden">Profil</button>
-<h1>Min side</h1><p class="text-typo-heading-2 lg:max-w-prose">Liv Søndergaard</p>
-<p class="text-typo-subtitle-sm">Support ID: 12345</p>
-<div data-cy="loan-slider">Du har ikke lånt noget endnu</div>"""
+<h1>Min side</h1><div data-cy="loan-slider">Du har ikke lånt noget endnu</div>"""
 FORM = """<form method="post" action="/login/fixture">
 <input id="libraryid-input" type="hidden" name="agency" value="700000">
 <input id="libraryname-input" type="hidden" name="libraryName" value="Testby">
@@ -32,6 +31,7 @@ FORM = """<form method="post" action="/login/fixture">
 <input id="pin-input" type="password" name="pincode">
 <button id="borchk-submit" type="submit">Log ind</button></form>"""
 USER = "ingress:demo"
+COOKIE = dict(name="SSESSexample", value="example", url=HOME, httpOnly=True)
 
 
 def fixture_fields():
@@ -40,20 +40,22 @@ def fixture_fields():
 
 class Flow(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        profile = tempfile.TemporaryDirectory()
-        self.addCleanup(profile.cleanup)
-        pw = await async_playwright().start()
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch("settings.HOMES", Path(home)))
+        Path(home, "1").mkdir()
+        self.pw = pw = await async_playwright().start()
         self.addAsyncCleanup(pw.stop)
         self.browser = await pw.firefox.launch()
         self.addAsyncCleanup(self.browser.close)
         self.context = await self.browser.new_context(service_workers="block")
-        self.block = Path(profile.name) / "manual-login"
         self.logged = self.reject = False
         self.posts = 0
         self.logouts = 0
         self.form = FORM
         self.remote = Remote(self.context, Mock())
-        self.login = self.remote.signin = SignIn(self.remote, self.block)
+        self.login = self.remote.signin
+        self.player = main.Player(self.remote.profile)
+        self.player.remote = self.remote
         await self.context.route("**/*", self.fixture)
         self.page = await self.context.new_page()
         await self.page.goto(HOME)
@@ -68,12 +70,17 @@ class Flow(unittest.IsolatedAsyncioTestCase):
                     req.post_data_json.get("pincode") == "fixture-code" and
                     req.post_data_json.get("loginBibDkUserId") == "fixture-id"):
                 self.logged = True
+                # The library sets its cookie without an end.
+                await req.frame.page.context.add_cookies([COOKIE])
                 return await route.fulfill(content_type="text/html", body=f"<script>location.replace('{HOME}')</script>")
             return await route.fulfill(content_type="text/html", body="Account prompt")
         if req.url == PROVIDER + "/login":
             html = self.form
         elif req.url in (HOME, PROFILE_URL):
             html = PROFILE if self.logged else GUEST
+        elif req.url == HOME + "auth/session" and self.logged:
+            return await route.fulfill(json=dict(isLoggedIn=True, expires="2099-01-01T00:00:00.000Z",
+                                                 user=dict(name="Liv Søndergaard")))
         else:
             return await route.abort()
         await route.fulfill(content_type="text/html; charset=utf-8", body=html)
@@ -97,7 +104,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         return request
 
     async def call(self, **data):
-        response = await self.remote.ingress(self.request(data), self.remote.login)
+        response = await main.ingress(self.request(data), self.remote.login)
         self.assertIn("no-store", response.headers["Cache-Control"])
         self.assertNotIn("fixture-", response.text)
         return json.loads(response.text)
@@ -111,9 +118,10 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         action = dict(action="submit", ticket=ticket, **fixture_fields())
         self.assertEqual(await self.call(**action), {"state":"signed-in"})
         self.assertEqual(self.remote.shelf.reported, "empty")
-        name = await self.remote.ingress(self.request({}), self.remote.account)
-        self.assertEqual(json.loads(name.text), {"name":"Liv Søndergaard"})
-        self.assertIn("no-store", name.headers["Cache-Control"])
+        self.assertEqual(self.player.login(), {"signedIn":True, "account":"Liv Søndergaard"})
+        # The login outlives the browser, and ends when the library says so.
+        cookie, = await self.context.cookies(HOME)
+        self.assertGreater(cookie["expires"], time.time() + 7 * 86400)
         self.assertNotIn("Liv", (await self.remote.status(None)).text)
         self.assertNotIn("Liv", str(await self.remote.room()))
         self.assertEqual(await self.call(**action), {"state":"expired"})
@@ -124,12 +132,38 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.login.generation, 1)
         self.remote.shelf.rescue.send.assert_not_called()
 
+    async def test_login_survives_a_restart_but_not_a_sign_out(self):
+        async def launch():
+            context = await self.pw.firefox.launch_persistent_context(
+                self.remote.profile.home / "profile", service_workers="block")
+            await context.route("**/*", self.fixture)
+            remote = Remote(context, Mock())
+            await remote.page.goto(HOME)
+            return remote
+
+        remote = await launch()
+        remote.shelf.guest_at = time.monotonic()
+        ticket = (await remote.signin.prepare(USER))["ticket"]
+        self.assertEqual(await remote.signin.submit(USER, ticket, fixture_fields()), "signed-in")
+        # The library may repeat its cookie without an end at any time.
+        await remote.context.add_cookies([COOKIE])
+        await main.finish(remote)
+        remote = await launch()
+        self.assertEqual([c["value"] for c in await remote.context.cookies(HOME)], ["example"])
+        self.assertEqual(remote.shelf.account.load()["name"], "Liv Søndergaard")
+        self.assertEqual((await remote.signin.logout(USER))["state"], "signed-out")
+        await main.finish(remote)
+        remote = await launch()
+        self.assertEqual(await remote.context.cookies(HOME), [])
+        self.assertIsNone(remote.shelf.account.load())
+        await main.finish(remote)
+
     async def test_native_http_login_uses_the_same_headless_provider(self):
         async def submit(data):
             request = self.request(data)
             request.headers.update({"X-Forwarded-Proto":"http", "X-Forwarded-Host":"ha.example:8123",
                                     "Origin":"http://ha.example:8123"})
-            response = await self.remote.ingress(request, self.remote.login)
+            response = await main.ingress(request, self.remote.login)
             return json.loads(response.text)
 
         result = await submit(dict(action="prepare"))
@@ -145,7 +179,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             request = self.request({"action":"prepare"})
             request.headers.update({"X-Forwarded-Proto":"http", "Origin":origin})
             with self.assertRaises(web.HTTPForbidden):
-                await self.remote.ingress(request, self.remote.login)
+                await main.ingress(request, self.remote.login)
         self.assertFalse(self.login.active)
 
     async def test_require_supervisor_same_origin_and_json(self):
@@ -155,7 +189,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             request = self.request({"action":"prepare"})
             request.headers[key] = value
             with self.assertRaises(web.HTTPForbidden):
-                await self.remote.ingress(request, self.remote.login)
+                await main.ingress(request, self.remote.login)
         self.assertFalse(self.login.active)
 
     async def test_unfamiliar_or_replaced_form_is_never_submitted(self):
@@ -170,7 +204,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.context.pages, [self.page])
         self.form = FORM.replace('type="password"', 'type="text"')
         self.assertEqual(await self.login.prepare("local"), {"state":"unknown"})
-        self.assertFalse(self.block.exists())
+        self.assertFalse(self.login.incomplete.exists())
 
     async def test_cancellation_and_activity_after_prepare(self):
         ticket = await self.ready()
@@ -218,13 +252,13 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         async with TestServer(app) as server:
             home = str(server.make_url("/"))
             await self.context.route(home + "**", lambda route: route.continue_())
-            with patch("signin.HOME", home), patch("signin.PROFILE_URL", home + "user/profile"):
+            with patch("signin.HOME", home):
                 return await self.call(action="logout")
 
     async def logout_during_story(self, playing):
         self.logged = True
         shelf = self.remote.shelf
-        shelf.marks = Bookmarks(self.block.with_name("test.sqlite"))
+        shelf.marks = Bookmarks(self.login.incomplete.with_name("test.sqlite"))
         await self.page.set_content(PLAYER)
         await self.page.evaluate('slider.setAttribute("aria-valuenow", "175")')
         if playing:
@@ -237,15 +271,15 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         shelf.sleep_until = time.time() + 900
         shelf.queue.edit("add", OTHER["id"], shelf.cache[OTHER["id"]])
         self.assertEqual(await self.login.prepare("local"), {"state":"busy"})
-        with patch.object(loans, "get_loans", return_value=library()):
+        with patch.object(loans, "get_loans", return_value=library()), \
+                patch.object(loans, "login", return_value=dict(name="Liv Søndergaard", expires=None)):
             self.assertEqual(await self.call(action="prepare"), {"state":"signed-in"})
         self.assertEqual(await self.page.evaluate("toggle.ariaLabel"), "Pause" if playing else "Afspil")
         self.assertEqual(len(shelf.queue.items), 1)
         self.assertIsNotNone(shelf.sleep_until)
-        self.assertFalse(self.block.exists())
-        shelf.account_name = "Liv"
+        self.assertEqual(self.player.login(), {"signedIn":True, "account":"Liv Søndergaard"})
         self.assertEqual(await self.logout(), {"state":"signed-out", "stopped":True})
-        self.assertIsNone(shelf.account_name)
+        self.assertEqual(self.player.login(), {"signedIn":False, "account":None})
         self.assertEqual(self.logouts, 1)
         self.assertTrue(self.page.is_closed())
         self.assertEqual(self.context.pages, self.remote.tabs)
@@ -256,10 +290,8 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(shelf.sleep_until)
         self.assertFalse(shelf.queue.items or shelf.cache)
         self.assertEqual(self.login.generation, 1)
-        self.assertTrue(self.block.exists())
         self.page = self.remote.page
         await self.page.goto(HOME)
-        self.assertEqual(await SignIn(self.remote, self.block).prepare("local"), {"state":"account-paused"})
         self.assertEqual(self.posts, 0)
         await self.login.cancel(USER, await self.ready())
 
@@ -298,22 +330,21 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.call(action="logout"), {"state":"busy"})
         self.assertEqual(await self.page.evaluate("toggle.ariaLabel"), "Pause")
         self.assertEqual(self.login.generation, 0)
-        self.assertFalse(self.block.exists())
 
-    async def test_logout_needs_same_origin_and_a_confirmed_guest(self):
+    async def test_logout_needs_same_origin_and_ends_the_login_here_without_an_answer(self):
         self.logged = self.reject = True
+        await self.context.add_cookies([dict(name="SSESSexample", value="example", url=HOME)])
         request = self.request({"action":"logout"})
         request.headers["Origin"] = "https://other.invalid"
         with self.assertRaises(web.HTTPForbidden):
-            await self.remote.ingress(request, self.remote.login)
+            await main.ingress(request, self.remote.login)
         self.assertEqual(self.logouts, 0)
-        self.assertFalse(self.block.exists())
-        self.assertEqual(await self.logout(), {"state":"unknown", "stopped":True})
-        self.assertTrue(self.logged)
+        self.assertTrue(await self.context.cookies(HOME))
+        self.assertEqual(await self.logout(), {"state":"signed-out", "stopped":True})
         self.assertEqual(self.logouts, 1)
-        self.assertTrue(self.block.exists())
+        self.assertFalse(await self.context.cookies(HOME))
         self.assertEqual(self.login.generation, 1)
-        self.assertFalse(self.remote.shelf.guest_at)
+        self.assertTrue(self.remote.shelf.guest_at)
 
     async def test_local_success_skips_repeat_and_rejected_attempt_survives_restart(self):
         self.reject = True
@@ -322,16 +353,12 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             fields = fixture_fields()
             self.assertEqual(await self.login.submit("local", ticket, fields), "unknown")
             self.assertFalse(fields)
-        self.assertTrue(self.login.incomplete.exists())
-        self.assertTrue(self.block.exists())  # Earlier releases respect this too.
-        self.login = SignIn(self.remote, self.block)
+        self.login = SignIn(self.remote)
         self.assertEqual(await self.login.prepare("local"), {"state":"manual"})
-        self.block.touch()  # A sign-out pause cannot override a failed submission.
-        self.assertEqual(await self.login.prepare("confirmed"), {"state":"manual"})
         self.reject = False
         ticket = await self.ready()
         self.assertEqual(await self.login.submit(USER, ticket, fixture_fields()), "signed-in")
-        self.assertFalse(self.block.exists())
+        self.assertFalse(self.login.incomplete.exists())
         self.assertEqual(await self.login.prepare("local"), {"state":"signed-in"})
         self.assertEqual(self.context.pages, [self.page])
 
@@ -348,26 +375,59 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.context.pages, [self.page])
         self.assertEqual(self.posts, 0)
 
-    async def test_profile_read_ending_during_logout_cannot_reenable_login(self):
+    async def test_profile_read_ending_during_logout_cannot_bring_the_login_back(self):
         shelf = self.remote.shelf
-        close = shelf.close_background
 
         async def sign_out(page):
-            self.remote.pause_local_login()
             shelf.clear_library()
-            await close(page)
+            await self.context.clear_cookies()
+            return dict(name="Liv Søndergaard", expires=None)
 
-        with patch.object(loans, "get_loans", return_value=library()), \
-                patch.object(shelf, "close_background", sign_out):
+        await self.context.add_cookies([dict(name="SSESSexample", value="example", url=HOME)])
+        with patch.object(loans, "get_loans", return_value=library()), patch.object(loans, "login", sign_out):
             self.assertEqual(await self.login.account(fresh=True), "unknown")
-        self.assertTrue(self.block.exists())
+        self.assertEqual(self.player.login(), {"signedIn":False, "account":None})
+        self.assertFalse(await self.context.cookies(HOME))
 
-    async def test_explicit_logout_dismisses_my_open_form_and_pauses_automatic_signin(self):
+    async def test_a_loan_list_opened_during_logout_cannot_bring_the_login_back(self):
+        self.logged = True
+        await self.context.add_cookies([COOKIE])
+        shelf, opened, read = self.remote.shelf, asyncio.Event(), asyncio.Event()
+        cookies = self.context.cookies
+
+        async def slowly(*args):
+            found = await cookies(*args)
+            if found and not opened.is_set():
+                opened.set()
+                await read.wait()
+            return found
+
+        async def session(page):
+            return dict(name="Liv Søndergaard", expires=None)
+
+        async def handle(route):
+            # Another phone opens its loans while GO! signs out, and reads the
+            # login's cookie just before this phone clears it.
+            other = asyncio.create_task(shelf.library(force=True))
+            self.addAsyncCleanup(asyncio.gather, other, return_exceptions=True)
+            await opened.wait()
+            asyncio.get_running_loop().call_later(.3, read.set)
+            await route.abort()
+
+        await self.context.route("**/auth/logout", handle)
+        with (patch.object(loans, "get_loans", return_value=library()), patch.object(loans, "login", session),
+              patch.object(self.context, "cookies", slowly)):
+            self.assertEqual((await self.login.logout(USER))["state"], "signed-out")
+        self.assertTrue(read.is_set())
+        self.assertFalse(await self.context.cookies(HOME))
+        self.assertEqual(self.player.login(), {"signedIn":False, "account":None})
+        await main.finish(self.remote)
+
+    async def test_explicit_logout_dismisses_my_open_form(self):
         ticket = await self.ready()
         self.assertEqual(await self.logout(), {"state":"signed-out", "stopped":True})
         self.assertFalse(self.login.active)
         self.assertEqual(await self.login.submit(USER, ticket, fixture_fields()), "expired")
-        self.assertTrue(self.block.exists())
         self.assertEqual(self.posts, 0)
         self.assertEqual(self.context.pages, self.remote.tabs)
 
@@ -376,39 +436,11 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.reject = True
         with patch.object(self.login.pending.page, "wait_for_url", side_effect=TimeoutError):
             self.assertEqual(await self.login.submit(USER, ticket, fixture_fields()), "unknown")
-        for owner in ("local", "confirmed"):
-            self.assertEqual(await self.login.prepare(owner), {"state":"manual"})
+        self.assertEqual(await self.login.prepare("local"), {"state":"manual"})
         self.reject = False
         ticket = await self.ready()
         self.assertEqual(await self.login.submit(USER, ticket, fixture_fields()), "signed-in")
         self.assertFalse(self.login.incomplete.exists())
-        self.assertFalse(self.block.exists())
-
-    async def test_explicit_account_confirmation_only_applies_once_to_a_pause(self):
-        self.assertEqual(await self.login.prepare("confirmed"), {"state":"expired"})
-        self.block.touch()
-        self.assertEqual(await self.login.prepare("local"), {"state":"account-paused"})
-        ticket = await self.ready("confirmed")
-        self.assertEqual(await self.login.submit("local", ticket, fixture_fields()), "expired")
-        self.assertEqual(await self.login.submit("confirmed", ticket, fixture_fields()), "signed-in")
-        self.assertFalse(self.login.incomplete.exists())
-        self.assertFalse(self.block.exists())
-        self.assertEqual(self.posts, 1)
-        self.logged = False
-        self.remote.shelf.guest_at = time.monotonic()
-        self.assertEqual(await self.login.prepare("confirmed"), {"state":"expired"})
-        await self.login.cancel("local", await self.ready("local"))
-        self.assertEqual(self.posts, 1)
-
-    async def test_interrupted_confirmation_blocks_both_clients_after_restart(self):
-        self.block.touch()
-        ticket = await self.ready("confirmed")
-        self.reject = True
-        with patch.object(self.login.pending.page, "wait_for_url", side_effect=TimeoutError):
-            self.assertEqual(await self.login.submit("confirmed", ticket, fixture_fields()), "unknown")
-        self.login = SignIn(self.remote, self.block)
-        for owner in ("local", "confirmed"):
-            self.assertEqual(await self.login.prepare(owner), {"state":"manual"})
 
     async def test_catalogue_outage_after_confirmed_signin_does_not_lock_next_start(self):
         ticket = await self.ready("local")
@@ -417,7 +449,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.logged)
         self.assertEqual(self.posts, 1)
         self.assertFalse(self.login.incomplete.exists())
-        self.assertFalse(self.block.exists())
+        self.assertEqual(self.player.login(), {"signedIn":True, "account":"Liv Søndergaard"})
         self.assertEqual(await self.login.account(fresh=True), "signed-in")
 
     async def test_cancelled_new_page_never_becomes_the_player(self):
@@ -457,6 +489,24 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             await shelf.play(self.request({"action":"pause"}))
             self.assertFalse(await self.login.idle())
 
+    async def test_a_paused_story_can_close_without_its_queue_or_timer(self):
+        shelf = self.remote.shelf
+        shelf.current = {"sample": False, "id": "book"}
+        shelf.bound_page, shelf.bound_url = self.page, self.page.url
+        self.assertFalse(await self.login.idle())
+        self.assertTrue(await self.login.idle(paused=True))
+        shelf.sleep_until = time.time() + 900
+        self.assertFalse(await self.login.idle(paused=True))
+        shelf.sleep_until = None
+        shelf.queue.items.append({"id": "next"})
+        self.assertFalse(await self.login.idle(paused=True))
+        shelf.queue.items.clear()
+        shelf.link.bind(PLAYER)
+        self.assertFalse(await self.login.idle(paused=True))
+        shelf.link.bind(None)
+        with patch("signin.player_state", return_value=dict(loaded=True, playing=True)):
+            self.assertFalse(await self.login.idle(paused=True))
+
     async def test_cached_loans_are_not_proof_of_login(self):
         shelf = self.remote.shelf
         shelf.cache = {"example": {}}
@@ -472,7 +522,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
     async def test_local_confirmed_success_and_unknown_profile(self):
         ticket = await self.ready("local")
         self.assertEqual(await self.login.submit("local", ticket, fixture_fields()), "signed-in")
-        self.assertFalse(self.block.exists())
+        self.assertFalse(self.login.incomplete.exists())
         self.assertEqual(self.posts, 1)
         with patch.object(self.remote.shelf, "library", side_effect=loans.LoanError("unmatched")):
             self.assertEqual(await self.login.prepare("local"), {"state":"unknown"})

@@ -18,82 +18,139 @@ OPTIONS = json.loads(Path(__file__).with_name("options.json").read_text())
 KEY = "a"*24
 
 
-class Isolation(unittest.IsolatedAsyncioTestCase):
-    async def test_only_observer_inherits_ha_authority(self):
-        launches = []
-        stops = []
+def account(number, name="Alma"):
+    return dict(id=number, name=f"{name} {number}", source=f"vban_receiver--Test{number}://audio_source/main")
+
+
+class Child:
+    """A process that ends when told to."""
+    def __init__(self):
+        self.returncode, self.ended = None, asyncio.Event()
+
+    def terminate(self):
+        self.returncode = -15
+        self.ended.set()
+
+    async def wait(self):
+        await self.ended.wait()
+
+
+class Launcher(unittest.IsolatedAsyncioTestCase):
+    """The test acts as main.py on the other end of the control socket."""
+
+    async def start(self, options):
+        self.launches, self.stops = [], []
+        self.fail = False
+        loop = asyncio.get_running_loop()
+
+        async def run():
+            try:
+                await runner.run(options)
+            except SystemExit as stopped:
+                return stopped.code
 
         async def spawn(*args, **kwargs):
-            launches.append((args, kwargs))
-            fd, = kwargs["pass_fds"]
-            self.assertEqual(str(fd), kwargs["env"]["GUARD_FD"])
-            os.fstat(fd)
-            closed = asyncio.Event()
-            child = Mock(returncode=None, terminate=closed.set, wait=closed.wait)
+            for fd in kwargs["pass_fds"]:
+                os.fstat(fd)
+            self.assertEqual(kwargs["stdin"], asyncio.subprocess.DEVNULL)
             if args[-1].endswith("main.py"):
-                stops[0]()
-            return child
+                self.control = socket.socket(fileno=os.dup(int(kwargs["env"]["CONTROL_FD"])))
+                self.addCleanup(self.control.close)
+            elif self.fail:
+                raise OSError("sensitive details")
+            self.launches.append((args, kwargs, Child()))
+            return self.launches[-1][2]
 
-        pair = socket.socketpair(type=socket.SOCK_DGRAM)
-        loop = asyncio.get_running_loop()
-        with (patch.object(socket, "socketpair", return_value=pair),
-              patch.object(loop, "add_signal_handler", side_effect=lambda sig, cb: stops.append(cb)),
-              patch.object(asyncio, "create_subprocess_exec", side_effect=spawn),
-              patch.dict(os.environ, {"SUPERVISOR_TOKEN":"test-only", "UNRELATED":"unrelated"})):
-            await runner.run(OPTIONS)
-        (monitor, opts), (browser, web) = launches
-        self.assertIn("--reuid=observer", monitor)
+        for patcher in (patch.object(loop, "add_signal_handler", side_effect=lambda sig, stop: self.stops.append(stop)),
+                        patch.object(socket, "SOCK_SEQPACKET", socket.SOCK_DGRAM),  # Missing on macOS.
+                        patch.object(asyncio, "create_subprocess_exec", side_effect=spawn),
+                        patch.dict(os.environ, {"SUPERVISOR_TOKEN":"test-only", "UNRELATED":"unrelated"})):
+            self.enterContext(patcher)
+        self.app = asyncio.create_task(run())
+        self.addAsyncCleanup(asyncio.wait_for, self.app, 5)
+        self.addCleanup(lambda: self.stops[0]())
+        async with asyncio.timeout(5):
+            while not self.launches:
+                await asyncio.sleep(.01)
+
+    async def ask(self, number):
+        def exchange():
+            self.control.sendall(bytes([number]))
+            return socket.recv_fds(self.control, 1, 1)[:2]
+        async with asyncio.timeout(5):
+            reply, fds = await asyncio.to_thread(exchange)
+        self.assertEqual(reply, bytes([number]))
+        if fds:
+            pipe = socket.socket(fileno=fds[0])
+            self.addCleanup(pipe.close)
+            pipe.settimeout(1)
+            return pipe
+
+    async def test_only_observers_inherit_ha_authority(self):
+        options = dict(OPTIONS, profiles=[account(1), account(4), account(2)])
+        await self.start(options)
+        pipes = [await self.ask(number) for number in (1, 4)]
+        self.assertTrue(all(pipes))
+        (browser, web, player), *monitors = self.launches
         self.assertIn("--reuid=biblo", browser)
-        self.assertEqual(opts["env"]["SUPERVISOR_TOKEN"], "test-only")
-        self.assertNotIn("SUPERVISOR_TOKEN", web["env"])
-        self.assertNotIn("UNRELATED", web["env"])
-        self.assertNotIn("DISPLAY", web["env"])
-        self.assertNotIn("LOGIN_FD", web["env"])
-        self.assertNotIn("LOGIN_FD", opts["env"])
-        self.assertNotIn("test-only", str(browser))
-        self.assertNotIn("test-only", str(monitor))
-        self.assertEqual(web["stdin"], asyncio.subprocess.DEVNULL)
-        shared = {k: OPTIONS[k] for k in ("ma_origin", "source", "speakers")}
-        self.assertEqual(json.loads(opts["env"]["BIBLO_CONFIG"]), shared)
-        self.assertEqual(json.loads(web["env"]["BIBLO_CONFIG"]),
-                         dict(shared, users=OPTIONS["users"], go_host=OPTIONS["go_host"]))
-        self.assertEqual(opts["stdin"], asyncio.subprocess.DEVNULL)
-        self.assertNotEqual(opts["pass_fds"], web["pass_fds"])
-        self.assertTrue(all(sock.fileno() < 0 for sock in pair))
+        for secret in ("SUPERVISOR_TOKEN", "UNRELATED", "DISPLAY", "LOGIN_FD", "GUARD_FD"):
+            self.assertNotIn(secret, web["env"])
+        self.assertEqual(json.loads(web["env"]["BIBLO_CONFIG"]), {k: v for k, v in options.items() if k != "setup"})
+        for (args, opts, _), order in zip(monitors, ((1, 4, 2), (4, 1, 2))):
+            self.assertIn("--reuid=observer", args)
+            self.assertTrue(args[-1].endswith("guard.py"))
+            self.assertEqual(opts["env"]["SUPERVISOR_TOKEN"], "test-only")
+            self.assertEqual(opts["pass_fds"], (int(opts["env"]["GUARD_FD"]),))
+            for secret in ("CONTROL_FD", "LOGIN_FD", "UNRELATED"):
+                self.assertNotIn(secret, opts["env"])
+            # A speaker monitor reads its own profile first.
+            self.assertEqual(json.loads(opts["env"]["BIBLO_CONFIG"]),
+                             dict(ma_origin=options["ma_origin"], speakers=options["speakers"],
+                                  profiles=[account(number) for number in order]))
+        self.assertNotIn("test-only", str([args for args, *_ in self.launches]))
+        self.stops[0]()
+        self.assertIsNone(await asyncio.wait_for(self.app, 5))
+        self.assertTrue(all(child.returncode for *_, child in self.launches))
+        self.control.settimeout(1)
+        self.assertEqual(self.control.recv(1), b"")
 
-    async def test_monitor_failure_stops_app_with_actionable_error(self):
-        for spawn_error in (False, True):
-            with self.subTest(spawn_error=spawn_error):
-                closed = asyncio.Event()
-                player = Mock(returncode=None, terminate=Mock(side_effect=closed.set), wait=closed.wait)
+    async def test_only_configured_profiles_get_a_monitor(self):
+        await self.start(OPTIONS)
+        for number in (0, 2, 255):
+            self.assertIsNone(await self.ask(number))
+        self.assertEqual(len(self.launches), 1)
+        self.assertIsNotNone(await self.ask(1))
+        self.assertEqual(len(self.launches), 2)
 
-                async def spawn(*args, **kwargs):
-                    if args[-1].endswith("guard.py"):
-                        if spawn_error:
-                            raise OSError("sensitive details")
-                        exited = asyncio.Event()
-                        exited.set()
-                        return Mock(returncode=1, wait=exited.wait)
-                    self.assertEqual(kwargs["stdin"], asyncio.subprocess.DEVNULL)
-                    return player
+    async def test_new_monitor_replaces_the_earlier_one(self):
+        await self.start(dict(OPTIONS, profiles=[account(1), account(2)]))
+        for number in (1, 2, 1):
+            self.assertIsNotNone(await self.ask(number))
+        first, second, again = (child for *_, child in self.launches[1:])
+        self.assertTrue(first.returncode)
+        self.assertIsNone(second.returncode)
+        self.assertIsNone(again.returncode)
 
-                pair = socket.socketpair(type=socket.SOCK_DGRAM)
-                loop = asyncio.get_running_loop()
-                with (patch.object(socket, "socketpair", return_value=pair),
-                      patch.object(loop, "add_signal_handler"),
-                      patch.object(asyncio, "create_subprocess_exec", side_effect=spawn) as launch,
-                      patch.dict(os.environ, {"SUPERVISOR_TOKEN":"test-only"}),
-                      self.assertRaisesRegex(SystemExit, "speaker monitor") as error):
-                    async with asyncio.timeout(1):
-                        await runner.run(OPTIONS)
-                self.assertIn("restart", str(error.exception).lower())
-                self.assertNotIn("sensitive", str(error.exception))
-                self.assertTrue(all(sock.fileno() < 0 for sock in pair))
-                if spawn_error:
-                    launch.assert_awaited_once()
-                else:
-                    player.terminate.assert_called_once()
+    async def test_failed_monitor_start_leaves_the_app_running(self):
+        await self.start(OPTIONS)
+        self.fail = True
+        with patch("builtins.print") as log:
+            self.assertIsNone(await self.ask(1))
+        self.assertIn("speaker monitor", str(log.mock_calls))
+        self.assertNotIn("sensitive", str(log.mock_calls))
+        self.fail = False
+        self.assertIsNotNone(await self.ask(1))
+        self.assertFalse(self.app.done())
 
+    async def test_app_stops_with_the_player(self):
+        await self.start(OPTIONS)
+        await self.ask(1)
+        self.launches[0][2].terminate()
+        self.assertEqual(await asyncio.wait_for(self.app, 5), 1)
+        self.assertTrue(self.launches[1][2].returncode)
+
+
+class Isolation(unittest.IsolatedAsyncioTestCase):
     async def test_ha_denial_ends_observation_and_signals_eof(self):
         # No HA or Cast dependencies needed for this process-lifecycle test.
         reader, peer = socket.socketpair()

@@ -106,8 +106,8 @@ class PlayerFixture(unittest.IsolatedAsyncioTestCase):
 class ParallelPlayback(PlayerFixture):
     async def test_two_loans_pause_bookmark_and_sleep_independently(self):
         opts = json.loads(Path(__file__).with_name("options.json").read_text())
-        first, second = profiles(dict(opts, first_name="A", second_name="B",
-                                      second_source="vban_receiver--Second://audio_source/main"))
+        first, second = profiles(dict(opts, profiles=[
+            *opts["profiles"], dict(id=2, name="Max", source="vban_receiver--Second://audio_source/main")]))
         other_page = await self.browser.new_page()
         other_remote = Mock(page=other_page, lock=asyncio.Lock(), input_data=AsyncMock(side_effect=lambda body: body),
                             status=AsyncMock(return_value=web.json_response({})))

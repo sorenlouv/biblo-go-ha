@@ -1,4 +1,4 @@
-"""Two concurrent, synthetic HA pairs. No real loans or device commands."""
+"""Several profiles and two concurrent, synthetic HA pairs. No real loans or device commands."""
 import json
 import time
 import unittest
@@ -28,6 +28,8 @@ class ProfilesUI(unittest.TestCase):
         b[MA]["attributes"].update(source="Biblo GO! 2", media_content_id=SECOND)
         b[AUDIO]["attributes"].update(media_title="Vitello - Biblo GO!", media_album_name="Biblo GO! 2")
         states = {**a, ROOM:b[MA], MINI:b[AUDIO], "timer.example":dict(state="idle")}
+        self.profiles = [dict(id=1, name="Alma"), dict(id=2, name="Max")]
+        self.names = {1:"Liv Test", 2:"Bo Test"}
         registry = {}
         outputs = [dict(pair, label=name) for pair, name in zip(OPTIONS["speakers"], ("Nest Audio", "Nest Mini"))]
         for i, pair in enumerate(OPTIONS["speakers"]):
@@ -36,9 +38,8 @@ class ProfilesUI(unittest.TestCase):
                 entity = pair[key]
                 registry[entity] = dict(entity_id=entity, platform=platform, unique_id=pair[uid])
             book = dict(BOOK, id=str(i+1), title=["Villads i Valby","Vitello"][i])
-            display = dict(origin=OPTIONS["ma_origin"], outputs=outputs,
-                           listeners=["Alma","Max"], second=bool(i))
-            self.rooms.append(dict(source=[SOURCE,SECOND][i], speakers=display, output=pair["player"],
+            self.rooms.append(dict(profile=i+1, profiles=self.profiles, source=[SOURCE,SECOND][i],
+                                   speakers=dict(origin=OPTIONS["ma_origin"], outputs=outputs), output=pair["player"],
                                    held=False, loading=False, playout="ready", book=book, timelineId="track"+str(i),
                                    sleepUntil=time.time()+900 if i else None))
         self.loans = [r["book"] for r in self.rooms]
@@ -84,15 +85,20 @@ class ProfilesUI(unittest.TestCase):
         if url.path == PANEL:
             return route.fulfill(content_type="text/html", body=self.parent)
         path = url.path.removeprefix("/remote/")
-        second = path.startswith("second/")
-        path = path.removeprefix("second/")
-        room = self.rooms[second]
+        if path == "rooms":
+            return route.fulfill(json={"rooms":self.rooms})
+        if path == "accounts":
+            return route.fulfill(json={"accounts":[dict(p, signedIn=p["id"] in self.names, account=self.names.get(p["id"]))
+                                                   for p in self.profiles]})
+        if "/" not in path:
+            # Playwright cannot answer with the redirect that the app uses here.
+            return route.fulfill(content_type="text/html", body="<script>location.replace('1/')</script>")
+        number, path = path.split("/")
+        second = number == "2"
+        room = self.rooms[second] if number in "12" else dict(
+            self.rooms[1], profile=int(number), book=None, output=None, timelineId=None, sleepUntil=None)
         if path in ("", "shelf.css", "speakers.js", "rooms.js", "volume.js", "queue.js", "shelf.js"):
             return route.fulfill(path=APP / (path or "index.html"))
-        if path == "rooms" and not second:
-            return route.fulfill(json={"rooms":self.rooms})
-        if path == "account":
-            return route.fulfill(json={"name":["Liv Test","Bo Test"][second]})
         if path == "books":
             return route.fulfill(json=dict(room, books=[self.loans[second]], points={}))
         if path == "status":
@@ -114,7 +120,10 @@ class ProfilesUI(unittest.TestCase):
             room.update(book=self.loans[second], output=output, timelineId="new", held=False)
             return route.fulfill(json=dict(room, loaded=True, playing=True, queue=[]))
         if path == "login":
-            return route.fulfill(json={"state":"signed-out"})
+            self.assertEqual(route.request.post_data_json, {"action":"logout"})
+            self.names.pop(int(number))
+            room.update(book=None, output=None, timelineId=None)
+            return route.fulfill(json={"state":"signed-out", "stopped":True})
         return route.abort()
 
     def tearDown(self):
@@ -152,9 +161,9 @@ class ProfilesUI(unittest.TestCase):
     def test_jump_only_moves_the_selected_story(self):
         self.profile("Max")
         expect(self.ui.locator("#now strong")).to_have_text("Vitello")
-        with self.page.expect_response("**/second/play"):
+        with self.page.expect_response("**/2/play"):
             self.ui.get_by_role("button", name="15 sekunder frem").tap()
-        self.assertEqual(self.actions, [("/remote/second/play", dict(
+        self.assertEqual(self.actions, [("/remote/2/play", dict(
             action="seek", sample=False, timelineId="track1", output=ROOM, position=105))])
         self.assertFalse(self.page.evaluate("calls.length"))
 
@@ -172,7 +181,7 @@ class ProfilesUI(unittest.TestCase):
         self.assertEqual(self.page.evaluate("calls"), [["media_player", "play_media",
             dict(entity_id=ROOM, media_content_type="music", media_content_id=SECOND)]])
         self.assertEqual([(path, data["action"], data["output"]) for path, data in self.actions], [
-            ("/remote/second/play", "prepare", ROOM), ("/remote/second/play", "loan", ROOM)])
+            ("/remote/2/play", "prepare", ROOM), ("/remote/2/play", "loan", ROOM)])
         self.picker()
         expect(self.ui.locator("#outputs .room-action")).to_have_count(2)
         expect(self.ui.locator("#outputs")).to_contain_text("Villads i Valby")
@@ -301,7 +310,7 @@ class ProfilesUI(unittest.TestCase):
             dict(entity_id=ROOM, media_content_type="music", media_content_id=source)]
             for source in (SOURCE, SECOND)])
         self.assertEqual([(path, data["action"], data["output"]) for path, data in self.actions], [
-            (prefix + "play", action, ROOM) for prefix in ("/remote/", "/remote/second/")
+            (prefix + "play", action, ROOM) for prefix in ("/remote/1/", "/remote/2/")
             for action in ("prepare", "loan")])
 
     def choose(self, name):
@@ -481,8 +490,20 @@ class ProfilesUI(unittest.TestCase):
         self.assertEqual(self.page.evaluate("calls"), [["media_player", "play_media",
             dict(entity_id=MA, media_content_type="music", media_content_id=SECOND)]])
 
-    def test_signing_in_a_second_listener_does_not_touch_the_first(self):
+    def people(self):
+        self.ui.get_by_role("button", name="Profiler").tap()
+        return self.ui.locator("#logins .room")
+
+    def test_each_profile_shows_who_is_signed_in(self):
+        self.page.set_viewport_size({"width":320,"height":568})
+        expect(self.people()).to_have_text(["AlmaLiv TestLog ud", "MaxBo TestLog ud"])
+        expect(self.ui.locator("#manage")).to_have_attribute("href", "../profiles")
+        self.assertFalse(self.actions)
+        self.assertFalse(self.page.evaluate("calls.length"))
+
+    def test_signing_another_profile_in_does_not_touch_this_one(self):
         self.idle(1)
+        del self.names[2]
         steps = []
 
         def login(route):
@@ -491,46 +512,87 @@ class ProfilesUI(unittest.TestCase):
             if data == {"action":"prepare"}:
                 return route.fulfill(json=dict(state="ready", ticket="fixture", library="Testby"))
             self.assertEqual(data, dict(action="submit", ticket="fixture", user="test-id", pin="test-code"))
+            self.names[2] = "Bo Test"
             return route.fulfill(json=dict(state="signed-in"))
 
-        self.page.route("**/second/books", lambda r: r.fulfill(status=409, json={"error":"login"}), times=1)
-        self.page.route("**/second/login", login)
-        self.ui.locator(".account").tap()
-        self.ui.locator("#listeners button", has_text="Max").tap()
+        self.page.route("**/2/login", login)
+        expect(self.people()).to_have_text(["AlmaLiv TestLog ud", "MaxIkke logget indLog ind"])
+        self.ui.get_by_role("button", name="Log ind · Max").tap()
+        expect(self.ui.locator("#account-title")).to_have_text("Log ind · Max")
         expect(self.ui.locator("#branch")).to_have_text("Testby")
         self.ui.locator("#borrower").fill("test-id")
         self.ui.locator("#pin").fill("test-code")
         self.ui.locator("#signin [type=submit]").tap()
-        expect(self.ui.locator("#cards")).to_contain_text("Vitello")
+        expect(self.ui.locator("#logins .room")).to_have_text(["AlmaLiv TestLog ud", "MaxBo TestLog ud"])
+        expect(self.ui.locator("#account")).not_to_be_visible()
         expect(self.ui.locator("#pin")).to_have_value("")
-        self.profile("Alma")
+        self.ui.locator("#accounts").get_by_role("button", name="Luk").tap()
+        expect(self.ui.locator("#profiles [aria-pressed=true]")).to_have_text("Alma")
         expect(self.ui.locator("#now strong")).to_have_text("Villads i Valby")
+        expect(self.ui.locator("#cards")).to_contain_text("Villads")
         self.assertEqual(steps, ["prepare", "submit"])
         self.assertFalse(self.actions)
         self.assertFalse(self.page.evaluate("calls.length"))
 
-    def test_idle_signed_in_account_waits_for_loans(self):
+    def test_signing_another_profile_out_only_stops_its_own_speaker(self):
+        rows = self.people()
+        self.ui.get_by_role("button", name="Log ud · Max").tap()
+        expect(rows).to_have_text(["AlmaLiv TestLog ud", "MaxIkke logget indLog ind"])
+        self.page.wait_for_function("calls.length")
+        self.assertEqual(self.page.evaluate("calls"), [["media_player", "media_stop", {"entity_id":ROOM}]])
+        self.assertEqual(self.actions, [("/remote/2/login", {"action":"logout"})])
+        self.ui.locator("#accounts").get_by_role("button", name="Luk").tap()
+        expect(self.ui.locator("#playback")).to_have_text("Afspiller")
+        expect(self.ui.locator("#cards")).to_contain_text("Villads")
+
+    def test_ten_profiles_fit_a_small_phone(self):
+        self.page.set_viewport_size({"width":320,"height":568})
+        self.profiles += [dict(id=n, name="Profil nummer " + str(n)) for n in range(3, 11)]
+        self.page.frame(name="shelf").evaluate("void sync()")
+        expect(self.ui.locator("#profiles button")).to_have_count(10)
+        frame = self.page.frame(name="shelf")
+        self.assertTrue(frame.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+        self.assertEqual(frame.evaluate("""[...document.querySelectorAll('#output, .account')].filter(e => {
+            const box = e.getBoundingClientRect(); return box.left < 0 || box.right > innerWidth || box.width < 40; }).length"""), 0)
+        expect(self.people()).to_have_count(10)
+        self.ui.get_by_role("button", name="Log ind · Profil nummer 10").scroll_into_view_if_needed()
+        expect(self.ui.get_by_role("button", name="Log ind · Profil nummer 10")).to_be_in_viewport()
+        self.assertTrue(self.ui.locator("#accounts").evaluate("e => e.scrollWidth <= e.clientWidth"))
+        self.ui.locator("#accounts").get_by_role("button", name="Luk").tap()
+        self.profile("Profil nummer 10")
+        expect(self.ui.locator("#profiles [aria-pressed=true]")).to_be_in_viewport()
+        self.assertTrue(self.page.frame(name="shelf").url.endswith("/remote/10/"))
+
+    def test_an_opened_profile_waits_for_its_loans(self):
         room = self.rooms[1]
         room.update(book=None, output=None, timelineId=None, sleepUntil=None)
         delayed = []
-        self.page.route("**/second/books", delayed.append)
-        self.ui.locator(".account").tap()
-        with self.page.expect_request("**/second/books"):
-            self.ui.locator("#listeners button", has_text="Max").tap()
-        expect(self.ui.locator("#profiles [aria-pressed=true]")).to_have_text("Max")
-        expect(self.ui.locator("#account")).not_to_be_visible()
-        delayed[0].fulfill(json=dict(room, books=[], points={}))
-        expect(self.ui.locator("#logout")).to_be_visible()
+        self.page.route("**/2/books", delayed.append)
+        with self.page.expect_request("**/2/books"):
+            self.profile("Max")
+        expect(self.ui.locator("#feedback")).to_have_text("Henter dine lån…")
+        delayed[0].fulfill(json=dict(room, books=[self.loans[1]], points={}))
+        expect(self.ui.locator("#cards")).to_contain_text("Vitello")
         self.assertFalse(self.actions)
 
-    def test_disabled_second_shelf_returns_to_first(self):
+    def test_the_others_are_within_reach_when_a_profile_cannot_start(self):
+        self.page.route("**/1/status", lambda route: route.fulfill(status=503, json={"ok":False}))
+        self.page.route("**/1/books", lambda route: route.fulfill(status=503, json={"ok":False}))
+        self.page.reload()
+        expect(self.ui.locator("#empty h2")).to_have_text("Dine lån kunne ikke hentes")
+        expect(self.ui.locator("#profiles [aria-pressed=true]")).to_have_text("Alma")
         self.profile("Max")
-        self.page.route("**/second/status", lambda route: route.fulfill(status=410, json={"error":"retired"}))
-        self.rooms[0]["speakers"].pop("listeners")
+        expect(self.ui.locator("#cards")).to_contain_text("Vitello")
+        self.assertFalse(self.actions)
+
+    def test_a_removed_profile_returns_to_the_first(self):
+        self.profile("Max")
+        self.page.route("**/2/status", lambda route: route.fulfill(status=410, json={"error":"retired"}))
+        self.profiles.pop()
         self.page.frame(name="shelf").evaluate("void sync()")
         expect(self.ui.locator("#profiles")).to_be_hidden()
         expect(self.ui.locator("#now strong")).to_have_text("Villads i Valby")
-        self.assertTrue(self.page.frame(name="shelf").url.endswith("/remote/"))
+        self.assertTrue(self.page.frame(name="shelf").url.endswith("/remote/1/"))
         self.assertFalse(self.actions)
         self.assertFalse(self.page.evaluate("calls.length"))
 
@@ -546,25 +608,6 @@ class ProfilesUI(unittest.TestCase):
             expect(self.ui.locator("#picker")).not_to_be_visible()
             expect(self.ui.locator("#notice")).to_contain_text("Nest Mini")
             self.assertFalse(self.page.evaluate("calls.length"))
-
-    def test_accounts_stay_behind_person_icon(self):
-        self.page.set_viewport_size({"width":320,"height":568})
-        self.ui.locator(".account").tap()
-        expect(self.ui.locator("#manage")).to_have_attribute("href", "profiles")
-        expect(self.ui.locator("#listeners")).to_contain_text("Alma")
-        expect(self.ui.locator("#listeners")).not_to_contain_text("Liv Test")
-        self.ui.locator("#listeners button", has_text="Alma").tap()
-        expect(self.ui.locator("#branch strong")).to_have_text("Liv Test")
-        self.ui.locator("#account").get_by_role("button", name="Luk").tap()
-        self.ui.locator(".account").tap()
-        self.ui.locator("#listeners button", has_text="Max").tap()
-        expect(self.ui.locator("#account-title")).to_contain_text("Max")
-        expect(self.ui.locator("#branch")).to_contain_text("Du er logget ind som Bo Test.")
-        expect(self.ui.locator("#branch")).not_to_contain_text("Liv Test")
-        self.ui.get_by_role("button", name="Log ud").tap()
-        expect(self.ui.locator("#account")).not_to_be_visible()
-        self.assertEqual(self.actions, [("/remote/second/login", {"action":"logout"})])
-        self.assertFalse(self.page.evaluate("calls.length"))
 
 
 if __name__ == "__main__":

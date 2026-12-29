@@ -243,8 +243,8 @@ class Source(unittest.TestCase):
                     clock.monotonic.return_value = clock.time.return_value = tick
                     yield (b"\x00\x01" if tick < 102 else b"\x00\x00") * 512
                     state = dict(loaded=True, playing=True, position=min(tick, 101), duration=3600)
-                    self.assertEqual(self.progress.observe(state, report(), tick, tick), tick == 109)
-            with patch("playback_health.SIGNAL", path), patch("sender.time") as clock:
+                    self.assertEqual(self.progress.observe(state, report(path), tick, tick), tick == 109)
+            with patch("sender.time") as clock:
                 sender.relay(blocks(), udp, ("127.0.0.1", 6980), path, Mock(recv=Mock(side_effect=BlockingIOError)))
             self.assertEqual(udp.sendto.call_count, 10)
 

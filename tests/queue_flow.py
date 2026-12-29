@@ -120,10 +120,9 @@ class QueueFlow(StartupFixture):
         await self.edit(status=409)
 
     async def test_other_profile_takes_over_a_paused_book_without_clearing_its_queue(self):
-        profile = replace(self.s.profile, second=True, names=("A", "B"),
-                          source="vban_receiver--Second://audio_source/main")
+        profile = replace(self.s.profile, id=2, name="Max", source="vban_receiver--Second://audio_source/main")
         peer = main.Remote(await self.browser.new_context(), Mock(), profile)
-        main.application([self.remote, peer])
+        self.s.peers, peer.shelf.peers = lambda: [peer.shelf], lambda: [self.s]
         peer.input_data = self.remote.input_data
         peer.shelf.marks = Bookmarks(self.path.with_name("second.db"))
         peer.shelf.cache = library()
@@ -148,8 +147,9 @@ class QueueFlow(StartupFixture):
         self.assertTrue((await player_state(peer.page))["playing"])
 
     async def test_takeover_that_ended_before_its_report_was_handled_keeps_the_queue(self):
-        self.s.peer = peer = Mock(prepared=None, pending=None)
+        peer = Mock(prepared=None, pending=None)
         peer.link.player = NEST
+        self.s.peers = lambda: [Mock(prepared=None, pending=None), peer]
         await self.edit()
         await self.event("playing", "paused")
         message = dict(player=NEST, before="paused", state="away", at=time.time())

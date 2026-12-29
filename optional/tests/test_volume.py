@@ -19,8 +19,8 @@ def hass_config_dir(hass_tmp_config_dir):
     return hass_tmp_config_dir
 
 
-@pytest.mark.parametrize("title,album", [("Biblo GO!", None), ("Biblo GO! 2", None),
-                                         ("A story - Biblo GO!", "Biblo GO! 2")])
+@pytest.mark.parametrize("title,album", [("Biblo GO!", None), ("Biblo GO! 2", None), ("Biblo GO! 10", None),
+                                         ("A story - Biblo GO!", "Biblo GO! 10")])
 async def test_requests_only_while_active(hass, entity_registry, hass_admin_user, title, album):
     user = Context(user_id=hass_admin_user.id)
     data = yaml.safe_load((Path(__file__).parents[1] / "biblo_volume.yaml").read_text())
@@ -57,9 +57,10 @@ async def test_requests_only_while_active(hass, entity_registry, hass_admin_user
     await signal(active=False)
     assert hass.states.is_state(PLAYER, "off")
     await signal()
-    hass.states.async_set(speaker, "playing", {**attrs,"media_title":"Other"})
-    await hass.async_block_till_done()
-    assert hass.states.is_state(PLAYER, "off")
+    for other in ("Other", "Biblo GO! radio", "A story", None):
+        hass.states.async_set(speaker, "playing", {**attrs, "media_title":other, "media_album_name":"Other"})
+        await hass.async_block_till_done()
+        assert hass.states.is_state(PLAYER, "off")
     hass.states.async_set(speaker, "paused", attrs)
     await hass.async_block_till_done()
     assert hass.states.is_state(PLAYER, "paused")

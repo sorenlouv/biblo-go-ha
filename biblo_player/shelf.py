@@ -11,6 +11,7 @@ import time
 from aiohttp import web
 from playwright.async_api import Error as BrowserError
 
+from account import Account, lasting_cookies
 import catalogue
 import loans
 from settings import FAST, PROFILES, ORIGIN
@@ -112,14 +113,15 @@ async def press_pause(page):
 
 
 class Shelf:
-    def __init__(self, remote, send, bookmarks=None, *, profile=PROFILES[0]):
-        self.profile = profile
-        self.peer = None
+    def __init__(self, remote, send, bookmarks=None, *, profile=None):
+        self.profile = profile = profile or PROFILES[0]
+        self.peers = lambda: ()  # The other profiles' shelves, while in use.
         self.remote = remote
         self.cache = {}
         self.queue = BookQueue()
         self.library_revision = 0
-        self.account_name = None
+        self.account = Account(profile.home)
+        self.login_lock = asyncio.Lock()
         self.reported = None
         self.refresh_at = 0
         self.guest_at = 0
@@ -206,13 +208,13 @@ class Shelf:
 
     def invalidate_library(self):
         self.library_revision += 1
-        self.account_name = None
         self.cache.clear()
         self.guest_at = 0
 
     def clear_library(self):
         self.cancel_queue_wait()
         self.invalidate_library()
+        self.account.clear()
         self.queue.clear()
 
     def visible(self, page):
@@ -336,11 +338,10 @@ class Shelf:
             try:
                 async with asyncio.timeout(45):
                     books = await loans.get_loans(profile)
-                name = await loans.profile_name(profile)
+                await self.remember_login(profile, revision)
                 # The account may have changed during this read.
                 if revision != self.library_revision:
                     raise loans.LoanError("refresh")
-                self.account_name = name
                 self.cache = books
                 if self.queue.reconcile(books):
                     self.cancel_queue_wait()
@@ -350,23 +351,45 @@ class Shelf:
             except loans.LoanError as err:
                 if revision != self.library_revision:
                     raise
-                self.account_name = None
                 if err.code == "login":
                     self.cancel_queue_wait()
+                    self.account.clear()
                     self.cache.clear()
                     self.queue.clear()
                     self.guest_at = time.monotonic()
                     self.report("needs sign-in")
+                elif err.code == "unmatched":
+                    # GO! did show loans, so somebody is signed in.
+                    await self.remember_login(profile, revision)
+                    self.report("unmatched")
                 else:
-                    self.report("unmatched" if err.code == "unmatched" else "unavailable")
+                    self.report("unavailable")
                 raise
             except (BrowserError, TimeoutError, ValueError):
-                if revision == self.library_revision:
-                    self.account_name = None
                 self.report("unavailable")
                 raise
             finally:
                 await self.close_background(profile)
+
+    async def remember_login(self, page, revision):
+        """Keep the login confirmed on this page across restarts, unless it has ended meanwhile."""
+        login = await loans.login(page)
+        if revision != self.library_revision:
+            raise loans.LoanError("refresh")
+        self.account.save(login)
+        await self.keep_login()
+
+    async def keep_login(self):
+        """Let the login outlive Firefox. The library can also send its cookie again without an end."""
+        async with self.login_lock:
+            if self.account.load():
+                await self.remote.context.add_cookies(await lasting_cookies(self.remote.context))
+
+    async def drop_login(self):
+        """Forget the login. A profile read already under way must not bring it back."""
+        async with self.login_lock:
+            self.clear_library()
+            await self.remote.context.clear_cookies()
 
     async def warm(self):
         try:
@@ -377,7 +400,8 @@ class Shelf:
             self.report("unavailable")
 
     def configuration(self):
-        return dict(speakers=self.profile.display(ORIGIN), source=self.profile.source)
+        return dict(speakers=self.profile.display(ORIGIN), source=self.profile.source, profile=self.profile.id,
+                    profiles=[dict(id=p.id, name=p.name) for p in PROFILES])
 
     async def books(self, request):
         if request.query.get("points") == "1":
@@ -1107,15 +1131,14 @@ class Shelf:
     def taken_over(self, player):
         # A takeover can idle the speaker before the new source connects.
         # Keep the interrupted profile's queue throughout the other start.
-        peer = self.peer
-        return bool(peer) and player == (
-            peer.prepared.output if peer.prepared else (peer.pending or peer.link).player)
+        return any(player == (peer.prepared.output if peer.prepared else (peer.pending or peer.link).player)
+                   for peer in self.peers())
 
     def capture_speaker(self, message):
         # Capture Pause and Stop immediately, even when an earlier tap
         # is still waiting for the browser to finish loading a book.
         stamp = message["at"]
-        # Decide on arrival. The other profile can stop before the browser lock is free.
+        # Decide on arrival. Another profile can stop before the browser lock is free.
         message["taken"] = message["state"] == "away" and self.taken_over(message["player"])
         if self.prepared:
             self.prepared.observe(message)

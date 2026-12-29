@@ -12,7 +12,7 @@ import sys
 import time
 
 from channel import MAX_PACKET, unpack
-from playback_health import SIGNAL, SECOND_SIGNAL
+from settings import Profile
 
 
 # VB-Audio's VBAN Protocol, revision 13, pp. 6–10. One packet holds 256
@@ -93,9 +93,9 @@ class Pacer:
 
 
 # VBAN frequency code 16 = 44.1 kHz. Frame and channel counts start at zero.
-SECOND = os.environ.get("BIBLO_SECOND") == "1"
-STREAM = b"Biblo2" if SECOND else b"Biblo"
-PORT = 6981 if SECOND else 6980
+PROFILE = Profile(int(os.environ.get("BIBLO_PROFILE", 1)), "", "", [])
+STREAM = b"Biblo" if PROFILE.id == 1 else b"Biblo%d" % PROFILE.id
+PORT = 6979 + PROFILE.id
 HEADERS = {n: struct.pack("<4sBBBB16s", b"VBAN", 16, n // 4 - 1, 1, 1, STREAM)
            for n in (len(HEARTBEAT), len(MP3_BEAT), PCM.size)}
 
@@ -164,7 +164,7 @@ def main():
             with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as capture:
                 try:
                     relay(blocks(capture.stdout), udp, ("127.0.0.1", PORT),
-                          SECOND_SIGNAL if SECOND else SIGNAL, control)
+                          PROFILE.signal, control)
                 except TimeoutError:
                     pass
                 finally:

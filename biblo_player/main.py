@@ -1,9 +1,11 @@
 """HA ingress for the Biblo shelves and headless players. Start via run.sh."""
 
 import asyncio
+from contextlib import AsyncExitStack, suppress
 import logging
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import time
@@ -11,13 +13,14 @@ import time
 from aiohttp import web
 from playwright.async_api import async_playwright, Error as BrowserError
 
+from account import Account
 from channel import Channel, PACING
-from playback_health import report, SECOND_SIGNAL
+from playback_health import report
 import catalogue
 import local_login
 import onboarding
 from signin import SignIn
-from settings import NATIVE, PROFILES, TARGETS, USERS
+from settings import HOMES, NATIVE, PROFILES, TARGETS, USERS
 import shelf
 from policy import HEIGHT, WIDTH, HOME, allowed, authorized
 
@@ -29,6 +32,13 @@ HEADERS = {
     "Content-Security-Policy": "default-src 'self'; frame-ancestors 'self'; "
                                "img-src 'self' https://fbiinfo-present.dbc.dk; base-uri 'none'; form-action 'none'; object-src 'none'",
 }
+PAGES = ("", "shelf.js", "shelf.css", "speakers.js", "volume.js", "queue.js", "rooms.js")
+# Each running profile takes about 400 MB and a fifth of a core. Keep the
+# two used last ready, and start any other when somebody opens it.
+READY = 2
+UNUSED = 300
+RETRY = 30
+RUNTIME = Path("/tmp/biblo")
 
 
 async def guard(route, request):
@@ -39,13 +49,26 @@ async def guard(route, request):
         await route.abort()
 
 
+@web.middleware
+async def ingress(request, handler):
+    user = request.headers.get("X-Remote-User-Name")
+    if not authorized(request.remote, user, USERS):
+        raise web.HTTPForbidden()
+    try:
+        response = await handler(request)
+    except BrowserError:
+        response = web.json_response({"ok": False}, status=503)
+    response.headers.update(HEADERS)
+    return response
+
+
 class Remote:
-    def __init__(self, context, send, profile=PROFILES[0]):
-        self.profile = profile
+    def __init__(self, context, send, profile=None):
+        self.profile = profile or PROFILES[0]
         self.context = context
-        self.shelf = shelf.Shelf(self, send, profile=profile)
+        self.shelf = shelf.Shelf(self, send, profile=self.profile)
         self.lock = asyncio.Lock()
-        self.signin = SignIn(self, profile.home / "manual-login")
+        self.signin = SignIn(self)
 
     @property
     def tabs(self):
@@ -70,25 +93,8 @@ class Remote:
         except BrowserError:
             print("Library unavailable at startup. Refresh the shelf to retry.")
 
-    @web.middleware
-    async def ingress(self, request, handler):
-        user = request.headers.get("X-Remote-User-Name")
-        if not authorized(request.remote, user, USERS):
-            raise web.HTTPForbidden()
-        try:
-            response = await handler(request)
-        except BrowserError:
-            response = web.json_response({"ok": False}, status=503)
-        response.headers.update(HEADERS)
-        return response
-
-    async def static(self, request):
-        # Only the explicit static routes registered below reach this handler.
-        route = request.path.removeprefix(self.profile.prefix)
-        return web.FileResponse(HERE / (route[1:] or "index.html"))
-
     async def status(self, request):
-        data = report(SECOND_SIGNAL) if self.profile.second else report()
+        data = report(self.profile.signal)
         now = time.time()
         active = now - (data.get("last_signal_at") or 0) < 3
         ready = now - data.get("updated_at", 0) < 4 and bool(self.tabs)
@@ -139,12 +145,6 @@ class Remote:
                 and headers.get("Origin") == f"{scheme}://{host}"
                 and headers.get("Sec-Fetch-Site", "same-origin") == "same-origin")
 
-    async def account(self, request):
-        # Only the open account dialog needs this name. Never include it in
-        # shared room listings, regular status updates or the local login helper.
-        async with self.shelf.refresh_lock:
-            return web.json_response({"name": self.shelf.account_name})
-
     async def login(self, request):
         if not self.same_origin(request):
             raise web.HTTPForbidden()
@@ -170,27 +170,6 @@ class Remote:
         matched = any(data == dict(player=p, cast=NATIVE[p], ma_id=ma, cast_uuid=uid)
                       for p, (ma, uid) in TARGETS.items() if p in self.profile.players)
         return web.json_response({"matched": matched})
-
-    def pause_local_login(self):
-        try:
-            if not self.signin.manual.exists():
-                self.signin.manual.touch()
-        except OSError:
-            raise web.HTTPServiceUnavailable() from None
-
-    def routes(self, app):
-        # Bind each URL to one immutable account. Selecting a room on one
-        # phone cannot retarget another client's outstanding requests.
-        prefix = self.profile.prefix
-        for route in ["/", "/shelf.js", "/shelf.css",
-                      "/speakers.js", "/volume.js", "/queue.js", "/rooms.js"]:
-            app.router.add_get(prefix + route, self.static)
-        for route, handler in (("/status", self.status), ("/books", self.shelf.books), ("/account", self.account)):
-            app.router.add_get(prefix + route, handler)
-        for route, handler in (("/login", self.login), ("/speaker", self.speaker),
-                               ("/search", self.shelf.search), ("/queue", self.shelf.edit_queue),
-                               ("/play", self.shelf.play)):
-            app.router.add_post(prefix + route, handler)
 
     async def room(self):
         s = self.shelf
@@ -218,40 +197,53 @@ class Remote:
                     playout=s.rescue.display()[0] if bound else None)
 
 
-def application(remotes):
+def application(players):
+    """Bind every URL to one profile. Choosing another on a phone cannot retarget its outstanding requests."""
+    by_id = {str(player.profile.id): player for player in players}
+
+    async def home(request):
+        return web.Response(status=302, headers={"Location": f"{players[0].profile.id}/"})
+
+    async def page(request):
+        if request.match_info["id"] not in by_id:
+            # A phone can still show a profile that has been removed.
+            return web.Response(status=302, headers={"Location": "../"})
+        # Only the names registered below reach this handler.
+        return web.FileResponse(HERE / (request.path.rsplit("/", 1)[1] or "index.html"))
+
+    def control(handler):
+        async def handle(request):
+            player = by_id.get(request.match_info["id"])
+            if not player:
+                return web.json_response({"error": "retired"}, status=410)
+            return await handler(await player.open())(request)
+        return handle
+
     async def rooms(request):
-        return web.json_response({"rooms": await asyncio.gather(*(r.room() for r in remotes))})
+        return web.json_response({"rooms": await asyncio.gather(*(p.remote.room() for p in players if p.remote))})
 
     async def idle(request):
-        return web.json_response({"idle": await all_idle(remotes)})
+        return web.json_response({"idle": all(await asyncio.gather(*(p.idle() for p in players)))})
 
-    app = web.Application(middlewares=[remotes[0].ingress], client_max_size=2048)
+    async def accounts(request):
+        return web.json_response({"accounts": [dict(id=p.profile.id, name=p.profile.name, **p.login()) for p in players]})
+
+    app = web.Application(middlewares=[ingress], client_max_size=2048)
     app.cleanup_ctx.append(catalogue.lifecycle)
-    for remote in remotes:
-        remote.routes(app)
-    if len(remotes) == 1:
-        # A phone can still be on the retired shelf after a restart. Only
-        # redirect its page, never forward its commands to the first user.
-        async def home(request):
-            return web.Response(status=302, headers={"Location": "../"})
-
-        async def retired(request):
-            return web.json_response({"error": "retired"}, status=410)
-
-        app.router.add_get("/second/", home)
-        app.router.add_get("/second/status", retired)
-    else:
-        first, second = (remote.shelf for remote in remotes)
-        first.peer, second.peer = second, first
+    app.router.add_get("/", home)
+    for name in PAGES:
+        app.router.add_get("/{id}/" + name, page)
+    for method, name, handler in (
+            ("GET", "status", lambda r: r.status), ("GET", "books", lambda r: r.shelf.books),
+            ("POST", "login", lambda r: r.login), ("POST", "speaker", lambda r: r.speaker),
+            ("POST", "search", lambda r: r.shelf.search), ("POST", "queue", lambda r: r.shelf.edit_queue),
+            ("POST", "play", lambda r: r.shelf.play)):
+        app.router.add_route(method, "/{id}/" + name, control(handler))
     app.router.add_get("/rooms", rooms)
     app.router.add_get("/idle", idle)
+    app.router.add_get("/accounts", accounts)
     onboarding.register_setup(app, USERS, profiles=True)
     return app
-
-
-async def all_idle(remotes):
-    return (all(await asyncio.gather(*(r.signin.idle() for r in remotes)))
-            and not any(r.signin.active or r.shelf.loading or r.shelf.prepared for r in remotes))
 
 
 async def listen(channel, books, pacing):
@@ -291,30 +283,192 @@ async def listen(channel, books, pacing):
         raise
 
 
-async def watch_player(remote, channel, pacing):
-    monitor = asyncio.create_task(listen(channel, remote.shelf, pacing))
-    warm = asyncio.create_task(remote.shelf.warm())
-    try:
-        while True:
-            if monitor.done():
-                raise RuntimeError("Speaker monitor stopped")
-            if not remote.tabs:
-                remote.shelf.forget()
-                await remote.open()
-            await remote.shelf.check_timer()
-            book = remote.shelf.rescue
-            starting = book.tracking() and time.monotonic() - book.playout.started < 3
-            await asyncio.sleep(.3 if starting else 1)
-    finally:
-        remote.shelf.intervene()
-        monitor.cancel()
-        warm.cancel()
-        await asyncio.gather(monitor, warm, return_exceptions=True)
+async def end(process):
+    if process.returncode is None:
+        process.terminate()
+    await process.wait()
+
+
+async def finish(remote):
+    """Save the place in the book and the login before Firefox closes."""
+    with suppress(BrowserError, TimeoutError):
+        async with asyncio.timeout(5):
+            await remote.shelf.checkpoint()
+            await remote.shelf.keep_login()
+    # The Supervisor allows 20 s to stop every profile. A Firefox that hangs
+    # must not hold up the app.
+    with suppress(BrowserError, TimeoutError):
+        async with asyncio.timeout(8):
+            await remote.context.close()
+
+
+class Player:
+    """One profile's Firefox, private audio and speaker monitor. Started when somebody opens the profile."""
+
+    def __init__(self, profile, pw=None, monitor=None):
+        self.profile, self.pw, self.monitor = profile, pw, monitor
+        self.peers = lambda: ()
+        self.door = asyncio.Lock()
+        self.remote = self.resources = self.watching = None
+        self.processes, self.closed = [], False
+        self.used, self.failed = 0, float("-inf")
+
+    def login(self):
+        """The name is only for the list of profiles, never for shared room listings or status updates."""
+        login = Account(self.profile.home).load()
+        return dict(signedIn=bool(login), account=login and login["name"])
+
+    async def open(self):
+        self.used = time.monotonic()
+        async with self.door:
+            if not self.remote:
+                if time.monotonic() - self.failed < RETRY:
+                    raise BrowserError("Player unavailable")
+                try:
+                    await self.start()
+                except Exception as error:
+                    self.failed = time.monotonic()
+                    print(f"GO! profile could not start ({type(error).__name__}).")
+                    raise BrowserError("Player unavailable") from None
+            return self.remote
+
+    async def close(self):
+        async with self.door:
+            if self.remote:
+                self.remote = None
+                await self.resources.aclose()
+
+    async def idle(self, **kwargs):
+        remote = self.remote
+        return not self.door.locked() and (
+            not remote or await remote.signin.idle(**kwargs) and not remote.signin.active)
+
+    def unused(self):
+        return time.monotonic() - self.used > UNUSED
+
+    def broken(self):
+        return self.closed or self.watching.done() or any(p.returncode is not None for p in self.processes)
+
+    async def start(self):
+        # Separate servers prevent even a browser using the default sink
+        # from mixing two rooms. Never inherit another profile's guard pipe.
+        profile = self.profile
+        runtime = RUNTIME / str(profile.id)
+        for folder in (runtime, profile.home):
+            folder.mkdir(mode=0o700, exist_ok=True)
+        audio = runtime / "audio"
+        audio.unlink(missing_ok=True)
+        env = dict(os.environ, HOME=str(profile.home), PULSE_SERVER="unix:" + str(audio),
+                   XDG_RUNTIME_DIR=str(runtime), BIBLO_PROFILE=str(profile.id))
+        self.processes, self.closed = [], False
+
+        async with AsyncExitStack() as stack:
+            async def start(*args, stdin=asyncio.subprocess.DEVNULL):
+                process = await asyncio.create_subprocess_exec(*args, stdin=stdin, env=env,
+                                                               stdout=asyncio.subprocess.DEVNULL)
+                stack.push_async_callback(end, process)
+                self.processes.append(process)
+
+            guard = Channel(await self.monitor(profile.id))
+            stack.callback(guard.socket.close)
+            await start("pulseaudio", "-n", "--daemonize=no", "--exit-idle-time=-1", "--disable-shm=yes",
+                        f"--load=module-native-protocol-unix socket={audio} auth-anonymous=1",
+                        "--load=module-null-sink sink_name=biblo rate=44100 channels=2 format=s16le")
+            for _ in range(100):
+                if audio.is_socket():
+                    break
+                await asyncio.sleep(.1)
+            else:
+                raise RuntimeError("Private audio missing")
+            writer, reader = socket.socketpair(type=socket.SOCK_DGRAM)
+            pacing = Channel(writer.detach(), hints=True)
+            stack.callback(pacing.socket.close)
+            with reader:
+                await start("python3", "-B", "/app/sender.py", stdin=reader)
+            context = await self.pw.firefox.launch_persistent_context(
+                str(profile.home / "profile"), env=env, headless=True, locale="da-DK",
+                viewport={"width": WIDTH, "height": HEIGHT}, accept_downloads=False,
+                service_workers="block", firefox_user_prefs={
+                    "signon.rememberSignons": False, "browser.formfill.enable": False,
+                    "browser.cache.disk.enable": False, "browser.sessionstore.resume_from_crash": False,
+                    "media.peerconnection.enabled": False, "media.autoplay.default": 0,
+                    "browser.tabs.warnOnClose": False,
+                })
+            context.on("close", self.lost)
+            remote = Remote(context, guard.send, profile)
+            stack.push_async_callback(finish, remote)
+            remote.shelf.peers = self.peers
+            await remote.open()
+            self.watching = asyncio.create_task(self.watch(remote, guard, pacing))
+            stack.push_async_callback(self.unwatch)
+            self.remote, self.resources = remote, stack.pop_all()
+
+    def lost(self, *_):
+        self.closed = True
+
+    async def unwatch(self):
+        self.watching.cancel()
+        await asyncio.gather(self.watching, return_exceptions=True)
+
+    async def watch(self, remote, channel, pacing):
+        monitor = asyncio.create_task(listen(channel, remote.shelf, pacing))
+        warm = asyncio.create_task(remote.shelf.warm())
+        try:
+            while True:
+                if monitor.done():
+                    raise RuntimeError("Speaker monitor stopped")
+                if not remote.tabs:
+                    remote.shelf.forget()
+                    await remote.open()
+                await remote.shelf.check_timer()
+                if remote.shelf.link.player:
+                    self.used = time.monotonic()
+                book = remote.shelf.rescue
+                starting = book.tracking() and time.monotonic() - book.playout.started < 3
+                await asyncio.sleep(.3 if starting else 1)
+        finally:
+            remote.shelf.intervene()
+            monitor.cancel()
+            warm.cancel()
+            await asyncio.gather(monitor, warm, return_exceptions=True)
+
+
+async def tend(players):
+    """Close a player that has failed, and those nobody uses beyond the two used last.
+
+    Only the place in a book survives that, so never close one with a queue or a timer.
+    """
+    running = sorted((p for p in players if p.remote), key=lambda p: p.used, reverse=True)
+    for place, player in enumerate(running):
+        if player.broken():
+            print("GO! player stopped unexpectedly. It starts again on the next visit.")
+            player.failed = time.monotonic()
+            await player.close()
+        elif place >= READY and player.unused():
+            with suppress(BrowserError, TimeoutError):
+                async with asyncio.timeout(3):
+                    idle = await player.idle(paused=True)
+                # Somebody may have opened it during that check.
+                if idle and player.unused():
+                    await player.close()
+
+
+def arrange(homes, numbers):
+    """One folder per profile. A removed profile must not leave its login or bookmarks to the next one."""
+    # Until version 2 the first profile lived in the top folder, and the other one in "second".
+    first = ("profile", "bookmarks.sqlite3-journal", "bookmarks.sqlite3", "login-incomplete")
+    for number, old, new in ((2, "second", "2"), *((1, name, "1/" + name) for name in first)):
+        if number in numbers and (homes / old).exists() and not (homes / new).exists():
+            (homes / new).parent.mkdir(mode=0o700, exist_ok=True)
+            (homes / old).rename(homes / new)
+    for folder in homes.iterdir():
+        if folder.name.isdecimal() and int(folder.name) not in numbers:
+            shutil.rmtree(folder)
 
 
 async def run():
-    channels = [Channel(int(os.environ.pop("SECOND_GUARD_FD" if p.second else "GUARD_FD")))
-                for p in PROFILES]
+    control = socket.socket(fileno=int(os.environ.pop("CONTROL_FD")))
+    control.set_inheritable(False)
     login_fd = os.environ.pop("LOGIN_FD", None)
     login_socket = socket.socket(fileno=int(login_fd)) if login_fd is not None else None
     if login_socket:
@@ -323,86 +477,48 @@ async def run():
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
-    children, pacers, remotes, tasks = [], [], [], []
+    asking = asyncio.Lock()
 
-    async def launch(pw, profile):
-        # Separate servers prevent even a browser using the default sink
-        # from mixing two rooms. Never inherit either account's guard pipe.
-        runtime = Path("/tmp/biblo/second" if profile.second else "/tmp/biblo")
-        runtime.mkdir(mode=0o700, exist_ok=True)
-        profile.home.mkdir(mode=0o700, exist_ok=True)
-        audio = runtime / "audio"
-        env = dict(os.environ, HOME=str(profile.home), PULSE_SERVER="unix:" + str(audio),
-                   XDG_RUNTIME_DIR=str(runtime), BIBLO_SECOND="1" if profile.second else "0")
+    def ask(number):
+        control.sendall(bytes([number]))
+        return socket.recv_fds(control, 1, 1)[1]
 
-        async def start(*args, stdin=asyncio.subprocess.DEVNULL):
-            children.append(await asyncio.create_subprocess_exec(*args, stdin=stdin, env=env,
-                                                                  stdout=asyncio.subprocess.DEVNULL))
+    async def monitor(number):
+        # Only PID 1 can give a speaker monitor access to HA. The player
+        # gets one end of a new private pipe to it.
+        async with asking:
+            fds = await asyncio.to_thread(ask, number)
+        if not fds:
+            raise RuntimeError("Speaker monitor missing")
+        return fds[0]
 
-        await start("pulseaudio", "-n", "--daemonize=no", "--exit-idle-time=-1", "--disable-shm=yes",
-                    f"--load=module-native-protocol-unix socket={audio} auth-anonymous=1",
-                    "--load=module-null-sink sink_name=biblo rate=44100 channels=2 format=s16le")
-        for _ in range(100):
-            if audio.is_socket():
-                break
-            await asyncio.sleep(.1)
-        else:
-            raise RuntimeError("Private audio missing")
-        writer, reader = socket.socketpair(type=socket.SOCK_DGRAM)
-        pacers.append(Channel(writer.detach(), hints=True))
-        with reader:
-            await start("python3", "-B", "/app/sender.py", stdin=reader)
-        context = await pw.firefox.launch_persistent_context(
-            str(profile.home / "profile"), env=env, headless=True, locale="da-DK",
-            viewport={"width": WIDTH, "height": HEIGHT}, accept_downloads=False,
-            service_workers="block", firefox_user_prefs={
-                "signon.rememberSignons": False, "browser.formfill.enable": False,
-                "browser.cache.disk.enable": False, "browser.sessionstore.resume_from_crash": False,
-                "media.peerconnection.enabled": False, "media.autoplay.default": 0,
-                "browser.tabs.warnOnClose": False,
-            })
-        context.on("close", lambda *_: stop.set())
-        remotes.append(Remote(context, channels[len(remotes)].send, profile))
-
-    try:
-        async with async_playwright() as pw:
-            for profile in PROFILES:
-                await launch(pw, profile)
-            await asyncio.gather(*(r.open() for r in remotes))
-            runner = web.AppRunner(application(remotes), access_log=None)
+    arrange(HOMES, {profile.id for profile in PROFILES})
+    async with async_playwright() as pw:
+        players = [Player(profile, pw, monitor) for profile in PROFILES]
+        for player in players:
+            player.peers = lambda own=player: [p.remote.shelf for p in players if p.remote and p is not own]
+        runner = web.AppRunner(application(players), access_log=None, shutdown_timeout=3)
+        local = None
+        try:
+            await asyncio.gather(*(player.open() for player in players[:READY]), return_exceptions=True)
+            if not any(player.remote for player in players):
+                raise RuntimeError("No player")
             await runner.setup()
             await web.TCPSite(runner, "172.30.32.1", 8973).start()
-            local = None
             if login_socket:
-                # The opt-in Mac helper only signs in the original account.
-                local = await asyncio.start_unix_server(
-                    lambda r, w: local_login.serve(remotes[0].signin, r, w,
-                                                   others=[other.signin for other in remotes[1:]]),
-                    sock=login_socket, limit=4096, cleanup_socket=False)
+                local = await asyncio.start_unix_server(lambda r, w: local_login.serve(players, r, w),
+                                                        sock=login_socket, limit=4096, cleanup_socket=False)
             print("Biblo GO! ready via Supervisor ingress.")
-            tasks = [asyncio.create_task(watch_player(*args)) for args in zip(remotes, channels, pacers)]
-            try:
-                while not stop.is_set():
-                    if any(task.done() for task in tasks) or any(p.returncode is not None for p in children):
-                        raise RuntimeError("A helper stopped")
-                    await asyncio.sleep(.3)
-            finally:
-                if local:
-                    local.close()
-                    local.close_clients()
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                await runner.cleanup()
-                await asyncio.gather(*(r.shelf.checkpoint() for r in remotes), return_exceptions=True)
-                await asyncio.gather(*(r.context.close() for r in remotes), return_exceptions=True)
-    finally:
-        for pipe in channels + pacers:
-            pipe.socket.close()
-        for process in reversed(children):
-            if process.returncode is None:
-                process.terminate()
-            await process.wait()
+            while not stop.is_set():
+                await tend(players)
+                await asyncio.sleep(.3)
+        finally:
+            if local:
+                local.close()
+                local.close_clients()
+            await runner.cleanup()
+            await asyncio.gather(*(player.close() for player in players), return_exceptions=True)
+            control.close()
 
 
 if __name__ == "__main__":

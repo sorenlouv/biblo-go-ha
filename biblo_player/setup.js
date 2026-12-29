@@ -4,12 +4,8 @@
 // The setup server receives neither credentials nor the MA ingress address.
 const $ = id => document.getElementById(id);
 const form = document.querySelector("form");
-const primaryName = "Biblo GO!";
 const provider = "vban_receiver";
-const firstReceiver = {
-  bind_ip:"127.0.0.1", bind_port:6980, sender_host:"127.0.0.1",
-  vban_stream_name:"Biblo", audio_format:"S16LE", sample_rate:44100, audio_channels:2
-};
+const mostProfiles = 10;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 class SetupError extends Error {}
 function check(ok, text) {
@@ -135,9 +131,13 @@ async function createSource(call, receiver) {
   return instance_id;
 }
 
-async function ensureSource(call, second = false) {
-  const name = second ? "Biblo GO! 2" : primaryName;
-  const receiver = second ? {...firstReceiver, bind_port:6981, vban_stream_name:"Biblo2"} : firstReceiver;
+// Every profile has its own receiver, port and stream. The app's sender uses the same numbers.
+async function ensureSource(call, id) {
+  const name = id === 1 ? "Biblo GO!" : "Biblo GO! " + id;
+  const receiver = {
+    bind_ip:"127.0.0.1", bind_port:6979 + id, sender_host:"127.0.0.1",
+    vban_stream_name:id === 1 ? "Biblo" : "Biblo" + id, audio_format:"S16LE", sample_rate:44100, audio_channels:2
+  };
   const list = await call("config/providers", {provider_domain:provider, include_unavailable:true});
   const named = list.filter(item => item.name === name);
   check(named.length <= 1, "Flere VBAN-modtagere hedder " + name + " i Music Assistant.");
@@ -241,10 +241,69 @@ function render(pairs, previous) {
   }
 }
 
+const pending = id => "vban_receiver--Pending" + id + "://audio_source/main";
+
+// A new profile never gets the number of one that is being removed. The app
+// deletes the login and bookmarks of removed profiles when it starts, so one
+// that is still running counts too.
+function editProfiles(initial, running) {
+  const list = $("names"), taken = new Set([...running, ...initial.map(({id}) => id)]);
+  const rows = () => [...list.children].map(row => ({id:Number(row.dataset.id), name:row.firstChild.value.trim()}));
+  const free = () => Array.from({length:mostProfiles}, (_, n) => n + 1).find(id => !taken.has(id));
+  function refresh() {
+    const current = rows();
+    for (const row of list.children) row.lastChild.hidden = current.length === 1;
+    $("add").hidden = !free();
+    const removed = initial.filter(({id}) => !current.some(row => row.id === id)).map(({name}) => name);
+    $("removed").textContent = removed.length ?
+      "Når du gemmer, slettes login og bogmærker for " + removed.join(", ") + "." : "";
+  }
+  function add({id, name}) {
+    const row = document.createElement("div"), input = document.createElement("input");
+    const remove = document.createElement("button");
+    row.dataset.id = id;
+    input.required = true;
+    input.maxLength = 24;
+    input.autocomplete = "off";
+    input.placeholder = "Fornavn eller kaldenavn";
+    input.setAttribute("aria-label", "Profilens navn");
+    input.value = name;
+    remove.type = "button";
+    remove.textContent = "Fjern";
+    remove.setAttribute("aria-label", "Fjern " + (name || "ny profil"));
+    remove.onclick = () => {
+      const next = row.nextSibling || row.previousSibling;
+      row.remove();
+      if (!initial.some(profile => profile.id === id)) taken.delete(id);
+      refresh();
+      next.firstChild.focus();
+    };
+    row.append(input, remove);
+    list.append(row);
+    return input;
+  }
+  initial.forEach(add);
+  $("add").onclick = () => {
+    const id = free();
+    taken.add(id);
+    add({id, name:""}).focus();
+    refresh();
+  };
+  refresh();
+  return rows;
+}
+
 async function validateOptions(options, message) {
   const valid = await fetch("validate", {method:"POST",
     headers:{"Content-Type":"application/json"}, body:JSON.stringify(options)});
   check(valid.ok && (await valid.json()).valid, message);
+}
+
+// One profile named after the user. Version 1 kept up to two names in their own settings.
+// Supervisor still returns those here, although they are gone from the schema.
+function firstProfiles({first_name, second_name}, user) {
+  const own = user.replace(/\s+/g, " ").trim().slice(0, 24).trim();
+  return [{id:1, name:first_name || own}, ...second_name ? [{id:2, name:second_name}] : []];
 }
 
 async function setup() {
@@ -292,7 +351,6 @@ async function setup() {
       await unchanged();
       await checkIdle();
       const options = await prepare();
-      delete options.second_player;
       await unchanged();
       await checkIdle();
       await supervisor("options", {options});
@@ -303,19 +361,14 @@ async function setup() {
       // The restarted player may still be starting Firefox.
       for (let attempt = 0; attempt < 45; attempt++) {
         await sleep(2000);
-        const ready = await fetch(user.profiles ? "rooms" : "status", {cache:"no-store"}).catch(() => null);
-        if (ready?.ok && ready.headers.get("content-type")?.includes("application/json")) {
-          if (user.profiles) {
-            const {rooms} = await ready.json();
-            if (rooms?.length !== (options.second_source ? 2 : 1) ||
-                rooms[0].source !== options.source) continue;
-            if (options.second_source && (rooms[1].source !== options.second_source ||
-                rooms[0].speakers.listeners?.[0] !== options.first_name ||
-                rooms[1].speakers.listeners?.[1] !== options.second_name)) continue;
-            location.replace(options.second_source && !initial.second_source ? "second/#konto" : "./");
-          } else location.reload();
-          return;
-        }
+        const ready = await fetch("accounts", {cache:"no-store"}).catch(() => null);
+        if (!ready?.ok || !ready.headers.get("content-type")?.includes("application/json")) continue;
+        const names = list => JSON.stringify(list?.map(({id, name}) => [id, name]));
+        if (names((await ready.json()).accounts) !== names(options.profiles)) continue;
+        // Sign a new profile in next. Its shelf offers that.
+        const added = user.profiles && options.profiles.find(({id}) => !initial.profiles.some(old => old.id === id));
+        location.replace(added ? added.id + "/" : "./");
+        return;
       }
       status("Åbn Biblo GO! igen, når appen er startet.");
     } catch (error) {
@@ -326,17 +379,11 @@ async function setup() {
   }
 
   if (user.profiles) {
-    check(!initial.setup && previous.length, "Vælg først en højttaler i appens opsætning.");
+    check(!initial.setup && previous.length && initial.profiles?.length, "Vælg først en højttaler i appens opsætning.");
     $("profiles").hidden = false;
     $("installation").disabled = $("installation").hidden = true;
-    $("heading").textContent = "Bibliotekskonti";
-    $("first").value = initial.first_name || "";
-    $("second").value = initial.second_name || "";
-    $("one").parentElement.hidden = !initial.second_source;
-    $("one").onchange = () => {
-      $("names").disabled = $("one").checked;
-      $("retained").hidden = !$("one").checked;
-    };
+    $("heading").textContent = "Profiler";
+    const rows = editProfiles(initial.profiles, user.profiles);
     $("back").hidden = false;
     status("");
     form.hidden = false;
@@ -344,23 +391,20 @@ async function setup() {
       event.preventDefault();
       if (!form.reportValidity()) return;
       apply(async () => {
-        const options = {...initial};
-        if ($("one").checked) {
-          Object.assign(options, {first_name:"", second_name:"", second_source:""});
-        } else {
-          Object.assign(options, {first_name:$("first").value.trim(), second_name:$("second").value.trim(),
-            second_source:"vban_receiver--Pending://audio_source/main"});
-        }
-        await validateOptions(options, "Vælg to forskellige navne.");
-        if (options.second_source) {
+        const profiles = rows().map(row => ({...row,
+          source:initial.profiles.find(({id}) => id === row.id)?.source || pending(row.id)}));
+        const options = {...initial, profiles};
+        const missing = profiles.filter(({id, source}) => source === pending(id));
+        await validateOptions(options, "Profilerne skal have forskellige navne.");
+        if (missing.length) {
           const session = await musicAssistant(hass);
           try {
             const pairs = await discover(hass, session.call, previous);
             check(previous.every(old => pairs.some(p => p.player === old.player && p.cast === old.cast &&
               p.ma_id === old.ma_id && p.cast_uuid === old.cast_uuid)),
               "Højttalerne er ændret. Tjek først appens opsætning.");
-            status("Klargør lydkilden til den anden konto…");
-            options.second_source = await ensureSource(session.call, true);
+            status("Klargør lydkilden i Music Assistant…");
+            for (const profile of missing) profile.source = await ensureSource(session.call, profile.id);
             await validateOptions(options, "Tjek lydkilderne i Music Assistant.");
           } finally { session.close(); }
         }
@@ -377,7 +421,7 @@ async function setup() {
     await streamOrigin(ma.call);
   } finally {
     ma?.close();
-    if (initial.setup && initial.users?.length && previous.length && initial.source && initial.ma_origin && initial.go_host) {
+    if (initial.setup && initial.users?.length && previous.length && initial.profiles?.length && initial.ma_origin && initial.go_host) {
       $("cancel").hidden = false;
       $("cancel").onclick = () => apply(() => ({...initial, setup:false}));
     }
@@ -407,17 +451,13 @@ async function setup() {
         };
         await checkSpeakers();
         const ma_origin = await streamOrigin(call);
-        const options = {users, go_host, speakers, ma_origin, setup:false};
-        if (initial.second_name) {
-          Object.assign(options, {first_name:initial.first_name, second_name:initial.second_name,
-            second_source:"vban_receiver--Pending2://audio_source/main"});
-        }
+        const profiles = (initial.profiles?.length ? initial.profiles : firstProfiles(initial, hass.user.name || user.username))
+          .map(({id, name}) => ({id, name, source:pending(id)}));
+        const options = {users, go_host, speakers, ma_origin, profiles, setup:false};
         // Check the complete configuration before creating anything.
-        const candidate = {...options, source:"vban_receiver--Pending://audio_source/main"};
-        await validateOptions(candidate, "Kontrollér GO!-adressen og højttalerne.");
+        await validateOptions(options, "Kontrollér GO!-adressen og højttalerne.");
         status("Klargør lydkilden i Music Assistant…");
-        options.source = await ensureSource(call);
-        if (options.second_source) options.second_source = await ensureSource(call, true);
+        for (const profile of profiles) profile.source = await ensureSource(call, profile.id);
         await validateOptions(options, "Kontrollér lydkilderne i Music Assistant.");
         await checkSpeakers();
         return options;

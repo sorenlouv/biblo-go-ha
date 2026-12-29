@@ -11,7 +11,7 @@ import time
 
 import aiohttp
 
-from settings import FAST, PEER_SOURCE, PLAYERS, SOURCE, TIMERS
+from settings import FAST, PEER_SOURCES, PLAYERS, SOURCE, TIMERS
 
 ENDPOINT = "ws://supervisor/core/websocket"
 SNAPSHOT_TIMEOUT = 3
@@ -138,11 +138,11 @@ class Link:
             return
         data = call.get("service_data") or {}
         targets = _targets(data)
-        # A start on the other input is independent only on a different output.
+        # A start on another input is independent only on a different output.
         # A takeover must cancel recovery before the speaker changes state.
-        if (PEER_SOURCE and call["domain"] == "media_player" and call["service"] == "play_media"
+        if (call["domain"] == "media_player" and call["service"] == "play_media"
                 and len(targets) == 1 and targets.issubset(PLAYERS)
-                and data.get("media_content_id") == PEER_SOURCE and not data.get("announce")
+                and data.get("media_content_id") in PEER_SOURCES and not data.get("announce")
                 and not data.get("enqueue") and data.get("media_content_type") == "music"
                 and not self.sink.monitoring(next(iter(targets)))):
             return

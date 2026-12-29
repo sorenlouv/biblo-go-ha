@@ -1,6 +1,8 @@
 """Offline DOM checks. Run with the app dependencies and Playwright's Firefox installed."""
+from datetime import datetime, timezone
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -9,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "biblo_player"))
 from playwright.async_api import async_playwright
 
 from catalogue import work_url
-from loans import LoanError, get_loans, open_loan, profile_name
+from loans import LoanError, get_loans, login, open_loan
 from policy import HOME, PROFILE_URL
 
 WORK = "work-of:870970-basis:100001"
@@ -54,26 +56,34 @@ class LoanDOM(unittest.IsolatedAsyncioTestCase):
 
         await self.page.route("**/*", fixture)
 
-    async def test_only_the_visible_profile_name_is_returned(self):
-        heading = '<h1>Min side</h1>'
-        name = '<p class="text-typo-heading-2 lg:max-w-prose">Anne-Lise d’Øster</p>'
-        support = '<p class="text-typo-subtitle-sm">Support ID: 12345</p>'
-        self.html = heading + name + support
-        await self.page.goto(HOME)
-        self.assertIsNone(await profile_name(self.page))
+    async def test_only_the_name_and_end_of_the_login_are_returned(self):
+        end = int(time.time()) + 86400
+        stamp = datetime.fromtimestamp(end, timezone.utc).isoformat().replace("+00:00", ".000Z")
+        session = dict(isLoggedIn=True, type="adgangsplatformen", expires=stamp,
+                       user=dict(name=" Anne-Lise  d’Øster ", id="private"), access_token="secret")
+
+        async def answer(route):
+            await route.fulfill(status=status, content_type="application/json", body=json.dumps(session))
+
+        status = 200
+        await self.page.route(HOME + "auth/session", answer)
         await self.page.goto(PROFILE_URL)
-        self.assertEqual(await profile_name(self.page), "Anne-Lise d’Øster")
-        await self.page.set_content(f'<div hidden>{heading}{name}</div>{self.html}')
-        self.assertEqual(await profile_name(self.page), "Anne-Lise d’Øster")
-        for html in (heading + support, self.html * 2, heading + name.replace("Anne-Lise d’Øster", ""),
-                     heading + name.replace("Anne-Lise d’Øster", "010101-1234"),
-                     heading + name.replace("Anne-Lise d’Øster", "12345678901234"),
-                     heading + name.replace("Anne-Lise d’Øster", "mail@example.org"),
-                     heading + name.replace("Anne-Lise d’Øster", "Support ID: abc"),
-                     heading + name.replace("Anne-Lise d’Øster", "<i>Other</i>")):
-            with self.subTest(html=html):
-                await self.page.set_content(html)
-                self.assertIsNone(await profile_name(self.page))
+        self.assertEqual(await login(self.page), dict(name="Anne-Lise d’Øster", expires=end))
+        for name in ("", None, 5, "010101-1234", "12345678901234", "mail@example.org", "Support ID: abc", "a" * 101):
+            session["user"]["name"] = name
+            with self.subTest(name=name):
+                self.assertEqual(await login(self.page), dict(name=None, expires=end))
+        for expires, known in ((None, None), ("soon", None), ("2020-01-01T00:00:00.000Z", 1577836800)):
+            session["expires"] = expires
+            with self.subTest(expires=expires):
+                self.assertEqual(await login(self.page), dict(name=None, expires=known))
+        session.update(isLoggedIn=False, expires=stamp)
+        self.assertEqual((await login(self.page))["expires"], 0)
+        # An outage or a changed answer tells nothing about a confirmed login.
+        for session in ([], None, "guest"):
+            self.assertIn(await login(self.page), (None, dict(name=None, expires=None)))
+        await self.page.unroute(HOME + "auth/session", answer)
+        self.assertIsNone(await login(self.page))
 
     async def catalogue_profile(self, delay=0, initial="", *, mismatch=False, missing_pid=False):
         # UserLoans asks for the digital editions in expiry order. FBI returns

@@ -2,7 +2,6 @@
 from collections import deque
 import json
 import math
-from pathlib import Path
 import re
 import sys
 import time
@@ -10,19 +9,15 @@ import time
 from channel import STALL_SECONDS
 from timeline import same_duration
 
-SIGNAL = Path("/dev/shm/signal.json")
 MAX_GAP = 3
 HISTORY_SECONDS = 40
 # Meter publication and Cast updates are asynchronous around a pause.
 CLOCK_SKEW = .25
 
 
-SECOND_SIGNAL = SIGNAL.with_name("second.json")
-
-
-def report(path=None):
+def report(path):
     try:
-        data = json.loads((path or SIGNAL).read_text())
+        data = json.loads(path.read_text())
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}

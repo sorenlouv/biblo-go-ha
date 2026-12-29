@@ -1,7 +1,7 @@
 """Library sign-in and explicit sign-out in the player's Firefox."""
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path
 import secrets
 import time
 from urllib.parse import urlsplit
@@ -9,11 +9,10 @@ from urllib.parse import urlsplit
 from playwright.async_api import ElementHandle, Error as BrowserError, Page
 
 import loans
-from policy import HOME, PROFILE_URL
+from policy import HOME
 from shelf import player_state
 
 PROVIDER = "https://login.bib.dk"
-MANUAL = Path("/data/home/manual-login")
 
 # Run the final check and click in the same turn on the *original* form.
 # A navigation destroys its handle. Never send text to a focused field or
@@ -57,13 +56,12 @@ class Attempt:
 
 
 class SignIn:
-    def __init__(self, remote, manual=MANUAL):
+    def __init__(self, remote, incomplete=None):
         self.remote = remote
         self.shelf = remote.shelf
-        # Keep the existing account-change pause across upgrades. A lost
-        # response after sending a PIN is a stricter, independent stop.
-        self.manual = manual
-        self.incomplete = manual.with_name("login-incomplete")
+        # A lost response after sending a PIN stops the development helper
+        # until somebody has signed in on the shelf.
+        self.incomplete = incomplete or remote.profile.home / "login-incomplete"
         self.lock = asyncio.Lock()
         self.pending = None
         self.generation = 0
@@ -77,7 +75,8 @@ class SignIn:
         # the shelf can manage the shared account while a story is playing.
         return owner.startswith("ingress:") or await self.idle()
 
-    async def idle(self):
+    async def idle(self, *, paused=False):
+        """Nothing is playing or under way. A paused story only counts on request. Its place is saved."""
         shelf = self.shelf
         if len(self.remote.tabs) != 1 or self.remote.lock.locked():
             return False
@@ -85,26 +84,12 @@ class SignIn:
         state = await player_state(page)
         # Stop leaves the paused controls on screen. Merely losing a
         # speaker while paused is not a Stop.
-        stopped = shelf.current and shelf.matches(page) and (shelf.stopped or shelf.completed)
+        stopped = shelf.current and shelf.matches(page) and (shelf.stopped or shelf.completed or paused)
         return (not state["playing"] and (bool(stopped) or not (state["loaded"] or shelf.current))
                 and self.remote.tabs == [page] and page.url.startswith(HOME)
                 and not (self.remote.lock.locked() or shelf.loading or shelf.prepared or shelf.need_pause
                          or shelf.pending or shelf.queue.items or shelf.sleep_until or shelf.rescue.held
                          or shelf.cleanup_pause or shelf.save_error or shelf.link.player))
-
-    def confirmed(self):
-        self.manual.unlink(missing_ok=True)
-        self.incomplete.unlink(missing_ok=True)
-
-    def local_stop(self, owner):
-        if owner not in ("local", "confirmed"):
-            return None
-        if self.incomplete.exists():
-            return "manual"
-        if self.manual.exists():
-            return "account-paused" if owner == "local" else None
-        # An explicit confirmation applies only to the current account pause.
-        return "expired" if owner == "confirmed" else None
 
     async def account(self, *, fresh=False):
         if not fresh and self.shelf.guest_at and time.monotonic() - self.shelf.guest_at < 30:
@@ -116,11 +101,10 @@ class SignIn:
             await self.shelf.library(force=fresh or bool(self.shelf.cache))
         except loans.LoanError as error:
             return "guest" if error.code == "login" else "unknown"
-        # A local profile check may still be closing its tab when someone
-        # signs out. Its old result must not re-enable automatic login.
+        # A profile check may still be closing its tab when someone signs out.
         if revision != self.shelf.library_revision:
             return "unknown"
-        self.confirmed()
+        self.incomplete.unlink(missing_ok=True)
         return "signed-in"
 
     async def dismiss_own_form(self, owner):
@@ -141,8 +125,8 @@ class SignIn:
                     state = await self.account()
                     if state != "guest":
                         return {"state":state}
-                    if stop := self.local_stop(owner):
-                        return {"state":stop}
+                    if owner == "local" and self.incomplete.exists():
+                        return {"state":"manual"}
                     return await self.open_form(owner)
             except (BrowserError, OSError, TimeoutError):
                 return {"state":"unknown"}
@@ -201,12 +185,6 @@ class SignIn:
                         return "expired"
                     # A lost response might mean a rejected PIN or a challenge.
                     # Persist the stop *before* submitting, including across updates.
-                    if stop := self.local_stop(owner):
-                        return stop
-                    # Older releases understand only the manual stop. Also
-                    # suppress automatic retries after a failed shelf login.
-                    if not self.manual.exists():
-                        self.manual.touch(exist_ok=False)
                     self.incomplete.touch(exist_ok=owner.startswith("ingress:"))
                     if not await attempt.form.evaluate(FORM, {**attempt.branch, **fields}):
                         return "expired"
@@ -216,14 +194,15 @@ class SignIn:
                     if not attempt.page.url.startswith(HOME):
                         return "unknown"
                     # A catalogue outage after a confirmed login must not
-                    # permanently suppress sign-in after the next restart.
-                    self.confirmed()
+                    # suppress the helper or lose the login at the next restart.
+                    self.incomplete.unlink(missing_ok=True)
                     self.shelf.invalidate_library()
                     self.generation += 1
+                    await self.shelf.remember_login(attempt.page, self.shelf.library_revision)
                     if await self.account(fresh=True) != "signed-in":
                         return "unknown"
                     return "signed-in"
-            except (BrowserError, OSError, TimeoutError):
+            except (BrowserError, OSError, TimeoutError, loans.LoanError):
                 return "unknown"
             finally:
                 fields.clear()
@@ -235,7 +214,6 @@ class SignIn:
         if self.active:
             return {"state":"busy"}
         async with self.lock:
-            self.remote.pause_local_login()
             shelf = self.shelf
             shelf.intervene()
             shelf.clear_library()
@@ -255,8 +233,13 @@ class SignIn:
                     for tab in previous:
                         await tab.close()
                     result["stopped"] = True
-                    if await self.logout_confirmed(page):
-                        result["state"] = "signed-out"
+                    with suppress(BrowserError):
+                        await page.goto(HOME + "auth/logout", wait_until="domcontentloaded", timeout=25000)
+                    # Also if the library didn't answer.
+                    await shelf.drop_login()
+                    result["state"] = "signed-out"
+                    with suppress(BrowserError):
+                        await page.goto(HOME, wait_until="commit", timeout=15000)
             except (BrowserError, TimeoutError):
                 pass
             finally:
@@ -266,20 +249,6 @@ class SignIn:
                 shelf.guest_at = time.monotonic()
                 shelf.report("needs sign-in")
             if result.get("stopped"):
-                # Other phones must recheck even after a lost redirect.
+                # Other phones must recheck, also after an unknown result.
                 self.generation += 1
             return result
-
-    @staticmethod
-    async def logout_confirmed(page):
-        response = await page.goto(HOME + "auth/logout", wait_until="domcontentloaded", timeout=25000)
-        if not response or not response.ok or not page.url.startswith(HOME):
-            return False
-        # The Login button alone can be temporary. GO! redirects guests
-        # away from the protected profile to the front page.
-        profile = await page.goto(PROFILE_URL, wait_until="domcontentloaded", timeout=15000)
-        if (not profile or not profile.ok or not profile.request.redirected_from
-                or page.url.split("?", 1)[0] != HOME):
-            return False
-        await page.locator(loans._GUEST).wait_for()
-        return page.url.split("?", 1)[0] == HOME and not await page.locator(loans._SIGNED_IN).count()

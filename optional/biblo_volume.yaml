@@ -36,9 +36,9 @@ template:
              and speaker and states(speaker) in ['playing', 'paused']
              and is_state_attr(speaker, 'app_name', 'Music Assistant')
              and is_state_attr(speaker, 'app_id', 'C35B0678')
-             and (title in ['Biblo GO!', 'Biblo GO! 2'] or
+             and (title | string | regex_match('^Biblo GO!( [0-9]+)?$') or
                   (title is string and title.endswith(' - Biblo GO!')
-                   and state_attr(speaker, 'media_album_name') in ['Biblo GO!', 'Biblo GO! 2']))
+                   and state_attr(speaker, 'media_album_name') | string | regex_match('^Biblo GO!( [0-9]+)?$')))
              and is_state_attr(speaker, 'is_volume_muted', false)
              and state_attr(speaker, 'volume_level') is number else 'off' }}
         media_title: Biblo GO!

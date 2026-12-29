@@ -4,7 +4,7 @@ import secrets
 import time
 
 from channel import OUTAGE_LIMIT, READY_TIMEOUT, RECOVERY_TIMEOUT, book_title, valid_section
-from playback_health import Playout, Progress, SECOND_SIGNAL, fresh, report
+from playback_health import Playout, Progress, fresh, report
 import timeline
 
 VERIFY_AUDIO = 6
@@ -75,7 +75,7 @@ class Rescue:
         self.revision = 0
 
     def meter(self):
-        return report(SECOND_SIGNAL) if self.s.profile.second else report()
+        return report(self.s.profile.signal)
 
     def cancel(self):
         # Runs before taking the browser lock, even during a seek.

@@ -49,7 +49,7 @@ function mount({ state = "idle", group = [], allow = false, uri = source, global
     setTimeout, document:{hidden:false}, window: {parent: {document: {querySelector: () => ({hass})}}, confirm: () => allow},
     ...globals,
   });
-  speakers.configure({speakers:config, source:uri});
+  speakers.configure({speakers:config, source:uri, profile:1});
   speakers.id = id;
   return {calls, speakers, hass};
 }

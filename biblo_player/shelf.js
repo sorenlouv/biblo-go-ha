@@ -2,6 +2,8 @@
 
 const $ = selector => document.querySelector(selector);
 const speakers = new Speakers();
+// The address decides the profile, also before the first reply.
+speakers.profile = Number(location.pathname.split("/").at(-2));
 const errors = {
   login: "Log ind for at se dine lån.",
   busy: "Et andet login er i gang. Prøv igen om lidt.",
@@ -78,7 +80,7 @@ async function api(path, body, signal) {
     options.method = "POST";
     // Firefox otherwise sends Origin: null under our no-referrer policy.
     // Send only the site origin, never the private ingress path.
-    if (path === "login") {
+    if (path.endsWith("login")) {
       options.referrerPolicy = "strict-origin";
       if (body.action === "cancel") options.keepalive = true;
     }
@@ -103,8 +105,93 @@ function notice(message, login = false) {
 function report(error) {
   if (error.message !== "cancel") notice(errors[error.message] || errors.offline, error.message === "login");
 }
-$("#notice-login").onclick = openLogin;
+$("#notice-login").onclick = () => openLogin();
 $("#notice-close").onclick = () => { $("#notice").hidden = true; };
+
+// Who is signed in where. Every profile can be signed in and out from here.
+const accounts = $("#accounts"), accountsStatus = $("#accounts-status");
+let accountsRead = 0, loggingOut = false;
+function showAccounts() {
+  accountsStatus.textContent = "";
+  $("#manage").hidden = !speakers.hass?.user?.is_admin;
+  accounts.showModal();
+  refreshAccounts();
+}
+async function refreshAccounts() {
+  const read = ++accountsRead, rows = $("#logins").children;
+  try {
+    const list = (await api("../accounts")).accounts;
+    if (read !== accountsRead) return;
+    const focused = [...rows].findIndex(row => row.contains(document.activeElement));
+    $("#logins").replaceChildren(...list.map(accountRow));
+    rows[focused]?.querySelector("button").focus();
+  } catch {
+    if (read === accountsRead) accountsStatus.textContent = errors.offline;
+  }
+}
+function accountRow({id, name, signedIn, account}) {
+  const row = document.createElement("div"), meta = document.createElement("span");
+  const title = document.createElement("strong"), user = document.createElement("span");
+  const button = document.createElement("button");
+  row.className = "room";
+  meta.className = "meta";
+  title.textContent = name;
+  user.textContent = account || (signedIn ? "Logget ind" : "Ikke logget ind");
+  button.textContent = signedIn ? "Log ud" : "Log ind";
+  button.className = signedIn ? "sign-out" : "sign-in";
+  button.setAttribute("aria-label", button.textContent + " · " + name);
+  button.disabled = loggingOut;
+  button.onclick = () => signedIn ? logout(id) : openLogin(id, name);
+  meta.append(title, user);
+  row.append(meta, button);
+  return row;
+}
+function signedOut() {
+  // Supersede any loan list already on its way to this phone.
+  ++libraryRead;
+  fetching = false;
+  books = [];
+  points = {};
+  libraryError = "login";
+  render();
+}
+async function logout(id) {
+  if (loggingOut) return;
+  loggingOut = true;
+  const own = id === speakers.profile, before = revision;
+  if (own) clearTimeout(poll);
+  accountsStatus.textContent = "Logger ud…";
+  for (const button of $("#logins").querySelectorAll("button")) button.disabled = true;
+  const reply = await loginRequest(id, {action:"logout"}).catch(() => ({}));
+  loggingOut = false;
+  // Only release the speaker when the server actually closed the player.
+  if (reply.stopped && !own) stopOther(id).catch(() => {});
+  if (reply.stopped && own && before === revision) {
+    const seq = ++revision;
+    command = null;
+    speakers.stop(() => seq === revision).catch(() => {});
+  }
+  if (own && reply.state === "signed-out") {
+    signedOut();
+    navigate("#laan");
+  }
+  const save = reply.saveError ? "Pladsen i bogen blev ikke gemt." : "";
+  const failed = reply.state === "signed-out" ? "" : reply.state === "busy" ? errors.busy :
+    reply.state ? "Kunne ikke logge ud. Prøv igen." : errors.offline;
+  const message = [save, failed].filter(Boolean).join(" ");
+  accountsStatus.textContent = message;
+  if (accounts.open) refreshAccounts();
+  else if (message) notice(message);
+  if (own) sync();
+}
+async function stopOther(id) {
+  const room = (await roomList()).find(({profile}) => profile === id);
+  const other = new Speakers();
+  other.configure(room);
+  other.id = other.connected;
+  await other.stop(() => true);
+}
+$(".account").onclick = () => showAccounts();
 
 // One explicit submission. The ticket only identifies this user's hidden
 // form. A closed or superseded dialog must never submit a late response.
@@ -113,159 +200,69 @@ const loginButton = $("#signin [type=submit]");
 if (location.protocol === "http:") {
   $("#privacy").textContent += " Med HTTP sendes de ukrypteret til Home Assistant.";
 }
-const logoutButton = $("#logout");
-let attempt, accountView, hasAccount = false, loggingOut = false, loginRequests = 0;
-function updateAddAccount() {
-  $("#add-account").hidden = !!loginRequests || !speakers.hass?.user?.is_admin ||
-    !!speakers.listener || !speakers.outputs.size;
-}
-async function loginRequest(body) {
-  loginRequests++;
-  updateAddAccount();
-  try {
-    return await api("login", body);
-  } finally {
-    loginRequests--;
-    updateAddAccount();
-  }
-}
-$("#add-account").onclick = async event => {
-  event.preventDefault();
-  if (loginRequests) return;
-  await dismissLogin();
-  location.assign("profiles");
-};
+let attempt;
+const loginRequest = (id, body) => api("../" + id + "/login", body);
 function hidePin(hidden) {
   pin.type = hidden ? "password" : "text";
   $("#reveal").textContent = hidden ? "Vis" : "Skjul";
   $("#reveal").setAttribute("aria-label", hidden ? "Vis pinkode" : "Skjul pinkode");
 }
 function clearLogin() {
-  if (accountView) $("#branch").textContent = "";
-  accountView = null;
   signin.reset();
   hidePin(true);
   loginButton.disabled = true;
 }
 function cancelLogin(current) {
-  if (!current?.ticket) return Promise.resolve();
+  if (!current?.ticket) return;
   const ticket = current.ticket;
   current.ticket = null;
-  return loginRequest({action:"cancel", ticket}).catch(() => {});
+  loginRequest(current.id, {action:"cancel", ticket}).catch(() => {});
 }
 function dismissLogin() {
   const previous = attempt;
   attempt = null;
   clearLogin();
-  return cancelLogin(previous);
+  cancelLogin(previous);
 }
-function loginMessage(message, retry = false) {
+function loginMessage(message) {
   clearLogin();
   signin.hidden = true;
-  logoutButton.hidden = true;
   $("#branch").textContent = message;
-  $("#retry-login").hidden = !retry;
+  $("#retry-login").hidden = false;
 }
-function showAccount(state) {
-  const unknown = state === "unknown";
-  const warning = unknown || lastState?.loaded || lastState?.loading || lastState?.queue?.length
-    ? " Når du logger ud, stopper afspilningen, og køen ryddes." : "";
-  loginMessage((unknown ? "Kunne ikke se, om du er logget ind." : "Du er logget ind.") + warning, unknown);
-  logoutButton.hidden = false;
-  if (unknown) return;
-  const view = accountView = {};
-  api("account").then(({name}) => {
-    if (!name || view !== accountView || !account.open) return;
-    const label = document.createElement("strong");
-    label.textContent = name;
-    $("#branch").replaceChildren("Du er logget ind som ", label, "." + warning);
-  }).catch(() => {});
-}
-function signedOut() {
-  // Supersede any loan list already on its way to this phone.
-  ++libraryRead;
-  fetching = hasAccount = false;
-  books = [];
-  points = {};
-  libraryError = "login";
-  if (account.open && !logoutButton.hidden) account.close();
-  render();
-}
-logoutButton.onclick = async () => {
-  if (loggingOut) return;
-  loggingOut = true;
-  const before = revision;
-  clearTimeout(poll);
-  loginMessage("Logger ud…");
-  const reply = await loginRequest({action:"logout"}).catch(() => ({}));
-  loggingOut = false;
-  // Only release the speaker when the server actually closed the player.
-  if (reply.stopped && before === revision) {
-    const seq = ++revision;
-    command = null;
-    speakers.stop(() => seq === revision).catch(() => {});
-  }
-  const save = reply.saveError ? "Din plads i bogen blev ikke gemt." : "";
-  if (reply.state === "signed-out") {
-    signedOut();
+function loginDone(current) {
+  const own = current.id === speakers.profile;
+  if (current === attempt) {
     account.close();
-    navigate("#laan");
-    if (save) notice(save);
-  } else {
-    const reason = reply.state === "busy" ? errors.busy :
-      reply.state ? "Kunne ikke bekræfte, at du er logget ud. Prøv igen." : errors.offline;
-    const message = save ? save + " " + reason : reason;
-    if (account.open) {
-      loginMessage(message);
-      logoutButton.hidden = false;
-    } else notice(message);
+    if (own) navigate("#laan");
   }
-  sync();
-};
-async function openLogin() {
-  if (loggingOut) {
-    if (!account.open) account.showModal();
-    return;
-  }
-  const current = attempt = {};
+  if (own) library(false, true);
+  if (accounts.open) refreshAccounts();
+}
+async function openLogin(id = speakers.profile, name = profileName(id)) {
+  const current = attempt = {id, name};
   $("#notice").hidden = true;
   clearLogin();
-  logoutButton.hidden = $("#retry-login").hidden = true;
+  $("#retry-login").hidden = true;
   signin.hidden = false;
-  loginButton.textContent = "Log ind";
+  $("#account-title").textContent = name ? "Log ind · " + name : "Log ind";
   $("#branch").textContent = "Henter bibliotek…";
   if (!account.open) account.showModal();
   borrower.focus();
   try {
-    const reply = await loginRequest({action:"prepare"});
+    const reply = await loginRequest(id, {action:"prepare"});
     if (reply.state === "ready") current.ticket = reply.ticket;
     if (attempt !== current || !account.open) return cancelLogin(current);
-    if (reply.state === "signed-in" || reply.state === "unknown") {
-      // Logging out remains possible even when GO! cannot load the profile.
-      showAccount(reply.state);
-      if (reply.state === "signed-in" && libraryError) library();
-    } else if (reply.state === "busy") {
-      loginMessage(errors.busy, true);
-    } else if (current.ticket) {
+    if (reply.state === "signed-in") loginDone(current);
+    else if (current.ticket) {
       $("#branch").textContent = reply.library;
       loginButton.disabled = false;
-    } else {
-      loginMessage("Kunne ikke hente Bibliotekslogin. Prøv igen om lidt.", true);
-    }
+    } else loginMessage(reply.state === "busy" ? errors.busy : "Kunne ikke hente Bibliotekslogin. Prøv igen om lidt.");
   } catch {
-    if (attempt === current) loginMessage(errors.offline, true);
+    if (attempt === current) loginMessage(errors.offline);
   }
 }
-$(".account").onclick = () => speakers.listener ? $("#accounts").showModal() : accountLogin();
-function accountLogin() {
-  // A loaded loan can be visible before the list arrives on a second phone.
-  const loan = lastState?.book && !lastState.book.sample && !lastState.guest && libraryError !== "login";
-  if (loggingOut || !(hasAccount || loan)) return openLogin();
-  $("#notice").hidden = true;
-  showAccount("signed-in");
-  account.showModal();
-}
-$("#retry-login").onclick = openLogin;
+$("#retry-login").onclick = () => openLogin(attempt.id, attempt.name);
 $("#library-action").onclick = () => {
   if (libraryError === "login") openLogin();
   else library(true);
@@ -279,18 +276,15 @@ signin.onsubmit = async event => {
   if (!current?.ticket || loginButton.disabled || !signin.reportValidity()) return;
   const ticket = current.ticket;
   current.ticket = null;
-  const result = loginRequest({action:"submit", ticket, user:borrower.value, pin:pin.value});
+  const result = loginRequest(current.id, {action:"submit", ticket, user:borrower.value, pin:pin.value});
   clearLogin();
   signin.hidden = true;
   $("#branch").textContent = "Logger ind…";
   const reply = await result.catch(() => ({}));
-  if (reply.state === "signed-in") {
-    hasAccount = true;
-    if (current === attempt) { account.close(); navigate("#laan"); }
-    library(false, true);
-  } else if (attempt === current) {
+  if (reply.state === "signed-in") loginDone(current);
+  else if (attempt === current) {
     loginMessage(reply.state === "expired" ? "Login er udløbet. Prøv igen." :
-      "Login kunne ikke bekræftes. Tjek dine oplysninger, og prøv igen.", true);
+      "Login kunne ikke bekræftes. Tjek dine oplysninger, og prøv igen.");
   }
 };
 
@@ -532,7 +526,6 @@ async function library(force = false, signedIn = false) {
     if (read !== libraryRead) return;
     // Let cover taps open the output picker while the first player status is pending.
     configureShelf(data);
-    hasAccount = true;
     books = data.books;
     points = data.points;
     libraryError = "";
@@ -545,13 +538,9 @@ async function library(force = false, signedIn = false) {
     }
   } catch (error) {
     if (read !== libraryRead) return;
-    // GO! showed loan cards even if the catalogue could not match them.
-    if (error.message === "unmatched") hasAccount = true;
     if (error.message === "login") {
-      hasAccount = false;
       books = [];
       points = {};
-      if (accountView && account.open) account.close();
     }
     libraryError = error.message;
   } finally {
@@ -653,9 +642,7 @@ async function selectOutput(id, after, linked) {
     if (!moved) return;
   }
   speakers.id = id;
-  if (speakers.listener) {
-    try { localStorage.setItem("biblo-go.output", id); } catch {}
-  }
+  try { localStorage.setItem("biblo-go.output", id); } catch {}
   showPlayer();
   after?.();
   if (!follow) return;
@@ -665,17 +652,7 @@ async function selectOutput(id, after, linked) {
 
 function choose(after) {
   if (!speakers.available) return notice("Ingen adgang til højttalere. Åbn Biblo GO! igen i Home Assistant.");
-  if (speakers.listener) return showRooms(after);
-  const choices = $("#outputs");
-  choices.replaceChildren();
-  for (const [id, {label}] of speakers.outputs) {
-    const button = document.createElement("button");
-    button.append(icon("speaker"), label);
-    button.onclick = () => selectOutput(id, after);
-    choices.append(button);
-  }
-  $("#picker h2").textContent = after ? "Afspil på" : "Vælg højttaler";
-  $("#picker").showModal();
+  showRooms(after);
 }
 $("#output").onclick = () => choose(null);
 
@@ -862,8 +839,8 @@ async function refreshPoints(timelineId) {
 
 function update(data) {
   // Sign-in and sign-out apply to every phone on the shared shelf.
-  if (accountView && account.open && lastState &&
-      (data.signIn !== lastState.signIn || data.guest && !lastState.guest)) account.close();
+  if (accounts.open && !loggingOut && lastState &&
+      (data.signIn !== lastState.signIn || data.guest !== lastState.guest)) refreshAccounts();
   if (data.signIn && data.signIn !== lastState?.signIn) {
     // On first load, a guest status can predate our fresh loan request.
     if (data.guest) {
@@ -1022,9 +999,8 @@ window.addEventListener("pageshow", event => {
   if (event.persisted) { sync(); library(true); }
 });
 const initialStatus = sync();
-const initialLibrary = library();
-if (location.hash === "#konto") Promise.all([initialStatus, initialLibrary]).then(([state]) => {
-  if (location.hash !== "#konto") return;
-  navigate("#laan");
-  if (state?.speakers.listeners && !document.querySelector("dialog[open]")) accountLogin();
-});
+library();
+// The other profiles are within reach while this one starts, or if it cannot.
+api("../accounts").then(({accounts}) => {
+  if (!profiles.length) showProfiles(accounts.map(({id, name}) => ({id, name})));
+}).catch(() => {});

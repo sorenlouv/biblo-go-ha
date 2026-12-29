@@ -1,7 +1,7 @@
-## 1.7.0
+## 2.0.0
 
-- Vælg profil og højttaler direkte på boghylden. Begge profiler kan bruge alle højttalere uden at ændre opsætningen.
-- Flyt bogen ved at vælge en anden højttaler. Den fortsætter fra samme sted, og kø og sovetimer følger med.
-- Appen spørger kun, hvis højttaleren allerede spiller noget. En bog på pause kan afløses uden spørgsmål.
-- Browseren husker den sidst valgte højttaler, når du skifter profil.
-- I kan bruge to bibliotekskonti, selv om I kun har én højttaler.
+- Hav op til ti profiler. Tryk på personikonet for at tilføje, omdøbe eller fjerne dem.
+- Under hver profil kan du se, hvilken konto der er logget ind, og logge ind eller ud.
+- Du forbliver logget ind, når appen genstarter eller opdateres, indtil biblioteket afslutter dit login. Log ind én gang til efter denne opdatering.
+- Appen åbner sin opsætning efter opdateringen. Dine valg og profilnavne følger med. Vælg **Gem og genstart appen**.
+- Bruger du pakken til Androids lydstyrkeknapper, skal du også opdatere den.

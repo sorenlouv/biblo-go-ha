@@ -35,11 +35,9 @@
   </svg>
   <header>
     <div class="brand"><svg aria-hidden="true"><use href="#i-phones"/></svg>Biblo GO!</div>
-    <div id="profiles" role="group" aria-label="Vælg profil" hidden>
-      <button></button><button></button>
-    </div>
-    <button id="output" aria-haspopup="dialog"><svg><use href="#i-speaker"/></svg><span>Vælg højttaler</span></button>
-    <button class="account" aria-label="Bibliotekslogin" title="Bibliotekslogin" aria-haspopup="dialog"><svg><use href="#i-login"/></svg></button>
+    <div id="profiles" role="group" aria-label="Vælg profil" hidden></div>
+    <button id="output" aria-haspopup="dialog"><svg><use href="#i-speaker"/></svg><span>Vælg højttaler</span><svg class="down"><use href="#i-down"/></svg></button>
+    <button class="account" aria-label="Profiler" title="Profiler" aria-haspopup="dialog"><svg><use href="#i-login"/></svg></button>
   </header>
   <main>
     <nav aria-label="Lydbøger">
@@ -109,7 +107,7 @@
   </footer>
   <dialog id="account" aria-labelledby="account-title">
     <form method="dialog"><button aria-label="Luk">×</button></form>
-    <h2 id="account-title">Bibliotekslogin</h2>
+    <h2 id="account-title">Log ind</h2>
     <p id="branch" role="status"></p>
     <form id="signin" method="post" autocomplete="off">
       <label for="borrower">CPR, lånernummer eller bruger-id</label>
@@ -125,14 +123,13 @@
       <button type="submit" disabled>Log ind</button>
     </form>
     <button class="pill" id="retry-login" hidden>Prøv igen</button>
-    <button class="pill" id="logout" hidden>Log ud</button>
-    <a href="profiles" id="add-account" hidden>Tilføj bibliotekskonto</a>
   </dialog>
   <dialog id="accounts" aria-labelledby="accounts-title">
     <form method="dialog"><button aria-label="Luk">×</button></form>
-    <h2 id="accounts-title">Bibliotekskonti</h2>
-    <div id="listeners" class="rooms"></div>
-    <a id="manage" class="pill" href="profiles">Redigér profiler</a>
+    <h2 id="accounts-title">Profiler</h2>
+    <p id="accounts-status" role="status"></p>
+    <div id="logins" class="rooms"></div>
+    <a id="manage" class="pill" href="../profiles" hidden>Tilføj eller redigér profiler</a>
   </dialog>
   <dialog id="book-choice" aria-labelledby="selected-title">
     <form method="dialog"><button aria-label="Luk">×</button></form>
@@ -152,7 +149,7 @@
   <dialog id="picker">
     <form method="dialog"><button aria-label="Luk">×</button></form>
     <h2>Vælg højttaler</h2>
-    <div id="outputs"></div>
+    <div id="outputs" class="rooms"></div>
     <p id="room-help" hidden></p>
     <a href="/app/d5369777_music_assistant" target="_top">Åbn Music Assistant <svg><use href="#i-up"/></svg></a>
   </dialog>

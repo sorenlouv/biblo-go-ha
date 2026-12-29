@@ -45,7 +45,7 @@ def register_setup(app, users, *, profiles=False):
         identity = {"username": request.headers["X-Remote-User-Name"],
                     "id": request.headers.get("X-Remote-User-Id")}
         if profiles:
-            identity["profiles"] = True
+            identity["profiles"] = [profile.id for profile in settings.PROFILES]
         return web.json_response(identity)
 
     async def validate(request):

@@ -14,31 +14,37 @@ class IngressTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.page = Mock(url=main.HOME)
         self.remote = main.Remote(Mock(pages=[self.page]), Mock())
+        self.player = main.Player(self.remote.profile)
+        self.player.remote = self.remote
         self.request = Mock(path="/", remote="172.30.32.2", headers={"X-Remote-User-Name": "demo"})
+
+    async def page_request(self, request):
+        return web.FileResponse(main.HERE / "index.html")
 
     async def test_no_access_by_username_alone(self):
         self.request.remote = "192.0.2.30"
         with self.assertRaises(web.HTTPForbidden):
-            await self.remote.ingress(self.request, self.remote.static)
+            await main.ingress(self.request, self.page_request)
 
     async def test_service_account_never_allowed(self):
         self.request.headers["X-Remote-User-Name"] = "service-user"
         with self.assertRaises(web.HTTPForbidden):
-            await self.remote.ingress(self.request, self.remote.static)
+            await main.ingress(self.request, self.page_request)
 
     async def test_owner_gets_uncached_shelf(self):
-        response = await self.remote.ingress(self.request, self.remote.static)
+        response = await main.ingress(self.request, self.page_request)
         self.assertIn("no-store", response.headers["Cache-Control"])
         self.assertIsInstance(response, web.FileResponse)
 
     async def test_only_shelf_assets_and_player_actions_are_exposed(self):
-        app = web.Application()
-        self.remote.routes(app)
-        routes = app.router.routes()
+        routes = main.application([self.player]).router.routes()
+        profile = {"GET": ("", "shelf.js", "shelf.css", "speakers.js", "volume.js", "queue.js", "rooms.js",
+                           "status", "books"),
+                   "POST": ("login", "speaker", "play", "search", "queue")}
+        shared = {("GET", path) for path in ("/", "/rooms", "/idle", "/accounts", "/profiles", "/setup.css",
+                                             "/setup.js", "/identity")} | {("POST", "/validate")}
         self.assertEqual({(r.method, r.resource.canonical) for r in routes if r.method != "HEAD"},
-                         {("GET", path) for path in ("/", "/shelf.js", "/shelf.css", "/speakers.js",
-                                                      "/volume.js", "/queue.js", "/rooms.js", "/status", "/books", "/account")} |
-                         {("POST", path) for path in ("/login", "/speaker", "/play", "/search", "/queue")})
+                         shared | {(method, "/{id}/" + name) for method, names in profile.items() for name in names})
 
     async def test_compact_player_pause_is_one_way(self):
         # The compact player's button is excluded from role queries.

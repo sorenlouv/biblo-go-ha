@@ -1,8 +1,12 @@
-"""Mobile login exercise with all requests handled by local fixtures."""
+"""Sign-in, sign-out and who is signed in. All requests are handled by local fixtures."""
 import time
 from urllib.parse import urlsplit
-from playwright.sync_api import sync_playwright
-from volume_ui import APP, AUDIO, BOOK, DISPLAY, MA, ORIGIN, PARENT, PANEL, SOURCE, speakers, start
+
+from playwright.sync_api import expect, sync_playwright
+from volume_ui import APP, AUDIO, BOOK, MA, ORIGIN, PARENT, PANEL, PROFILE, SOURCE, speakers, start
+
+LIV = dict(id=1, name="Alma", signedIn=True, account="Liv Søndergaard")
+GUEST = dict(LIV, signedIn=False, account=None)
 
 
 def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False):
@@ -12,7 +16,7 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
     errors, actions = [], []
     page.on("pageerror", lambda e: errors.append(type(e).__name__))
     signed = False
-    display = dict(DISPLAY, outputs=DISPLAY["outputs"][:1])
+    shelf = dict(PROFILE, source=SOURCE)
     def handler(route):
         nonlocal signed
         req = route.request
@@ -23,16 +27,16 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
         if path == PANEL:
             parent = PARENT.replace('id:"owner"', 'id:"owner",is_admin:true') if admin else PARENT
             return route.fulfill(body=parent, content_type="text/html")
-        if path == "/remote/account":
-            assert signed and req.method == "GET"
-            return route.fulfill(json={"name":"Liv Søndergaard"})
-        if path == "/remote/books":
+        if path == "/remote/accounts":
+            assert req.method == "GET"
+            return route.fulfill(json={"accounts":[LIV if signed else GUEST]})
+        if path == "/remote/1/books":
             if signed:
-                return route.fulfill(json=dict(books=[],points={},speakers=display,source=SOURCE))
+                return route.fulfill(json=dict(shelf, books=[], points={}))
             return route.fulfill(status=409,json={"error":"login"})
-        if path == "/remote/status":
-            return route.fulfill(json=dict(speakers=display,source=SOURCE,loaded=False,playing=False))
-        if path == "/remote/login":
+        if path == "/remote/1/status":
+            return route.fulfill(json=dict(shelf, loaded=False, playing=False))
+        if path == "/remote/1/login":
             assert req.method == "POST" and req.headers.get("x-biblo") == "1"
             assert req.headers.get("origin") == origin
             assert req.headers.get("referer", origin + "/") == origin + "/"
@@ -40,8 +44,6 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
             actions.append(data["action"])
             if data["action"] == "prepare":
                 assert data == {"action":"prepare"}
-                if signed:
-                    return route.fulfill(json=dict(state="signed-in"))
                 return route.fulfill(json=dict(state="ready",ticket="fixture",library="Testby Bibliotekerne"))
             if data["action"] == "submit":
                 assert data == dict(action="submit", ticket="fixture", user="test-id", pin="test-code")
@@ -53,27 +55,25 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
                 return route.fulfill(json=dict(state="signed-out", stopped=True))
             assert data == dict(action="cancel", ticket="fixture")
             return route.fulfill(json=dict(state="cancelled"))
-        if path in ["/remote/", "/remote/shelf.css", "/remote/shelf.js", "/remote/speakers.js",
-                    "/remote/volume.js", "/remote/rooms.js", "/remote/queue.js"]:
-            return route.fulfill(path=APP / (path[8:] or "index.html"), headers={"Referrer-Policy":"no-referrer"})
+        if path in ["/remote/1/", "/remote/1/shelf.css", "/remote/1/shelf.js", "/remote/1/speakers.js",
+                    "/remote/1/volume.js", "/remote/1/rooms.js", "/remote/1/queue.js"]:
+            return route.fulfill(path=APP / (path[10:] or "index.html"), headers={"Referrer-Policy":"no-referrer"})
         errors.append(path)
         route.abort()
     page.route("**/*",handler)
     page.goto(origin+PANEL)
     frame=page.frame(name="shelf")
-    assert not frame.locator("#empty a, #notice a").count()
-    assert frame.locator("#account a").evaluate_all("links => links.map(a => a.getAttribute('href'))") == ["profiles"]
+    frame.wait_for_function("!!lastState")
+    assert not frame.locator("#empty a, #notice a, #account a").count()
+    assert frame.locator("#profiles").is_hidden()
     frame.locator("#empty").get_by_role("button", name="Log ind").tap()
     dialog=frame.locator("#account")
-    dialog.wait_for()
+    expect(dialog.locator("h2")).to_have_text("Log ind · Alma")
     privacy = dialog.locator("#privacy").inner_text()
     assert "Bibliotekslogin" in privacy and "gemmer dem ikke" in privacy
     assert ("ukrypteret" in privacy) == origin.startswith("http:")
     frame.wait_for_function("!loginButton.disabled")
-    frame.wait_for_function("!!lastState")
-    assert frame.locator("#mine").inner_text() == "Mine lån" and not frame.locator("#output .down").count()
-    assert dialog.locator("#add-account").is_visible() == admin
-    assert frame.url.endswith("/remote/") and "Testby" in dialog.inner_text()
+    assert frame.url.endswith("/remote/1/") and "Testby" in dialog.inner_text()
     assert dialog.evaluate("e=> e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.clientHeight")
     if capture:
         page.screenshot(path=capture)
@@ -87,7 +87,12 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
     dialog.get_by_role("button", name="Luk").tap()
     frame.wait_for_function("!attempt")
     assert pin.input_value()==user.input_value()=="" and pin.get_attribute("type")=="password"
-    frame.locator(".account").tap()
+
+    frame.get_by_role("button", name="Profiler").tap()
+    people = frame.locator("#accounts")
+    expect(people.locator(".room")).to_have_text(["AlmaIkke logget indLog ind"])
+    assert people.locator("#manage").is_visible() == admin
+    people.get_by_role("button", name="Log ind · Alma").tap()
     for index in range(2):
         frame.wait_for_function("!loginButton.disabled")
         user.fill("test-id")
@@ -97,83 +102,63 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
             dialog.locator("#retry-login").tap()
             assert pin.input_value()==user.input_value()==""
     dialog.wait_for(state="hidden")
+    # The list is still open and names the account that was just signed in.
+    expect(people.locator(".room")).to_have_text(["AlmaLiv SøndergaardLog ud"])
+    people.get_by_role("button", name="Luk").tap()
     frame.get_by_text("Ingen lånte lydbøger").wait_for()
     assert not frame.locator("#library-action").is_visible()
     frame.get_by_role("button", name="Find lydbøger").tap()
     frame.locator("#query").wait_for()
     frame.get_by_role("button", name="Mine lån").tap()
-    frame.locator(".account").tap()
-    dialog.get_by_text("Du er logget ind som Liv Søndergaard.").wait_for()
-    dialog.get_by_role("button", name="Log ud").tap()
+    frame.get_by_role("button", name="Profiler").tap()
+    people.get_by_role("button", name="Log ud · Alma").tap()
+    expect(people.locator(".room")).to_have_text(["AlmaIkke logget indLog ind"])
+    expect(people.locator("#accounts-status")).to_be_empty()
+    people.get_by_role("button", name="Luk").tap()
     frame.get_by_text("Log ind på biblioteket").wait_for()
     assert actions == ["prepare","cancel","prepare","submit","prepare","submit","logout"]
     assert not errors and not page.evaluate("calls.length")
     page.close()
 
 
-def account_setup_waits_for_login(browser):
-    page, frame, errors = start(browser, 390, {}, SOURCE,
-                                playback=dict(source=SOURCE, loaded=False, playing=False))
-    page.evaluate("hass.user.is_admin = true")
-    frame.evaluate("hasAccount = false")
-    pending = []
-    page.route("**/remote/login", pending.append)
-    page.route("**/remote/profiles", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body="Opsætning"))
-    with page.expect_request("**/remote/login"):
-        frame.locator(".account").tap()
-    link = frame.locator("#add-account")
-    assert not link.is_visible()
-    pending[0].fulfill(json=dict(state="ready", ticket="fixture", library="Bibliotek"))
-    link.wait_for()
-    with page.expect_request("**/remote/login"):
-        link.tap()
-    assert pending[1].request.post_data_json == dict(action="cancel", ticket="fixture")
-    assert frame.url.endswith("/remote/")
-    pending[1].fulfill(json=dict(state="cancelled"))
-    frame.get_by_text("Opsætning").wait_for()
-    assert not errors and not page.evaluate("calls.length")
-    page.close()
-
-
-def native_retries(browser, capture=None):
+def login_form_retries(browser, capture=None):
     state = dict(loaded=False, playing=False, source=SOURCE)
     page, _, errors = start(browser, 320, {}, SOURCE, playback=state)
     responses = iter(["library", "login"])
-    page.route("**/remote/books*",
+    page.route("**/remote/1/books*",
                lambda route: route.fulfill(status=409, json={"error":next(responses)}))
+    page.route("**/remote/accounts", lambda route: route.fulfill(json={"accounts":[GUEST]}))
     actions = []
-    replies = iter(["busy", None, "unknown", "unknown"])
+    replies = iter(["busy", None, "unknown", "manual"])
 
     def login(route):
         body = route.request.post_data_json
         actions.append(body["action"])
-        if body == {"action":"logout"}:
-            return route.fulfill(json=dict(state="signed-out", stopped=True))
         assert body == {"action":"prepare"}
         reply = next(replies)
         if reply is None:
             return route.abort()
         return route.fulfill(json={"state":reply})
 
-    page.route("**/remote/login", login)
+    page.route("**/remote/1/login", login)
     page.reload()
     frame = page.frame(name="shelf")
     frame.get_by_text("Dine lån kunne ikke hentes").wait_for()
-    frame.locator(".account").tap()
+    frame.get_by_role("button", name="Profiler").tap()
+    frame.get_by_role("button", name="Log ind · Alma").tap()
     dialog = frame.locator("#account")
     retry = dialog.get_by_role("button", name="Prøv igen")
-    logout = dialog.get_by_role("button", name="Log ud")
     for reason in ("Et andet login er i gang", "Ingen forbindelse"):
         dialog.get_by_text(reason).wait_for()
-        assert not logout.is_visible()
+        assert not dialog.locator("input").first.is_visible()
         retry.tap()
-    logout.wait_for()
-    assert retry.is_visible() and "Kunne ikke se" in dialog.inner_text()
-    assert "stopper afspilningen" in dialog.inner_text() and "køen ryddes" in dialog.inner_text()
+    dialog.get_by_text("Kunne ikke hente Bibliotekslogin").wait_for()
+    assert retry.is_visible()
     if capture:
         page.screenshot(path=capture)
     dialog.get_by_role("button", name="Luk").tap()
     frame.wait_for_function("!attempt")
+    frame.locator("#accounts").get_by_role("button", name="Luk").tap()
     frame.locator("#empty").get_by_role("button", name="Prøv igen").tap()
     frame.locator("#empty").get_by_role("button", name="Log ind").wait_for()
     for reason in ("session", "library", "restore", "player", "unavailable"):
@@ -184,11 +169,8 @@ def native_retries(browser, capture=None):
     frame.locator("#notice-login").tap()
     retry.wait_for()
     assert not frame.locator("#notice").is_visible()
-    logout.tap()
-    dialog.wait_for(state="hidden")
-    frame.get_by_text("Log ind på biblioteket").wait_for()
-    assert actions == ["prepare"] * 4 + ["logout"]
-    assert frame.url.endswith("/remote/") and not errors and not page.evaluate("calls.length")
+    assert actions == ["prepare"] * 4
+    assert frame.url.endswith("/remote/1/") and not errors and not page.evaluate("calls.length")
     page.close()
 
 
@@ -210,72 +192,77 @@ def during_story(browser, playing, capture=None):
                      sleepUntil=None, guest=True, signIn=2, timelineId="out")
         route.fulfill(json=dict(state="signed-out", stopped=True, saveError=not playing))
 
-    page.route("**/remote/login", logout)
-    page.route("**/remote/account", lambda route: route.fulfill(json={"name":"Anne-Lise d’Øster"}))
+    page.route("**/remote/1/login", logout)
+    page.route("**/remote/accounts",
+               lambda route: route.fulfill(json={"accounts":[GUEST if actions else dict(LIV, account="Anne-Lise d’Øster")]}))
     frame.wait_for_function("!fetching && books.length === 1")
-    account = frame.locator(".account")
-    dialog = frame.locator("#account")
-    account.tap()
-    button = dialog.get_by_role("button", name="Log ud")
-    button.wait_for()
-    dialog.locator("#branch strong").wait_for()
-    assert "Anne-Lise d’Øster. Når du logger ud, stopper afspilningen" in dialog.inner_text()
-    assert not dialog.locator("input").first.is_visible()
+    dialog = frame.locator("#accounts")
+    frame.get_by_role("button", name="Profiler").tap()
+    expect(dialog.locator(".room")).to_have_text(["AlmaAnne-Lise d’ØsterLog ud"])
+    assert dialog.evaluate("e => e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.clientHeight")
     if capture:
         page.screenshot(path=capture)
     dialog.get_by_role("button", name="Luk").tap()
+    # Looking at the list changes nothing.
     assert not actions and not page.evaluate("calls.length")
     assert frame.evaluate("lastState.playing") == playing
     assert frame.evaluate("lastState.queue.length === 1 && !!lastState.sleepUntil")
-    account.tap()
-    button.tap()
-    dialog.wait_for(state="hidden")
-    frame.get_by_text("Log ind på biblioteket").wait_for()
-    if not playing:
-        frame.locator("#notice").get_by_text("Din plads i bogen blev ikke gemt.").wait_for()
+    frame.get_by_role("button", name="Profiler").tap()
+    dialog.get_by_role("button", name="Log ud · Alma").tap()
+    expect(dialog.locator(".room")).to_have_text(["AlmaIkke logget indLog ind"])
+    expect(dialog.locator("#accounts-status")).to_have_text("" if playing else "Pladsen i bogen blev ikke gemt.")
+    frame.wait_for_function("libraryError === 'login' && !books.length")
     page.wait_for_function("calls.length")
     assert page.evaluate("calls") == [["media_player", "media_stop", {"entity_id":MA}]]
     assert actions == [{"action":"logout"}]
-    assert not errors and frame.url.endswith("/remote/")
+    assert not errors and frame.url.endswith("/remote/1/")
     page.close()
 
 
-def account_identity(browser, capture=None):
+def names(browser, capture=None):
     state = dict(loaded=False, playing=False, source=SOURCE, signIn=1)
     page, frame, errors = start(browser, 320, {}, SOURCE, "dark", playback=state)
-    frame.wait_for_function("hasAccount && !fetching")
-    page.evaluate("hass.user.is_admin = true")
-    frame.evaluate("updateAddAccount()")
-    dialog = frame.locator("#account")
-    label = dialog.locator("#branch")
+    frame.wait_for_function("!fetching && books.length === 1")
+    dialog, rows = frame.locator("#accounts"), frame.locator("#logins .room")
     pending = []
-    page.route("**/remote/account", pending.append)
-    def open_account():
-        with page.expect_request("**/remote/account"):
-            frame.locator(".account").tap()
+    page.route("**/remote/accounts", pending.append)
+    def open_list():
+        with page.expect_request("**/remote/accounts"):
+            frame.get_by_role("button", name="Profiler").tap()
         return pending.pop()
-    old = open_account()
+    old = open_list()
     dialog.get_by_role("button", name="Luk").tap()
-    frame.wait_for_function("!accountView")
-    current = open_account()
-    current.fulfill(json={"name":"Liv Søndergaard"})
-    label.locator("strong").wait_for()
-    old.fulfill(json={"name":"Tidligere bruger"})
-    assert label.inner_text() == "Du er logget ind som Liv Søndergaard."
+    current = open_list()
+    current.fulfill(json={"accounts":[LIV, dict(id=2, name="Max", signedIn=True, account=None),
+                                      dict(id=3, name="<b>Ida</b>", signedIn=False, account=None)]})
+    # A library can withhold the name. A profile's name is text, never markup.
+    shown = ["AlmaLiv SøndergaardLog ud", "MaxLogget indLog ud", "<b>Ida</b>Ikke logget indLog ind"]
+    expect(rows).to_have_text(shown)
+    old.fulfill(json={"accounts":[dict(LIV, account="Tidligere bruger")]})
+    frame.evaluate("new Promise(resolve => setTimeout(resolve, 50))")
+    expect(rows).to_have_text(shown)
     assert dialog.evaluate("e => e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.clientHeight")
     if capture:
         dialog.screenshot(path=capture)
-    frame.evaluate("update", dict(state, signIn=2, guest=True))
-    frame.wait_for_function("!accountView && !account.open")
-    assert "Liv" not in label.text_content()
+    # Another phone signs this profile in as somebody else, then the connection drops.
+    for change, reply in (dict(signIn=2), dict(json={"accounts":[dict(LIV, account="Bo Test")]})), (dict(signIn=3), None):
+        with page.expect_request("**/remote/accounts"):
+            frame.evaluate("update", dict(state, **change))
+        if reply:
+            pending.pop().fulfill(**reply)
+        else:
+            pending.pop().abort()
+        expect(rows).to_have_text(["AlmaBo TestLog ud"])
+    expect(dialog.locator("#accounts-status")).to_have_text("Ingen forbindelse til Biblo GO! Prøv igen.")
     assert not errors and not page.evaluate("calls.length")
     page.close()
 
 
 def refused_logout(browser):
     page, frame, errors = start(browser, 320, speakers(), SOURCE)
-    frame.wait_for_function("!fetching && hasAccount")
-    frame.locator(".account").tap()
+    frame.wait_for_function("!fetching && books.length === 1")
+    page.route("**/remote/accounts", lambda route: route.fulfill(json={"accounts":[LIV]}))
+    frame.get_by_role("button", name="Profiler").tap()
     replies = iter(["busy", "unknown", None])
 
     def logout(route):
@@ -284,11 +271,12 @@ def refused_logout(browser):
             return route.abort()
         return route.fulfill(json={"state":state})
 
-    page.route("**/remote/login", logout)
-    for reason in ("Et andet login er i gang", "Kunne ikke bekræfte", "Ingen forbindelse"):
-        frame.locator("#logout").tap()
-        frame.locator("#account").get_by_text(reason).wait_for()
-        assert frame.evaluate("hasAccount && lastState.playing")
+    page.route("**/remote/1/login", logout)
+    for reason in ("Et andet login er i gang", "Kunne ikke logge ud", "Ingen forbindelse"):
+        frame.get_by_role("button", name="Log ud · Alma").tap()
+        expect(frame.locator("#accounts-status")).to_contain_text(reason)
+        expect(frame.locator("#logins .room")).to_have_text(["AlmaLiv SøndergaardLog ud"])
+        assert frame.evaluate("!libraryError && books.length === 1 && lastState.playing")
     assert not errors and not page.evaluate("calls.length")
     page.close()
 
@@ -297,27 +285,32 @@ def other_phone(browser):
     state = dict(loaded=False, playing=False, source=SOURCE, signIn=1)
     page, frame, errors = start(browser, 320, speakers(), SOURCE, "light", playback=state)
     frame.wait_for_function("!fetching && books.length === 1")
+    signed = True
+    page.route("**/remote/accounts", lambda route: route.fulfill(json={"accounts":[LIV if signed else GUEST]}))
     late = []
-    page.route("**/remote/books?refresh=1", late.append)
-    with page.expect_request("**/remote/books?refresh=1"):
+    page.route("**/remote/1/books?refresh=1", late.append)
+    with page.expect_request("**/remote/1/books?refresh=1"):
         frame.evaluate("window.oldRead = library(true); void 0")
-    frame.locator(".account").tap()
-    frame.locator("#logout").wait_for()
+    frame.get_by_role("button", name="Profiler").tap()
+    rows = frame.locator("#logins .room")
+    expect(rows).to_have_text(["AlmaLiv SøndergaardLog ud"])
+    signed = False
     state.update(guest=True, signIn=2)
     frame.evaluate("update", state)
-    frame.locator("#account").wait_for(state="hidden")
+    expect(rows).to_have_text(["AlmaIkke logget indLog ind"])
+    frame.locator("#accounts").get_by_role("button", name="Luk").tap()
     frame.get_by_text("Log ind på biblioteket").wait_for()
-    late[0].fulfill(json=dict(books=[BOOK], points={}, speakers=DISPLAY, source=SOURCE))
+    late[0].fulfill(json=dict(PROFILE, books=[BOOK], points={}, source=SOURCE))
     frame.evaluate("oldRead")
-    assert frame.evaluate("!hasAccount && !books.length && !fetching")
+    assert frame.evaluate("libraryError === 'login' && !books.length && !fetching")
     # After signing in on another phone the first status may still reflect the prior guest.
     # A slow but successful loan read must win over that earlier observation.
-    page.route("**/remote/books", late.append)
+    page.route("**/remote/1/books", late.append)
     page.reload()
     frame = page.frame(name="shelf")
     frame.wait_for_function("lastState?.guest")
-    late[1].fulfill(json=dict(books=[BOOK], points={}, speakers=DISPLAY, source=SOURCE))
-    frame.wait_for_function("hasAccount && books.length === 1 && !fetching")
+    late[1].fulfill(json=dict(PROFILE, books=[BOOK], points={}, source=SOURCE))
+    frame.wait_for_function("books.length === 1 && !fetching")
     state.update(guest=False)
     frame.evaluate("update", state)
     assert frame.evaluate("!libraryError && books.length === 1")
@@ -331,11 +324,10 @@ if __name__=="__main__":
         exercise(browser,320,"light")
         exercise(browser,390,"dark")
         exercise(browser,320,"light","http://192.0.2.1:8123",admin=True)
-        account_setup_waits_for_login(browser)
-        native_retries(browser)
+        login_form_retries(browser)
         during_story(browser, True)
         during_story(browser, False)
-        account_identity(browser)
+        names(browser)
         refused_logout(browser)
         other_phone(browser)
         browser.close()

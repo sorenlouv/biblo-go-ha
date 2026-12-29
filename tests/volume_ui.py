@@ -7,7 +7,8 @@ from playwright.sync_api import sync_playwright
 
 APP = Path(__file__).parents[1] / "biblo_player"
 OPTIONS = json.loads(Path(__file__).with_name("options.json").read_text())
-DISPLAY = dict(origin=OPTIONS["ma_origin"], outputs=OPTIONS["speakers"])
+PROFILE = dict(speakers=dict(origin=OPTIONS["ma_origin"], outputs=OPTIONS["speakers"]),
+               profile=1, profiles=[dict(id=1, name="Alma")])
 ORIGIN = "https://local.invalid"
 PANEL = "/app/42a19fa3_biblo_player"
 AUDIO = "media_player.cast_a"
@@ -30,13 +31,13 @@ window.hass = document.querySelector("home-assistant").hass = {
   callWS:async message => message.entity_id ? registry[message.entity_id] : signals.push(message),
   callService:async (...args) => {calls.push(args);}
 };
-</script><iframe name="shelf" style="border:0;width:100vw;height:100vh" src="/remote/"></iframe>
+</script><iframe name="shelf" style="border:0;width:100vw;height:100vh" src="/remote/1/"></iframe>
 </body>"""
 
 
 def start(browser, width, states, source, theme="light", *, playback=None, on_play=None):
     if playback is not None:
-        playback["speakers"] = DISPLAY
+        playback.update(PROFILE)
     page = browser.new_page(viewport={"width": width, "height": 700}, is_mobile=True, has_touch=True,
                             user_agent="Android Home Assistant/2026.12", color_scheme=theme)
     page.set_default_timeout(4000)
@@ -49,22 +50,24 @@ def start(browser, width, states, source, theme="light", *, playback=None, on_pl
             return route.abort()
         if path == PANEL:
             return route.fulfill(body=PARENT, content_type="text/html")
-        if path == "/remote/books":
-            return route.fulfill(json={"books":[BOOK], "points":{}, "speakers":DISPLAY, "source":source})
-        if path == "/remote/speaker":
+        if path == "/remote/rooms":
+            return route.fulfill(json={"rooms":[dict(PROFILE, source=source, output=None, loading=False)]})
+        if path == "/remote/1/books":
+            return route.fulfill(json=dict(PROFILE, books=[BOOK], points={}, source=source))
+        if path == "/remote/1/speaker":
             keys = ("player", "cast", "ma_id", "cast_uuid")
             return route.fulfill(json={"matched": any(route.request.post_data_json == {k: s[k] for k in keys}
                                                       for s in OPTIONS["speakers"])})
-        if path == "/remote/play" and on_play:
+        if path == "/remote/1/play" and on_play:
             return route.fulfill(json=on_play(route.request.post_data_json))
-        if path == "/remote/status":
+        if path == "/remote/1/status":
             if playback:
                 return route.fulfill(json=playback)
-            return route.fulfill(json=dict(speakers=DISPLAY, loaded=True, playing=True, source=source,
+            return route.fulfill(json=dict(PROFILE, loaded=True, playing=True, source=source,
                                            position=100, duration=3600, book=BOOK))
-        if path in ["/remote/", "/remote/shelf.css", "/remote/speakers.js",
-                    "/remote/volume.js", "/remote/rooms.js", "/remote/queue.js", "/remote/shelf.js"]:
-            return route.fulfill(path=APP / (path[8:] or "index.html"))
+        if path in ["/remote/1/", "/remote/1/shelf.css", "/remote/1/speakers.js",
+                    "/remote/1/volume.js", "/remote/1/rooms.js", "/remote/1/queue.js", "/remote/1/shelf.js"]:
+            return route.fulfill(path=APP / (path[10:] or "index.html"))
         return route.abort()
 
     page.route("**/*", local)

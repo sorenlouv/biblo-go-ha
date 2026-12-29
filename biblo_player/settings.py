@@ -8,7 +8,8 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 
-PROFILE_FIELDS = ("first_name", "second_name", "second_source")
+MAX_PROFILES = 10
+HOMES = Path("/data/home")
 SOURCE_PATTERN = r"vban_receiver--[a-zA-Z0-9]+://audio_source/main"
 
 
@@ -21,8 +22,6 @@ def validate(opts):
         raise ValueError("users")
     if not re.fullmatch(r"(?:www\.)?go\.(?:[a-z0-9][a-z0-9-]{0,62}\.)+dk", opts["go_host"]):
         raise ValueError("go_host")
-    if not re.fullmatch(SOURCE_PATTERN, opts["source"]):
-        raise ValueError("source")
     origin = opts["ma_origin"]
     if not re.fullmatch(r"https?://[a-z0-9][a-z0-9.-]*:[0-9]{1,5}", origin) or not urlsplit(origin).port:
         raise ValueError("ma_origin")
@@ -57,19 +56,28 @@ def validate(opts):
             if fast or "timer" in speaker:
                 raise ValueError("fast")
             fast = True
-    if any(opts.get(key) for key in PROFILE_FIELDS):
-        first, second, source = (opts.get(k) for k in PROFILE_FIELDS)
-        if any(not isinstance(n, str) or not n.isprintable() or n != n.strip()
-               or not 1 <= len(n) <= 24 for n in (first, second)) or first.casefold() == second.casefold():
-            raise ValueError("names")
-        if not isinstance(source, str) or not re.fullmatch(SOURCE_PATTERN, source) or source == opts["source"]:
-            raise ValueError("second_source")
+    accounts = opts["profiles"]
+    if not isinstance(accounts, list) or not 1 <= len(accounts) <= MAX_PROFILES:
+        raise ValueError("profiles")
+    for profile in accounts:
+        if not isinstance(profile, dict):
+            raise ValueError("profiles")
+        number, name, source = profile["id"], profile["name"], profile["source"]
+        if type(number) is not int or not 1 <= number <= MAX_PROFILES or number in seen:
+            raise ValueError("id")
+        if (not isinstance(name, str) or not name.isprintable() or name != name.strip()
+                or not 1 <= len(name) <= 24 or ("name", name.casefold()) in seen):
+            raise ValueError("name")
+        if not isinstance(source, str) or not re.fullmatch(SOURCE_PATTERN, source) or source in seen:
+            raise ValueError("source")
+        seen.update((number, ("name", name.casefold()), source))
 
 
 @dataclass(frozen=True)
 class Profile:
-    second: bool
-    names: tuple
+    """One listener with a private player and audio source. The number never changes."""
+    id: int
+    name: str
     source: str
     speakers: list
 
@@ -78,38 +86,34 @@ class Profile:
         return tuple(s["player"] for s in self.speakers)
 
     @property
-    def home(self):
-        return Path("/data/home/second" if self.second else "/data/home")
+    def source_name(self):
+        return "Biblo GO!" if self.id == 1 else f"Biblo GO! {self.id}"
 
     @property
-    def prefix(self):
-        return "/second" if self.second else ""
+    def home(self):
+        return HOMES / str(self.id)
+
+    @property
+    def signal(self):
+        return Path(f"/dev/shm/signal-{self.id}.json")
 
     def display(self, origin):
-        display = {"origin": origin, "outputs": [
+        return {"origin": origin, "outputs": [
             {k: s[k] for k in ("player", "cast", "label", "timer", "fast") if k in s}
             for s in self.speakers
         ]}
-        if self.names:
-            display.update(listeners=self.names, second=self.second)
-        return display
 
 
 def profiles(opts):
-    """Each account has a private player and source. Both can use every output."""
-    speakers = opts.get("speakers", [])
-    if not opts.get("second_source"):
-        return (Profile(False, (), opts.get("source", ""), speakers),)
-    names = opts["first_name"], opts["second_name"]
-    return (Profile(False, names, opts["source"], speakers),
-            Profile(True, names, opts["second_source"], speakers))
+    """Every profile can use every output."""
+    return tuple(Profile(p["id"], p["name"], p["source"], opts.get("speakers", []))
+                 for p in opts.get("profiles", []))
 
 
 # Each process gets only its own settings from the launcher. Build-time
 # imports have no configured outputs and cannot initiate playback.
 _config = json.loads(os.environ.pop("BIBLO_CONFIG", "{}"))
 USERS = _config.get("users", [])
-SOURCE = _config.get("source", "")
 GO_HOST = _config.get("go_host", "go.invalid")
 LIBRARY_HOST = GO_HOST.replace("go.", "", 1)
 ORIGIN = _config.get("ma_origin", "")
@@ -120,7 +124,8 @@ TARGETS = {s["player"]: (s["ma_id"], s["cast_uuid"]) for s in _speakers}
 NATIVE = {s["player"]: s["cast"] for s in _speakers}
 TIMERS = {s["player"]: s["timer"] for s in _speakers if "timer" in s}
 LABELS = {player: f"output {i}" for i, player in enumerate(PLAYERS, 1)}
-SOURCE_NAME = "Biblo GO! 2" if _config.get("second") else "Biblo GO!"
-PEER_SOURCE = _config.get("peer_source")
 PROFILES = profiles(_config)
-DISPLAY = PROFILES[0].display(ORIGIN)
+# A speaker monitor gets its own profile first, followed by the others.
+SOURCE = PROFILES[0].source if PROFILES else ""
+SOURCE_NAME = PROFILES[0].source_name if PROFILES else "Biblo GO!"
+PEER_SOURCES = tuple(p.source for p in PROFILES[1:])

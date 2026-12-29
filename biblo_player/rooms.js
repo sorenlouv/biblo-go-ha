@@ -1,70 +1,46 @@
 "use strict";
 
-// Navigation selects a shelf on this phone. Each shelf keeps its own
-// playback and library session, even when both use the same speaker.
+// Navigation selects a profile on this phone. Each profile keeps its own
+// playback and library session, even when several use the same speaker.
+let profiles = [];
+const profileName = id => profiles.find(profile => profile.id === id)?.name;
+
 function configureShelf(data) {
-  const previous = speakers.listener;
+  const first = !speakers.outputs.size;
   speakers.configure(data);
-  if (previous && !speakers.listener) {
-    // Another administrator returned to one account and restarted the app.
-    location.replace("./");
-    return;
-  }
-  updateAddAccount();
-  if (!speakers.listener) return;
-  if (!previous) {
-    // Remember one explicit choice for this browser, shared by both profiles.
+  if (first) {
+    // Remember one explicit choice for this browser, shared by all profiles.
     try {
       const output = localStorage.getItem("biblo-go.output");
       if (speakers.outputs.has(output)) speakers.id = output;
     } catch {} // Storage can be disabled in an embedded browser.
-    const down = icon("down");
-    down.classList.add("down");
-    $("#output").append(down);
-    $("#profiles").hidden = false;
-    $(".account").setAttribute("aria-label", "Bibliotekskonti");
-    $("#manage").href = speakers.second ? "../profiles" : "profiles";
   }
-  $("#manage").hidden = !speakers.hass?.user?.is_admin;
-  if (previous !== speakers.listener) $("#account-title").textContent = "Bibliotekslogin · " + speakers.listener;
-  const buttons = $("#profiles").children;
-  const names = data.speakers.listeners;
-  if (names.every((name, i) => buttons[i].textContent === name)) return;
-  $("#listeners").replaceChildren();
-  names.forEach((name, i) => {
-    const current = Boolean(i) === speakers.second;
-    const select = login => {
-      if (command || loggingOut || editingQueue) return;
-      if (login) $("#accounts").close();
-      if (current) {
-        if (login) accountLogin();
-        return;
-      }
-      volume.close();
-      location.replace(otherShelf(Boolean(i)) + (login ? "#konto" : ""));
-    };
-    buttons[i].textContent = name;
-    buttons[i].setAttribute("aria-pressed", String(current));
-    buttons[i].onclick = () => select(false);
-    const row = document.createElement("div");
-    row.className = "room";
+  showProfiles(data.profiles);
+}
+
+function showProfiles(list) {
+  if (JSON.stringify(profiles) === JSON.stringify(list)) return;
+  profiles = list;
+  const row = $("#profiles");
+  row.hidden = profiles.length < 2;
+  row.replaceChildren(...profiles.map(({id, name}) => {
     const button = document.createElement("button");
-    button.className = "select-room";
-    button.append(icon("login"), name);
-    if (current) button.append(icon("check"));
-    button.onclick = () => select(true);
-    row.append(button);
-    $("#listeners").append(row);
-  });
+    button.textContent = name;
+    button.setAttribute("aria-pressed", String(id === speakers.profile));
+    button.onclick = () => {
+      if (id === speakers.profile || command || loggingOut || editingQueue) return;
+      volume.close();
+      location.replace("../" + id + "/");
+    };
+    return button;
+  }));
+  row.querySelector("[aria-pressed=true]")?.scrollIntoView({block:"nearest", inline:"center"});
 }
 
-function otherShelf(second) {
-  return speakers.second === second ? "./" : second ? "second/" : "../";
-}
-
+// Only the profiles in use. Another one can stop while this phone looks on.
 async function roomList(signal) {
-  const {rooms} = await api((speakers.second ? "../" : "") + "rooms", null, signal);
-  if (rooms.length !== 2 || rooms[Number(speakers.second)].source !== speakers.source)
+  const {rooms} = await api("../rooms", null, signal);
+  if (!rooms.some(room => room.profile === speakers.profile && room.source === speakers.source))
     throw new Error("changed");
   return rooms;
 }
@@ -77,8 +53,8 @@ async function roomTap(remote, room, paused, visible, unchanged) {
   if (!visible() || !unchanged() || !target?.stream) throw new Error("changed");
   const timeout = AbortSignal.timeout(2500);
   await remote.verifyIdentity(unchanged);
-  const fresh = (await roomList(timeout))[Number(remote.second)];
-  if (!visible() || !unchanged() || fresh.loading || !fresh.timelineId ||
+  const fresh = (await roomList(timeout)).find(({profile}) => profile === remote.profile);
+  if (!visible() || !unchanged() || !fresh || fresh.loading || !fresh.timelineId ||
       fresh.timelineId !== room.timelineId || fresh.output !== remote.id || fresh.source !== remote.source ||
       fresh.held !== paused || (paused && !fresh.canResume) || fresh.sleepUntil !== room.sleepUntil ||
       fresh.sleepUntil && fresh.sleepUntil * 1000 <= Date.now() ||
@@ -108,7 +84,6 @@ async function showRooms(after) {
   const dialog = $("#picker"), list = $("#outputs");
   const token = roomView = {};
   const visible = () => dialog.open && roomView === token && !document.hidden;
-  list.classList.add("rooms");
   list.textContent = "Henter…";
   $("#picker h2").textContent = after ? "Afspil på" : "Vælg højttaler";
   $("#room-help").hidden = !!after;
@@ -119,15 +94,14 @@ async function showRooms(after) {
     const rooms = await roomList();
     if (!visible()) return;
     list.replaceChildren();
-    const current = rooms[Number(speakers.second)];
+    const current = rooms.find(({profile}) => profile === speakers.profile);
     for (const item of current.speakers.outputs) {
-      // Both shelves can still report this speaker during a takeover.
+      // Two profiles can still report this speaker during a takeover.
       const source = speakers.hass?.states?.[item.player]?.attributes?.media_content_id;
       const matches = rooms.filter(r => r.output === item.player);
       const room = matches.find(r => r.source === source) || matches[0] || current;
       const remote = new Speakers();
       remote.configure(room);
-      remote.base = otherShelf(remote.second);
       remote.id = item.player;
       const linked = room.output === item.player;
       const book = linked && room.book;
@@ -154,7 +128,7 @@ async function showRooms(after) {
         state === "buffering" || book && room.playout === "waiting" ? "Venter på lyd…" :
         book && state === "playing" && room.playout === "ready" ? "Afspiller" :
         idle && !book ? "Ledig" : busy && !linked ? "I brug" : "Tjek højttaler";
-      detail.textContent = linked ? remote.listener + " · " + mode : mode;
+      detail.textContent = linked && profiles.length > 1 ? profileName(room.profile) + " · " + mode : mode;
       meta.append(title, detail);
       if (book) {
         const label = document.createElement("span");

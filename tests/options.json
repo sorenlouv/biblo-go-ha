@@ -3,7 +3,7 @@
   "users": ["demo"],
   "go_host": "www.go.example.dk",
   "ma_origin": "http://192.0.2.10:8097",
-  "source": "vban_receiver--Example://audio_source/main",
+  "profiles": [{"id": 1, "name": "Alma", "source": "vban_receiver--Example://audio_source/main"}],
   "speakers": [
     {
       "label": "Speaker A",

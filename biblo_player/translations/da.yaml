@@ -4,18 +4,12 @@ configuration:
     description: Genstart appen for at ændre bibliotek og højttalere.
   users:
     name: Brugere
-    description: Home Assistant-brugernavne med adgang til alle bibliotekskonti.
+    description: Home Assistant-brugernavne med adgang til alle profiler.
   go_host:
     name: Bibliotekets GO!-adresse
   speakers:
     name: Højttalere
-  source:
-    name: Lydkilde i Music Assistant
+  profiles:
+    name: Profiler
   ma_origin:
     name: Streamserver i Music Assistant
-  first_name:
-    name: Første låner
-  second_name:
-    name: Anden låner
-  second_source:
-    name: Anden lydkilde i Music Assistant

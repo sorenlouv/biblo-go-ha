@@ -34,7 +34,7 @@ class Freeze(PlayerFixture):
                               dropped=0, packets=172*(i+1))
             self.assertFalse(self.r.progress.observe(point, self.meter, now-9+i, tick-9+i))
         self.meter.update(updated_at=now, packets=1720)
-        self.enterContext(patch("rescue.report", side_effect=lambda: dict(self.meter)))
+        self.enterContext(patch("rescue.report", side_effect=lambda path: dict(self.meter)))
 
     async def freeze(self):
         await self.s.check_timer()

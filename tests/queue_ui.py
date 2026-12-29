@@ -63,7 +63,7 @@ def exercise(browser, width, theme):
         route.fulfill(json=dict(queue=items, queueVersion=state["queueVersion"]))
 
     page, frame, errors = start(browser, width, speakers(), SOURCE, theme, playback=state, on_play=play)
-    page.route("**/remote/queue", edit)
+    page.route("**/remote/1/queue", edit)
     frame.wait_for_function("!fetching")
     frame.evaluate("items => {books=items; render()}", loans)
     history = frame.evaluate("window.history.length")
@@ -185,7 +185,7 @@ def drag_queue(browser):
         route.fulfill(json=queue.status())
 
     page, frame, errors = start(browser, 390, speakers(), SOURCE, playback=state, on_play=calls.append)
-    page.route("**/remote/queue", edit)
+    page.route("**/remote/1/queue", edit)
     frame.wait_for_function("!fetching")
     frame.locator("#show-queue").tap()
     grips = frame.locator('#queue [data-action="move"]')
@@ -300,7 +300,7 @@ def drag_edges(browser):
         frame.evaluate("update", state)
         route.fulfill(json=dict(queueVersion=1, queue=state["queue"][::-1]))
 
-    page.route("**/remote/queue", acknowledge)
+    page.route("**/remote/1/queue", acknowledge)
     frame.wait_for_function("!fetching")
     frame.locator("#show-queue").tap()
     grips = frame.locator('#queue [data-action="move"]')
@@ -360,7 +360,7 @@ def drag_edges(browser):
     page.mouse.wheel(0, 220)
     frame.wait_for_function("scrollY >= 200 && document.querySelector('.lifted').getBoundingClientRect().top > 100")
     # A timeline change between drop and acknowledgement invalidates the preview.
-    with page.expect_response("**/remote/queue"):
+    with page.expect_response("**/remote/1/queue"):
         page.mouse.up()
     assert edits[0]["target"] == 3
     frame.wait_for_function("!editingQueue")
