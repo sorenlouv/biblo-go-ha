@@ -115,7 +115,7 @@ class Remote:
                                       timelineId=self.shelf.timeline_id if bound else None,
                                       point=self.shelf.last_point if bound else None,
                                       syncError=self.shelf.sync_error, loading=self.shelf.loading,
-                                      sleepUntil=self.shelf.sleep_until, saveError=self.shelf.save_error,
+                                      handoff=self.shelf.handoff, sleepUntil=self.shelf.sleep_until, saveError=self.shelf.save_error,
                                       restoreError=self.shelf.restore_error))
 
     @staticmethod

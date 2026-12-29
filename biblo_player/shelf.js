@@ -636,7 +636,7 @@ async function selectOutput(id, after, linked) {
   const active = speakers.connected || linked;
   const moving = active && active !== id;
   // A playing book follows the choice. A paused one waits there for Play.
-  const follow = !!(moving && !after && lastState?.playing && !lastState.finished);
+  const follow = moving && !after && lastState?.playing && !lastState.finished;
   let agreed;
   if (moving) {
     try {
@@ -649,7 +649,7 @@ async function selectOutput(id, after, linked) {
     }
     speakers.id = active;
     if (!await run("release", null, {timelineId:lastState?.timelineId, sleepUntil:lastState?.sleepUntil,
-      playing:follow}, {next:id})) return;
+      playing:!!lastState?.playing}, {next:id})) return;
   }
   speakers.id = id;
   if (speakers.listener) {
@@ -657,7 +657,9 @@ async function selectOutput(id, after, linked) {
   }
   showPlayer();
   after?.();
-  if (follow) run("resume", null, {}, {follow, agreed});
+  if (!follow) return;
+  if (lastState.handoff) run("resume", null, {}, {handoff:lastState.handoff, agreed});
+  else notice(errors.changed);
 }
 
 function choose(after) {
@@ -919,7 +921,7 @@ function play(action, book, options) {
   else start();
 }
 
-async function run(action, book, options = {}, {next, follow, agreed} = {}) {
+async function run(action, book, options = {}, {next, handoff, agreed} = {}) {
   if (command && action !== "stop") return;
   cancelQueueDrag();
   const seq = ++revision;
@@ -949,8 +951,7 @@ async function run(action, book, options = {}, {next, follow, agreed} = {}) {
         const pausedId = paused && !lastState?.playing &&
           (same || ["loan","preview"].includes(action)) ? timeline : undefined;
         const reply = await api("play", {action:"prepare", output, intent:action, id:book?.id,
-          pausedId, stage:stage || undefined, sleepUntil:lastState?.sleepUntil, fromTimeline:options.fromTimeline,
-          ...(follow && {follow, timelineId:timeline})});
+          pausedId, stage:stage || undefined, sleepUntil:lastState?.sleepUntil, fromTimeline:options.fromTimeline, handoff});
         if (!current()) throw new Error("cancel");
         if ((reply.native ? !same || !pausedId : !reply.ticket) || (reply.reuse && !pausedId))
           throw new Error("changed");
@@ -958,6 +959,8 @@ async function run(action, book, options = {}, {next, follow, agreed} = {}) {
         return reply;
       }, current, agreed);
       if (!current()) return;
+      // Another phone already started this source there. Leave that listen alone.
+      if (handoff && !ticket) throw new Error("changed");
       if (result === "native") {
         // The player resumes GO! on the speaker report, even if the phone leaves.
         const until = Date.now() + 3000;

@@ -23,6 +23,7 @@ class ProfilesUI(unittest.TestCase):
 
     def setUp(self):
         self.errors, self.actions, self.rooms = [], [], []
+        self.handoff = "move"
         a, b = speakers(), speakers(ROOM)
         b[MA]["attributes"].update(source="Biblo GO! 2", media_content_id=SECOND)
         b[AUDIO]["attributes"].update(media_title="Vitello - Biblo GO!", media_album_name="Biblo GO! 2")
@@ -106,7 +107,7 @@ class ProfilesUI(unittest.TestCase):
                 return route.fulfill(json={"ticket":"prepared"})
             if route.request.post_data_json["action"] == "release":
                 room.update(output=None, held=True)
-                return route.fulfill(json=dict(room, loaded=True, playing=False, queue=[]))
+                return route.fulfill(json=dict(room, loaded=True, playing=False, queue=[], handoff=self.handoff))
             output = route.request.post_data_json["output"]
             if self.rooms[not second]["output"] == output:
                 self.rooms[not second].update(output=None, held=True)
@@ -385,7 +386,42 @@ class ProfilesUI(unittest.TestCase):
         expect(self.ui.locator("#toggle[aria-label=Pause]")).to_be_enabled()
         release, prepare = (data for _, data in self.actions[:2])
         self.assertEqual((release["timelineId"], release["sleepUntil"], release["playing"]), ("track0", deadline, True))
-        self.assertEqual((prepare["timelineId"], prepare["sleepUntil"], prepare["follow"]), ("track0", deadline, True))
+        self.assertEqual((prepare["sleepUntil"], prepare["handoff"]), (deadline, "move"))
+
+    def test_nothing_follows_when_someone_else_acted_during_the_move(self):
+        # The server revoked the move, or another phone already plays this source there.
+        for handoff in (None, "move"):
+            with self.subTest(handoff=handoff):
+                self.idle(1)
+                self.handoff = handoff
+                held = []
+                self.page.route("**/play", held.append, times=1)
+                self.choose("Nest Mini")
+                expect(self.ui.locator("#playback")).to_have_text("Skifter højttaler…")
+                if handoff:
+                    # Stopping the old speaker is when the other phone's stream shows.
+                    self.page.evaluate("""([from, to]) => {
+                        const call = hass.callService;
+                        hass.callService = async (...args) => {
+                            await call(...args);
+                            if (args[1] === 'media_stop') for (let i = 0; i < 2; i++) {
+                                const old = hass.states[from[i]], next = hass.states[to[i]];
+                                next.state = 'playing';
+                                next.attributes = {...old.attributes, media_content_id:i ? window.stream : old.attributes.media_content_id};
+                            }
+                        };
+                        window.stream = hass.states[to[1]].attributes.media_content_id;
+                    }""", [[MA, AUDIO], [ROOM, MINI]])
+                self.serve(held[0])
+                expect(self.ui.locator("#notice")).to_contain_text("har ændret sig")
+                self.assertEqual(self.commands(), [("release", MA)] * (2 if handoff else 1))
+                self.assertNotIn("play_media", [c[1] for c in self.page.evaluate("calls")])
+                if not handoff:
+                    self.rooms[0].update(output=MA, held=False)
+                    self.page.evaluate("ids => ids.forEach(id => hass.states[id].state = 'playing')", [MA, AUDIO])
+                    self.page.frame(name="shelf").evaluate("sync()")
+                    expect(self.ui.locator("#output")).to_contain_text("Nest Audio")
+                    expect(self.ui.locator("#playback")).to_have_text("Afspiller")
 
     def test_an_unavailable_speaker_never_interrupts_the_book(self):
         for entity in (ROOM, MINI):

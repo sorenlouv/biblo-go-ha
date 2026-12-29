@@ -83,7 +83,8 @@ test("an idle MA player cannot silently replace a playing Cast receiver", async 
   }
 });
 test("starts over a paused speaker or an agreed replacement without asking", async () => {
-  for (const [state, change, starts] of [["paused",false,true],["playing",false,true],["playing",true,false]]) {
+  for (const [state, change, starts] of [["paused",null,true],["playing",null,true],
+    ["playing",[id,"media_content_id"],false],["playing",[castAudio,"media_title"],false]]) {
     let asked = 0;
     const {calls, speakers, hass} = mount({globals:{window:{confirm:() => {asked++; return false;}}}});
     Object.defineProperty(speakers, "hass", {value:hass});
@@ -91,7 +92,7 @@ test("starts over a paused speaker or an agreed replacement without asking", asy
     hass.states[castAudio] = {state, attributes:{app_name:"Music Assistant", media_title:"Biblo GO! 2"}};
     const agreed = speakers.playing(id);
     // An answer about one story never covers the next.
-    if (change) hass.states[id].attributes.media_content_id = "newer";
+    if (change) hass.states[change[0]].attributes[change[1]] = "newer";
     const start = speakers.connect(async () => ({ticket:"book"}), () => true, agreed);
     if (starts) assert.equal(await start, true);
     else await assert.rejects(start, /cancel/);

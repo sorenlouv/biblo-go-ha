@@ -147,6 +147,7 @@ class Shelf:
     def intervene(self):
         self.serial += 1
         self.stopped = False
+        self.handoff = None
         self.discard(self.prepared)
         self.rescue.cancel()
 
@@ -180,6 +181,7 @@ class Shelf:
         if self.rescue.key:
             self.intervene()
         self.cleanup_pause = False
+        self.handoff = None
         self.discard(self.prepared)
         self.paused_point = self.native = None
         self.current = None
@@ -841,7 +843,7 @@ class Shelf:
         page = state = None
         with suppress(BrowserError, TimeoutError):
             page = self.remote.page
-            if action == "seek" or action == "timer" and data["minutes"]:
+            if action in ("seek", "release") or action == "timer" and data["minutes"]:
                 # Bounded: a valid request must still cancel a recovery promptly.
                 # Without a reading, the locked handler decides as before.
                 async with asyncio.timeout(.5):
@@ -860,14 +862,16 @@ class Shelf:
         held = self.rescue.held
         bound = None if held else self.link.player
         unrestored = self.restore_error and not held
-        if action == "release" or action == "prepare" and data.get("follow"):
-            # Another phone, a tap or the sleep timer can act before the book moves.
+        if action == "release":
+            # Another phone, a tap or the timer may have acted since this phone last looked.
             seen = None if page is None or moved else self.timeline_id
             linked = self.prepared.output if self.prepared else bound
             if (self.loading or data.get("timelineId") != seen or data.get("sleepUntil") != self.sleep_until
-                    or linked not in ((output, None) if action == "release" else (None,))
-                    or action == "release" and data.get("playing") and self.paused_at is not None):
+                    or linked not in (output, None) or state and state["playing"] != data.get("playing")):
                 return fail("changed")
+        if "handoff" in data and (not self.handoff or data["handoff"] != self.handoff):
+            # Each move allows one automatic start. Any later command or timer revokes it.
+            return fail("changed")
         if action == "timer" and state and not state["loaded"]:
             return fail("book")
         if action == "seek":
@@ -1062,6 +1066,8 @@ class Shelf:
                         # The next speaker never got the last seconds buffered on this one.
                         self.replay_pending = True
                     self.stopped = action == "stop" and serial == self.serial
+                    if action == "release" and serial == self.serial:
+                        self.handoff = secrets.token_hex(12)
                 elif action == "timer":
                     if minutes and not (await player_state(page))["loaded"]:
                         return fail("book")

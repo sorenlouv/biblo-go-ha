@@ -238,7 +238,7 @@ def change_room(browser):
         requests.append((body["action"], body["output"]))
         if body["action"] == "prepare":
             return {"ticket": TICKET, "sleepUntil": None}
-        playback["playing"] = body["action"] == "resume"
+        playback.update(playing=body["action"] == "resume", handoff="move" if body["action"] == "release" else None)
         return playback
 
     page, frame, errors = start(browser, 412, states, SOURCE, playback=playback, on_play=handle)

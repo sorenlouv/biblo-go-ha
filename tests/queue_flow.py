@@ -166,8 +166,7 @@ class QueueFlow(StartupFixture):
         return json.loads(result.body)
 
     def follow(self, state):
-        return self.prepare(intent="resume", output=MINI, id=None, follow=True,
-                            timelineId=state["timelineId"], sleepUntil=state["sleepUntil"])
+        return self.prepare(intent="resume", output=MINI, id=None, handoff=state["handoff"])
 
     async def test_moving_to_another_speaker_keeps_queue_timer_and_place(self):
         await self.edit()
@@ -182,7 +181,7 @@ class QueueFlow(StartupFixture):
         self.assertEqual(self.s.sleep_until, self.deadline)
         self.assertEqual(self.saved(), 610)
         # A second change of mind must not rewind the saved place further.
-        await self.release(output=MINI, playing=False)
+        state = await self.release(output=MINI, playing=False)
         reply = await self.follow(state)
         result = await self.s.play(dict(action="resume", output=MINI, ticket=reply["ticket"]))
         self.assertEqual(result.status, 200)
@@ -209,7 +208,10 @@ class QueueFlow(StartupFixture):
         await self.release(409)
         self.ready.set()
         self.assertEqual((await starting).status, 200)
-        # A tap on the speaker came first. Do not carry a paused book on playing.
+        # A tap on the speaker came first. Neither carry a paused book on
+        # playing nor silence one that has just been resumed.
+        self.page = self.remote.page
+        await self.release(409, playing=False)
         await self.event("playing", "paused")
         await self.release(409)
         await self.release(playing=False)
@@ -219,7 +221,25 @@ class QueueFlow(StartupFixture):
         self.s.sleep_until = time.time() - 1
         await self.s.check_timer()
         self.assertEqual(await self.follow(state), {"error": "changed"})
-        state = dict(state, sleepUntil=None)
+        self.assertEqual(await self.follow(dict(handoff=None)), {"error": "changed"})
+        await self.start()
+        state = await self.release()
+        await self.s.play(dict(action="stop"))
+        self.assertEqual(await self.follow(state), {"error": "changed"})
+        await self.start()
+        # A Stop that arrives while the move still pauses GO! also wins.
+        async with self.remote.lock:
+            moving = asyncio.create_task(self.release())
+            serial = self.s.serial
+            await until(lambda: self.s.serial != serial)
+            stopping = asyncio.create_task(self.s.play(dict(action="stop")))
+            await until(lambda: self.s.serial != serial + 1)
+        state = await moving
+        await stopping
+        self.assertIsNone(state["handoff"])
+        self.assertTrue(self.s.stopped)
+        await self.start()
+        state = await self.release()
         other = await self.prepare(intent="resume", output=NEST, id=None)
         self.assertEqual(await self.follow(state), {"error": "changed"})
         result = await self.s.play(dict(action="resume", output=NEST, ticket=other["ticket"]))
@@ -229,7 +249,7 @@ class QueueFlow(StartupFixture):
         self.assertEqual(self.s.link.player, NEST)
 
     async def test_failed_pause_never_leaves_an_unheard_book_running(self):
-        for action in (dict(action="release", output=NEST, sleepUntil=self.deadline), dict(action="stop")):
+        for action in (dict(action="release", output=NEST, sleepUntil=self.deadline, playing=True), dict(action="stop")):
             with self.subTest(action=action["action"]):
                 with patch("shelf.press_pause", side_effect=BrowserError("")):
                     result = await self.s.play(dict(action, timelineId=self.s.timeline_id))

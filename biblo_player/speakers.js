@@ -195,7 +195,8 @@ class Speakers {
     const states = [id, this.outputs.get(id).cast].map(entity => this.hass?.states?.[entity]);
     if (states.some(s => !s || ["unknown", "unavailable"].includes(s.state))) throw new Error("speaker");
     if (states.every(s => ["idle", "off", "paused"].includes(s.state))) return null;
-    return JSON.stringify(states.map(s => s.attributes?.media_content_id));
+    // The next book in a queue keeps the stream but changes the title.
+    return JSON.stringify(states.map(s => [s.attributes?.media_content_id, s.attributes?.media_title]));
   }
 
   // One answer covers what played then, not something started since.
