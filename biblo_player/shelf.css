@@ -69,7 +69,7 @@ article:nth-child(3n) .cover {background:#e8a8703d}
 #empty svg {width:48px;height:48px;margin-bottom:16px}
 #empty p {margin-top:8px;font-size:16px}
 #empty .pill {width:max-content}
-#library-action,#outputs button:active {background:var(--button);color:white}
+#library-action,#outputs:not(.rooms) button:active {background:var(--button);color:white}
 main {padding-bottom:32px}
 body:has(footer.volume-only) {--footer-height:61px}
 body:has(footer:not([hidden])) main {padding-bottom:calc(var(--footer-height, 166px) + 32px + env(safe-area-inset-bottom))}

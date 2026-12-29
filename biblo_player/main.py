@@ -186,19 +186,35 @@ class Remote:
                                ("/play", self.shelf.play)):
             app.router.add_post(prefix + route, handler)
 
-    def room(self):
-        shelf = self.shelf
-        linked = shelf.link.player
-        bound = bool(linked and self.tabs and shelf.matches(self.page) and shelf.current)
-        return dict(**shelf.configuration(), output=linked, loading=shelf.loading or bool(shelf.prepared),
-                    book=shelf.current if bound else None, timelineId=shelf.timeline_id if bound else None,
-                    held=shelf.link.held, sleepUntil=shelf.sleep_until,
-                    playout=shelf.rescue.display()[0] if bound else None)
+    async def room(self):
+        s = self.shelf
+        # The picker can only resume the existing Cast session. A finished
+        # external timer invalidates the observer even if Cast stays paused.
+        resume = False
+        if (s.link.held and s.link.player and not self.lock.locked()
+                and not (s.loading or s.prepared or s.native) and self.tabs):
+            async with self.lock:
+                page, serial = self.page, s.serial
+                try:
+                    # A slow tab must not hold up controls on the other shelf.
+                    async with asyncio.timeout(.5):
+                        state = await shelf.player_state(page)
+                    resume = (s.unchanged_pause(page, state) and await s.rescue.confirm("paused")
+                              and serial == s.serial and bool(self.tabs) and self.page is page
+                              and not (s.sleep_until and s.sleep_until <= time.time()))
+                except (BrowserError, TimeoutError):
+                    pass
+        linked = s.link.player
+        bound = bool(linked and self.tabs and s.matches(self.page) and s.current)
+        return dict(**s.configuration(), output=linked, loading=s.loading or bool(s.prepared),
+                    book=s.current if bound else None, timelineId=s.timeline_id if bound else None,
+                    held=s.link.held, canResume=bool(resume), sleepUntil=s.sleep_until,
+                    playout=s.rescue.display()[0] if bound else None)
 
 
 def application(remotes):
     async def rooms(request):
-        return web.json_response({"rooms": [r.room() for r in remotes]})
+        return web.json_response({"rooms": await asyncio.gather(*(r.room() for r in remotes))})
 
     async def idle(request):
         return web.json_response({"idle": await all_idle(remotes)})
@@ -207,6 +223,17 @@ def application(remotes):
     app.cleanup_ctx.append(catalogue.lifecycle)
     for remote in remotes:
         remote.routes(app)
+    if len(remotes) == 1:
+        # A phone can still be on the retired shelf after a restart. Only
+        # redirect its page, never forward its commands to the first user.
+        async def home(request):
+            return web.Response(status=302, headers={"Location": "../"})
+
+        async def retired(request):
+            return web.json_response({"error": "retired"}, status=410)
+
+        app.router.add_get("/second/", home)
+        app.router.add_get("/second/status", retired)
     app.router.add_get("/rooms", rooms)
     app.router.add_get("/idle", idle)
     onboarding.register_setup(app, USERS, profiles=True)

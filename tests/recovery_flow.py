@@ -15,7 +15,7 @@ TEST_TIMER = "timer.example"
 
 from playback import PlayerFixture, BOOK, EDITION, OTHER, MINI, NEST
 from channel import Channel
-from main import listen
+from main import Remote, listen
 from speaker_sync import Reports
 from rescue import Rescue
 from test_cast_watch import source
@@ -334,6 +334,19 @@ class Flow(PlayerFixture):
         await self.s.checkpoint()
         self.assertIn("ticket", await self.prepare_resume())
         self.assertFalse(await self.playing())
+
+    async def test_picker_does_not_offer_resume_after_external_timer_finished(self):
+        await self.setup_player()
+        self.set_external_timer(time.time() + 30)
+        await self.hold_speaker()
+        self.remote.shelf, self.remote.tabs = self.s, [self.page]
+        self.assertTrue((await Remote.room(self.remote))["canResume"])
+        self.g.states[TEST_TIMER] = {"state":"idle"}
+        self.g.timer_finished(TEST_TIMER)
+        self.assertFalse((await Remote.room(self.remote))["canResume"])
+        self.assertTrue(self.s.link.held)
+        self.assertFalse(await self.playing())
+        self.assertFalse(self.link.calls)
 
     async def test_external_expiry_while_idle_without_a_pause_command(self):
         await self.setup_player()

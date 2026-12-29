@@ -1,6 +1,8 @@
 """Exercise both accounts on the same ingress and each isolated observer."""
 import json
 import os
+import socket
+import struct
 from pathlib import Path
 import subprocess
 import sys
@@ -140,6 +142,73 @@ class Ingress(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.first.signin.logout.assert_not_called()
         self.second.signin.logout.assert_awaited_once()
+
+    async def test_picker_resume_needs_unchanged_book_and_active_observer(self):
+        s = self.second.shelf
+        s.bound_url = "https://go.example.dk/playing"
+        s.bound_page = Mock(url=s.bound_url)
+        self.second.context.pages = [s.bound_page]
+        s.link.bind(B["player"])
+        s.link.held = True
+        s.current = dict(id="1", sample=True)
+        s.paused_point = (s.timeline_id, 10, 200)
+        s.rescue.confirm = AsyncMock(return_value=True)
+        state = dict(loaded=True, playing=False, position=10, duration=200)
+        self.enterContext(patch.object(main.shelf, "player_state", AsyncMock(return_value=state)))
+
+        async def can_resume():
+            result = await self.client.get("/rooms", headers=self.headers)
+            return (await result.json())["rooms"][1]["canResume"]
+
+        for flag in ("restore_error", "save_error", "need_pause", "completed"):
+            setattr(s, flag, True)
+            self.assertFalse(await can_resume())
+            setattr(s, flag, False)
+        s.rescue.confirm.assert_not_awaited()
+        self.assertTrue(await can_resume())
+        s.rescue.confirm.assert_awaited_once_with("paused")
+        s.rescue.confirm.return_value = False
+        self.assertFalse(await can_resume())
+        self.assertTrue(s.link.held)
+
+    async def test_retired_shelf_only_redirects_navigation(self):
+        single = main.Remote(Mock(pages=[]), Mock(), settings.profiles(SINGLE)[0])
+        client = TestClient(TestServer(main.application([single])))
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        self.assertEqual((await client.get("/second/")).status, 403)
+        result = await client.get("/second/", headers=self.headers, allow_redirects=False)
+        self.assertEqual((result.status, result.headers["Location"]), (302, "../"))
+        result = await client.get("/second/status", headers=self.headers)
+        self.assertEqual(result.status, 410)
+        for action in ("play", "login", "queue"):
+            result = await client.post("/second/" + action, headers=self.headers, json={"action":"stop"})
+            self.assertEqual(result.status, 404)
+
+    async def test_local_restore_waits_for_the_second_account(self):
+        local = self.first.signin
+        local.prepare = AsyncMock()
+        peer = self.second.signin
+        reader, writer = Mock(), Mock()
+        reader.readline = AsyncMock(return_value=b"restore\n")
+        writer.drain = AsyncMock()
+        writer.get_extra_info.return_value.getsockopt.return_value = struct.pack("3i", 1, 0, 0)
+        self.enterContext(patch.object(socket, "SO_PEERCRED", 17, create=True))
+        for signing_in in (False, True):
+            peer.pending = Mock() if signing_in else None
+            peer.idle.return_value = signing_in
+            writer.write.reset_mock()
+            await main.local_login.serve(local, reader, writer, others=[peer])
+            self.assertEqual(json.loads(writer.write.call_args.args[0])["state"], "busy")
+        local.prepare.assert_not_awaited()
+
+    async def test_validate_large_speaker_list(self):
+        speakers = [dict(A, fast=False, label="A"*80, ma_id=f"p{i}", cast_uuid=f"00000000-0000-4000-8000-{i:012d}",
+                         player=f"media_player.p{i}", cast=f"media_player.c{i}") for i in range(10, 20)]
+        options = dict(DUAL, speakers=[A, B, *speakers])
+        self.assertGreater(len(json.dumps(options)), 2048)
+        result = await self.client.post("/validate", headers=self.headers, json=options)
+        self.assertEqual(result.status, 200)
 
     async def test_validate_only_existing_users(self):
         for users, status in [(["demo"], 200), (["different"], 400)]:

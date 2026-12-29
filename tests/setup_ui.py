@@ -55,7 +55,9 @@ class SetupUI(unittest.TestCase):
         self.disconnect = self.replace = False
         self.cast_available = True
         self.player_type = "player"
-        self.progress = False
+        self.progress = self.dual_setup = False
+        self.stale_rooms = None
+        self.room_reads = 0
         self.completion_event = False
         self.fields = list(RECEIVER)
         self.cast = PAIR["cast_uuid"]
@@ -124,13 +126,17 @@ class SetupUI(unittest.TestCase):
                                         "values":{"allow_audio_analysis":{"value":False}}},
                 "music/live_sources":[{"name":"Biblo GO!", "id":EXAMPLE["source"]}],
             }
-            if self.profiles:
+            if self.profiles or self.dual_setup:
                 second = EXAMPLE["speakers"][1]
                 responses["players/all"].append(dict(player_id=second["ma_id"], type="player",
                     protocols=[dict(domain="chromecast", protocol_id=second["cast_uuid"])]))
-                done["result"]["instance_id"] = SECOND
-                responses["config/providers/get"]["name"] = "Biblo GO! 2"
                 responses["music/live_sources"].append(dict(name="Biblo GO! 2", id=SECOND_SOURCE))
+                if self.profiles or self.writes.count("config/providers/setup") == 2:
+                    responses["config/providers/setup"]["flow_id"] = "test2"
+                    done.update(flow_id="test2", result={"instance_id":SECOND})
+                    working["flow_id"] = "test2"
+                if args.get("instance_id") == SECOND:
+                    responses["config/providers/get"]["name"] = "Biblo GO! 2"
             ws.send(json.dumps({"event":"notification"}))
             ws.send(json.dumps({"message_id":msg["message_id"], "result":responses[command]}))
             if self.progress and command == "config/flows/submit":
@@ -163,6 +169,13 @@ class SetupUI(unittest.TestCase):
             except ValueError:
                 return route.fulfill(status=400)
             return route.fulfill(json={"valid": True})
+        if name == "rooms" and self.started:
+            self.room_reads += 1
+            options = self.stale_rooms or self.options
+            self.stale_rooms = None
+            return route.fulfill(json={"rooms":[
+                dict(source=p.source, speakers=dict(p.display(options["ma_origin"]), listener=p.name))
+                for p in settings.profiles(options)]})
         if name == "status" and self.started:
             return route.fulfill(json={"ready": True, "speakers":{"listener":self.options.get("first_name")}})
         if self.started and name == "second/":
@@ -240,11 +253,13 @@ class SetupUI(unittest.TestCase):
                       second_player=EXAMPLE["speakers"][1]["player"])
         self.receivers.append(dict(name="Biblo GO! 2", instance_id=SECOND))
         self.transport = dict(RECEIVER, bind_port=6981, vban_stream_name="Biblo2")
+        self.stale_rooms = self.options.copy()
         self.ui.locator("#room").select_option(PAIR["player"])
         expect(self.ui.locator("#first-rooms")).to_have_text("Speaker B")
         self.submit()
         expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=6000)
         self.assertEqual(self.writes, ["config/flows/abort", "options", "restart"])
+        self.assertEqual(self.room_reads, 2)
         self.assertEqual(self.options["second_player"], PAIR["player"])
         self.assertEqual(self.options["source"], EXAMPLE["source"])
 
@@ -256,6 +271,37 @@ class SetupUI(unittest.TestCase):
         expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=6000)
         self.assertEqual(self.writes, ["options", "restart"])
         self.assertEqual(settings.profiles(self.options), settings.profiles(EXAMPLE))
+
+    def test_reconfigure_both_sources_with_independent_completion_events(self):
+        # The first flow finishes by event. The second requires a poll.
+        self.options = dict(EXAMPLE, setup=True, first_name="Alma", second_name="Max",
+                            second_player=EXAMPLE["speakers"][1]["player"], second_source="")
+        self.dual_setup = self.progress = self.completion_event = True
+        self.open()
+        self.submit()
+        expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=7000)
+        self.assertIn(("config/flows/get", {"flow_id":"test2"}), self.requests)
+        self.assertEqual([(a["instance_id"], a["values"]["name"]) for cmd, a in self.requests
+                          if cmd == "config/providers/save"], [(INSTANCE, "Biblo GO!"), (SECOND, "Biblo GO! 2")])
+        self.assertEqual(self.options["second_source"], SECOND_SOURCE)
+        self.assertEqual(self.options["source"], EXAMPLE["source"])
+
+    def test_reconfigure_missing_second_speaker_requires_confirmation(self):
+        self.options = dict(EXAMPLE, setup=True, first_name="Alma", second_name="Max",
+                            second_player=EXAMPLE["speakers"][1]["player"], second_source=SECOND_SOURCE)
+        self.receivers = [dict(name="Biblo GO!", instance_id=INSTANCE)]
+        self.open()
+        self.ui.locator("#remove").check()
+        self.page.once("dialog", lambda dialog: dialog.dismiss())
+        self.submit()
+        expect(self.ui.locator("#status")).to_contain_text("afbrudt")
+        self.assertFalse(self.writes)
+        self.page.once("dialog", lambda dialog: dialog.accept())
+        self.submit()
+        expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=6000)
+        self.assertEqual(self.options["speakers"], [PAIR])
+        self.assertTrue(all(self.options[key] == "" for key in settings.PROFILE_FIELDS))
+        self.assertEqual(self.writes, ["config/flows/abort", "options", "restart"])
 
     def test_from_empty_to_player(self):
         self.open()

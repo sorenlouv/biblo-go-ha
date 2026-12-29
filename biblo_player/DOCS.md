@@ -34,6 +34,10 @@ højttalere** kan du bytte højttalere eller vælge **Brug kun den første
 konto igen**. Log først ud af den anden konto, hvis du vil afslutte dens
 session. Deaktivering bevarer kontoens profil, bogmærker og lydkilde.
 
+Hvis en højttaler er gået i stykker, kan du fjerne den under **Vis opsætning**.
+Mangler en konto derefter en højttaler, beder appen dig bekræfte, at du vil
+fortsætte med den første konto alene.
+
 Den anden konto bruger sin egen afspiller og en separat VBAN-modtager
 i Music Assistant, **Biblo GO! 2** på lokal UDP-port 6981. Opsætningen
 opretter modtageren, hvis den mangler. Den første bruger fortsat port 6980.

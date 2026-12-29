@@ -71,7 +71,12 @@ async function musicAssistant(hass) {
   };
   async function call(command, args = {}) {
     check(!pending && socket.readyState === WebSocket.OPEN, unavailable);
-    if (command === "config/flows/submit") flowId = args.flow_id;
+    if (command === "config/flows/submit") {
+      // A single socket can create both receivers. Each submission owns
+      // its completion event, including one that arrives before the reply.
+      flowId = args.flow_id;
+      completed = null;
+    }
     const message_id = String(++sequence);
     socket.send(JSON.stringify({message_id, command, args}));
     const result = await wait(message_id, command === "config/flows/submit" ? 140000 : 20000);
@@ -150,7 +155,7 @@ async function ensureSource(call, second = false) {
     }
     for (const item of unnamed) {
       if (!await matchesReceiver(call, item.instance_id, receiver)) continue;
-      check(!instance_id, "Flere VBAN-modtagere bruger Biblo. Giv den ønskede navnet " + name + " i Music Assistant.");
+      check(!instance_id, "Flere VBAN-modtagere bruger " + receiver.vban_stream_name + ". Giv den ønskede navnet " + name + " i Music Assistant.");
       instance_id = item.instance_id;
     }
     instance_id ||= await createSource(call, receiver);
@@ -162,13 +167,13 @@ async function ensureSource(call, second = false) {
     const source = await call("config/providers/get", {instance_id});
     if (source.status === "loaded" && source.name === name) {
       check(source.values?.allow_audio_analysis?.value === false,
-        "Slå lydanalyse fra for Biblo GO! i Music Assistant.");
+        "Slå lydanalyse fra for " + name + " i Music Assistant.");
       const live = await call("music/live_sources");
       if (live.some(item => item.id === uri && item.name === name)) return uri;
     }
     await sleep(500);
   }
-  throw new SetupError("Lydkilden Biblo GO! er ikke klar i Music Assistant. Prøv igen.");
+  throw new SetupError("Lydkilden " + name + " er ikke klar i Music Assistant. Prøv igen.");
 }
 
 // Pair by physical Cast UUID only. Names, areas and list order are not identities.
@@ -297,11 +302,16 @@ async function setup() {
       // The restarted player may still be starting Firefox.
       for (let attempt = 0; attempt < 45; attempt++) {
         await sleep(2000);
-        const ready = await fetch("status", {cache:"no-store"}).catch(() => null);
+        const ready = await fetch(user.profiles ? "rooms" : "status", {cache:"no-store"}).catch(() => null);
         if (ready?.ok && ready.headers.get("content-type")?.includes("application/json")) {
           if (user.profiles) {
-            const state = await ready.json();
-            if ((state.speakers?.listener || "") !== (options.first_name || "")) continue;
+            const {rooms} = await ready.json();
+            if (rooms?.length !== (options.second_player ? 2 : 1) ||
+                rooms[0].source !== options.source ||
+                (rooms[0].speakers.listener || "") !== (options.first_name || "")) continue;
+            if (options.second_player && (rooms[1].source !== options.second_source ||
+                rooms[1].speakers.listener !== options.second_name ||
+                rooms[1].speakers.outputs[0]?.player !== options.second_player)) continue;
             location.replace(options.second_player && !initial.second_player ? "second/#konto" : "./");
           } else location.reload();
           return;
@@ -410,9 +420,14 @@ async function setup() {
         if (initial.second_player) {
           const old = previous.find(p => p.player === initial.second_player);
           const next = speakers.find(p => p.ma_id === old?.ma_id && p.cast_uuid === old.cast_uuid);
-          check(next && speakers.length >= 2, "Behold en højttaler til hver konto, eller slå den anden konto fra på boghylden.");
-          Object.assign(options, {first_name:initial.first_name, second_name:initial.second_name,
-            second_player:next.player, second_source:initial.second_source});
+          if (next && speakers.length >= 2) {
+            Object.assign(options, {first_name:initial.first_name, second_name:initial.second_name,
+              second_player:next.player, second_source:"vban_receiver--Pending2://audio_source/main"});
+          } else {
+            check(window.confirm("Der mangler en højttaler til en af kontiene. Brug kun den første konto igen? " +
+              "Den anden kontos profil, bogmærker og lydkilde bevares."), "Opsætningen blev afbrudt.");
+            Object.assign(options, {first_name:"", second_name:"", second_player:"", second_source:""});
+          }
         }
         // Check the complete configuration before creating anything.
         const candidate = {...options, source:"vban_receiver--Pending://audio_source/main"};

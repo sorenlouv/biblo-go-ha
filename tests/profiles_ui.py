@@ -147,7 +147,7 @@ class ProfilesUI(unittest.TestCase):
         self.picker()
         self.ui.get_by_role("button", name="Pause · Nest Mini").tap()
         expect(self.ui.locator("#picker")).not_to_be_visible()
-        self.rooms[1]["held"] = True
+        self.rooms[1].update(held=True, canResume=True)
         self.picker()
         self.ui.get_by_role("button", name="Afspil · Nest Mini").tap()
         expect(self.ui.locator("#picker")).not_to_be_visible()
@@ -155,6 +155,122 @@ class ProfilesUI(unittest.TestCase):
             ["media_player", verb, {"entity_id":MINI}] for verb in ("media_pause","media_play")])
         expect(self.ui.locator("#output")).to_contain_text("Nest Audio")
         self.assertFalse(self.actions)
+
+    def pause_second(self):
+        self.rooms[1].update(held=True, canResume=True)
+        self.page.evaluate("ids => ids.forEach(id => hass.states[id].state = 'paused')", [ROOM, MINI])
+
+    def test_pressed_room_buttons_keep_their_text_colour(self):
+        self.picker()
+        for selector in (".select-room", ".room-action"):
+            button = self.ui.locator("#outputs " + selector).first
+            normal = button.evaluate("b => getComputedStyle(b).color")
+            button.hover()
+            self.page.mouse.down()
+            self.assertTrue(button.evaluate("b => b.matches(':active')"))
+            self.assertEqual(button.evaluate("b => getComputedStyle(b).color"), normal)
+            self.page.mouse.move(0, 0)
+            self.page.mouse.up()
+        self.assertFalse(self.page.evaluate("calls.length"))
+
+    def test_external_timer_expires_before_tap(self):
+        self.pause_second()
+        self.page.evaluate("""hass.states['timer.example'] = {state:'active', last_updated:'before',
+            attributes:{finishes_at:new Date(Date.now()+60000).toISOString()}}""")
+        self.picker()
+        self.page.evaluate("hass.states['timer.example'] = {state:'idle', last_updated:'after'}")
+        self.ui.get_by_role("button", name="Afspil · Nest Mini").tap()
+        expect(self.ui.locator("#notice")).to_contain_text("Nest Mini")
+        self.assertFalse(self.page.evaluate("calls.length"))
+
+    def test_resume_permission_lost_before_and_after_opening(self):
+        self.pause_second()
+        self.picker()
+        self.rooms[1]["canResume"] = False
+        self.ui.get_by_role("button", name="Afspil · Nest Mini").tap()
+        expect(self.ui.locator("#notice")).to_contain_text("Nest Mini")
+        self.picker()
+        expect(self.ui.locator("#outputs")).to_contain_text("Tjek højttaler")
+        expect(self.ui.get_by_role("button", name="Afspil · Nest Mini")).to_have_count(0)
+        self.assertFalse(self.page.evaluate("calls.length"))
+
+    def test_return_to_a_specific_idle_speaker_on_a_shared_shelf(self):
+        self.picker()
+        self.ui.locator("#outputs .select-room", has_text="Nest Mini").tap()
+        expect(self.ui.locator("#mine")).to_have_text("Max’ lån")
+        first = self.rooms[0]
+        first.update(book=None, output=None, timelineId=None)
+        first["speakers"]["outputs"].append(dict(label="Stue", player="media_player.third", cast="media_player.cast_c"))
+        self.page.evaluate("""ids => ids.forEach(id => hass.states[id] = {state:'idle',attributes:{}})""",
+                           [MA, AUDIO, "media_player.third", "media_player.cast_c"])
+        self.ui.locator("#output").tap()
+        expect(self.ui.locator("#outputs .select-room")).to_have_count(3)
+        self.ui.locator("#outputs .select-room", has_text="Stue").tap()
+        expect(self.ui.locator("#mine")).to_have_text("Almas lån")
+        expect(self.ui.locator("#output")).to_contain_text("Stue")
+        self.ui.locator("#output").tap()
+        self.ui.locator("#outputs .select-room", has_text="Nest Audio").tap()
+        expect(self.ui.locator("#output")).to_contain_text("Nest Audio")
+        self.assertFalse(self.page.evaluate("calls.length"))
+        self.assertFalse(self.actions)
+
+    def test_signing_in_a_second_listener_does_not_touch_the_first(self):
+        room = self.rooms[1]
+        room.update(book=None, output=None, timelineId=None, sleepUntil=None)
+        self.page.evaluate("ids => ids.forEach(id => hass.states[id].state = 'idle')", [ROOM, MINI])
+        steps = []
+
+        def login(route):
+            data = route.request.post_data_json
+            steps.append(data["action"])
+            if data == {"action":"prepare"}:
+                return route.fulfill(json=dict(state="ready", ticket="fixture", library="Testby"))
+            self.assertEqual(data, dict(action="submit", ticket="fixture", user="test-id", pin="test-code"))
+            return route.fulfill(json=dict(state="signed-in"))
+
+        self.page.route("**/second/books", lambda r: r.fulfill(status=409, json={"error":"login"}), times=1)
+        self.page.route("**/second/login", login)
+        self.ui.locator(".account").tap()
+        self.ui.locator("#listeners button", has_text="Max").tap()
+        expect(self.ui.locator("#branch")).to_have_text("Testby")
+        self.ui.locator("#borrower").fill("test-id")
+        self.ui.locator("#pin").fill("test-code")
+        self.ui.locator("#signin [type=submit]").tap()
+        expect(self.ui.locator("#cards")).to_contain_text("Vitello")
+        expect(self.ui.locator("#pin")).to_have_value("")
+        self.picker()
+        self.ui.locator("#outputs .select-room", has_text="Nest Audio").tap()
+        expect(self.ui.locator("#now strong")).to_have_text("Villads i Valby")
+        self.assertEqual(steps, ["prepare", "submit"])
+        self.assertFalse(self.actions)
+        self.assertFalse(self.page.evaluate("calls.length"))
+
+    def test_idle_signed_in_account_waits_for_loans(self):
+        room = self.rooms[1]
+        room.update(book=None, output=None, timelineId=None, sleepUntil=None)
+        delayed = []
+        self.page.route("**/second/books", delayed.append)
+        self.ui.locator(".account").tap()
+        with self.page.expect_request("**/second/books"):
+            self.ui.locator("#listeners button", has_text="Max").tap()
+        expect(self.ui.locator("#mine")).to_have_text("Max’ lån")
+        expect(self.ui.locator("#account")).not_to_be_visible()
+        delayed[0].fulfill(json=dict(room, books=[], points={}))
+        expect(self.ui.locator("#logout")).to_be_visible()
+        self.assertFalse(self.actions)
+
+    def test_disabled_second_shelf_returns_to_first(self):
+        self.picker()
+        self.ui.locator("#outputs .select-room", has_text="Nest Mini").tap()
+        expect(self.ui.locator("#mine")).to_have_text("Max’ lån")
+        self.page.route("**/second/status", lambda route: route.fulfill(status=410, json={"error":"retired"}))
+        self.rooms[0]["speakers"].pop("listener")
+        self.page.frame(name="shelf").evaluate("void sync()")
+        expect(self.ui.locator("#mine")).to_have_text("Mine lån")
+        expect(self.ui.locator("#now strong")).to_have_text("Villads i Valby")
+        self.assertTrue(self.page.frame(name="shelf").url.endswith("/remote/"))
+        self.assertFalse(self.actions)
+        self.assertFalse(self.page.evaluate("calls.length"))
 
     def test_stale_book_and_replaced_stream(self):
         for change in ("timeline", "stream"):

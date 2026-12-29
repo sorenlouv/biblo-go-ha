@@ -76,6 +76,8 @@ async function api(path, body, signal) {
   }
   const response = await fetch(path, options);
   const data = await response.json();
+  if (path === "status" && response.status === 410 && data.error === "retired")
+    location.replace("../");
   if (!response.ok || data.error) throw new Error(data.error || "offline");
   return data;
 }
@@ -101,7 +103,27 @@ if (location.protocol === "http:") {
   $("#privacy").textContent += " Med HTTP sendes de ukrypteret til Home Assistant.";
 }
 const logoutButton = $("#logout");
-let attempt, hasAccount = false, loggingOut = false;
+let attempt, hasAccount = false, loggingOut = false, loginRequests = 0;
+function updateAddAccount() {
+  $("#add-account").hidden = !!loginRequests || !speakers.hass?.user?.is_admin ||
+    !!speakers.listener || speakers.outputs.size < 2;
+}
+async function loginRequest(body) {
+  loginRequests++;
+  updateAddAccount();
+  try {
+    return await api("login", body);
+  } finally {
+    loginRequests--;
+    updateAddAccount();
+  }
+}
+$("#add-account").onclick = async event => {
+  event.preventDefault();
+  if (loginRequests) return;
+  await dismissLogin();
+  location.assign("profiles");
+};
 function hidePin(hidden) {
   pin.type = hidden ? "password" : "text";
   $("#reveal").textContent = hidden ? "Vis" : "Skjul";
@@ -116,7 +138,7 @@ function cancelLogin(current) {
   if (!current?.ticket) return Promise.resolve();
   const ticket = current.ticket;
   current.ticket = null;
-  return api("login", {action:"cancel", ticket}).catch(() => {});
+  return loginRequest({action:"cancel", ticket}).catch(() => {});
 }
 function dismissLogin() {
   const previous = attempt;
@@ -155,7 +177,7 @@ logoutButton.onclick = async () => {
   const before = revision;
   clearTimeout(poll);
   loginMessage("Logger ud…");
-  const reply = await api("login", {action:"logout"}).catch(() => ({}));
+  const reply = await loginRequest({action:"logout"}).catch(() => ({}));
   loggingOut = false;
   // Only release the speaker when the server actually closed the player.
   if (reply.stopped && before === revision) {
@@ -195,7 +217,7 @@ async function openLogin() {
   if (!account.open) account.showModal();
   borrower.focus();
   try {
-    const reply = await api("login", {action:"prepare"});
+    const reply = await loginRequest({action:"prepare"});
     if (reply.state === "ready") current.ticket = reply.ticket;
     if (attempt !== current || !account.open) return cancelLogin(current);
     if (reply.state === "signed-in" || reply.state === "unknown") {
@@ -237,7 +259,7 @@ signin.onsubmit = async event => {
   if (!current?.ticket || loginButton.disabled || !signin.reportValidity()) return;
   const ticket = current.ticket;
   current.ticket = null;
-  const result = api("login", {action:"submit", ticket, user:borrower.value, pin:pin.value});
+  const result = loginRequest({action:"submit", ticket, user:borrower.value, pin:pin.value});
   clearLogin();
   signin.hidden = true;
   $("#branch").textContent = "Logger ind…";
@@ -924,8 +946,9 @@ window.addEventListener("pageshow", event => {
   if (event.persisted) { sync(); library(true); }
 });
 const initialStatus = sync();
-if (location.hash === "#konto") initialStatus.then(state => {
+const initialLibrary = library();
+if (location.hash === "#konto") Promise.all([initialStatus, initialLibrary]).then(([state]) => {
+  if (location.hash !== "#konto") return;
   navigate("#laan");
-  if (state?.speakers.listener) accountLogin();
+  if (state?.speakers.listener && !document.querySelector("dialog[open]")) accountLogin();
 });
-library();

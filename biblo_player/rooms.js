@@ -11,7 +11,7 @@ function configureShelf(data) {
     return;
   }
   const admin = speakers.hass?.user?.is_admin;
-  $("#add-account").hidden = !admin || !!speakers.listener || speakers.outputs.size < 2;
+  updateAddAccount();
   if (!speakers.listener) return;
   if (location.hash.startsWith("#rum-")) {
     const index = Number(location.hash.slice(5));
@@ -51,25 +51,32 @@ async function roomList(signal) {
 async function roomTap(remote, room, paused, visible, unchanged) {
   const target = remote.target(paused ? 16384 : 1);
   if (!visible() || !unchanged() || !target?.stream) throw new Error("changed");
-  const timer = remote.outputs.get(remote.id).timer;
-  const stamp = timer && remote.hass.states[timer]?.last_updated;
   const timeout = AbortSignal.timeout(2500);
   await remote.verifyIdentity(unchanged);
   const fresh = (await roomList(timeout))[Number(remote.second)];
   if (!visible() || !unchanged() || fresh.loading || !fresh.timelineId ||
       fresh.timelineId !== room.timelineId || fresh.output !== remote.id || fresh.source !== remote.source ||
-      fresh.held !== paused || fresh.sleepUntil !== room.sleepUntil ||
+      fresh.held !== paused || (paused && !fresh.canResume) || fresh.sleepUntil !== room.sleepUntil ||
       fresh.sleepUntil && fresh.sleepUntil * 1000 <= Date.now() ||
       remote.hass.states[remote.id]?.state !== (paused ? "paused" : "playing") ||
       remote.target(paused ? 16384 : 1)?.stream !== target.stream) throw new Error("changed");
-  if (timer && paused) {
-    const t = remote.hass.states[timer];
-    if (t?.last_updated !== stamp || t?.state !== "idle" &&
-        !(t?.state === "active" && Date.parse(t.attributes.finishes_at) > Date.now()))
-      throw new Error("changed");
-  }
   if (paused) await remote.resume(target, visible);
   else await remote.pauseVerified(remote.hass.states[remote.id]);
+}
+
+// Include the timer as it appeared when the user saw Play, even if it
+// finishes before the tap. A timer change must never prevent Pause.
+function resumeGuard(remote, item, room) {
+  if (!room.canResume) return () => false;
+  const timer = () => remote.hass?.states?.[item.timer];
+  const stamp = timer()?.last_updated, state = timer()?.state;
+  return () => {
+    if (room.sleepUntil && room.sleepUntil * 1000 <= Date.now()) return false;
+    if (!item.timer) return true;
+    const t = timer();
+    return t?.last_updated === stamp && t?.state === state &&
+      (state === "idle" || state === "active" && Date.parse(t.attributes?.finishes_at) > Date.now());
+  };
 }
 
 let roomView;
@@ -101,6 +108,7 @@ async function showRooms(accounts) {
         const book = linked && room.book;
         const state = remote.isLive(remote.hass?.states?.[remote.id]) && remote.hass.states[remote.id].state;
         const paused = state === "paused";
+        const canResume = paused && resumeGuard(remote, item, room);
         const selected = current && (accounts || speakers.id === item.player);
         const row = document.createElement("div");
         row.className = "room";
@@ -115,7 +123,7 @@ async function showRooms(accounts) {
         const detail = document.createElement("span");
         const idle = [item.player, item.cast].every(id => ["idle", "off"].includes(remote.hass?.states?.[id]?.state));
         const mode = room.loading && (linked || !room.output) ? "Åbner…" :
-          book && paused ? "På pause" :
+          book && paused ? (canResume() ? "På pause" : "Tjek højttaler") :
           state === "buffering" || book && room.playout === "waiting" ? "Venter på lyd…" :
           book && state === "playing" && room.playout === "ready" ? "Afspiller" :
           idle && !book ? "Ledig" : "Tjek højttaler";
@@ -145,8 +153,9 @@ async function showRooms(accounts) {
         };
         row.append(button);
         if (!accounts && book && room.timelineId && !room.loading && room.held === paused &&
-            (paused || state === "playing") && remote.target(paused ? 16384 : 1)) {
-          const unchanged = remote.unchangedPair();
+            (paused ? canResume() : state === "playing") && remote.target(paused ? 16384 : 1)) {
+          const pair = remote.unchangedPair();
+          const unchanged = () => pair() && (!paused || canResume());
           const toggle = document.createElement("button");
           toggle.className = "room-action";
           toggle.append(icon(paused ? "play" : "pause"));

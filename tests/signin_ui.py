@@ -106,6 +106,30 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
     page.close()
 
 
+def account_setup_waits_for_login(browser):
+    page, frame, errors = start(browser, 390, {}, SOURCE,
+                                playback=dict(source=SOURCE, loaded=False, playing=False))
+    page.evaluate("hass.user.is_admin = true")
+    frame.evaluate("hasAccount = false")
+    pending = []
+    page.route("**/remote/login", pending.append)
+    page.route("**/remote/profiles", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body="Opsætning"))
+    with page.expect_request("**/remote/login"):
+        frame.locator(".account").tap()
+    link = frame.locator("#add-account")
+    assert not link.is_visible()
+    pending[0].fulfill(json=dict(state="ready", ticket="fixture", library="Bibliotek"))
+    link.wait_for()
+    with page.expect_request("**/remote/login"):
+        link.tap()
+    assert pending[1].request.post_data_json == dict(action="cancel", ticket="fixture")
+    assert frame.url.endswith("/remote/")
+    pending[1].fulfill(json=dict(state="cancelled"))
+    frame.get_by_text("Opsætning").wait_for()
+    assert not errors and not page.evaluate("calls.length")
+    page.close()
+
+
 def native_retries(browser, capture=None):
     state = dict(loaded=False, playing=False, source=SOURCE)
     page, _, errors = start(browser, 320, {}, SOURCE, playback=state)
@@ -267,6 +291,7 @@ if __name__=="__main__":
         exercise(browser,320,"light")
         exercise(browser,390,"dark")
         exercise(browser,320,"light","http://192.0.2.1:8123",admin=True)
+        account_setup_waits_for_login(browser)
         native_retries(browser)
         during_story(browser, True)
         during_story(browser, False)
