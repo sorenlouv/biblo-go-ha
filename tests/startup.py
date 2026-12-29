@@ -148,6 +148,19 @@ class Startup(StartupFixture):
         self.assertEqual((await self.s.play(dict(request, ticket=reply["ticket"]))).status, 200)
         self.assertEqual(await page.evaluate("played"), [0])
 
+    async def test_sample_starts_although_its_page_needs_a_moment(self):
+        async def slow(req):
+            await req.fulfill(content_type="text/html; charset=utf-8", body=LISTEN.replace(
+                'aria-label="Lyt til lydbog"', 'aria-label="Prøv lydbog" disabled') +
+                "<script>setTimeout(() => { document.querySelector('button').disabled = false; }, 1500)</script>")
+        await self.page.context.route(work_url(BOOK["id"]), slow)
+        self.s.suggestions[BOOK["id"]] = BOOK
+        reply = await self.prepare(intent="preview")
+        shown = json.loads((await self.s.play(
+            dict(action="preview", id=BOOK["id"], output=NEST, ticket=reply["ticket"]))).body)
+        self.assertEqual((shown["book"]["sample"], shown["playing"]), (True, True))
+        self.assertEqual(await self.remote.page.evaluate("clicks"), 1)
+
     async def test_unreachable_saved_point_still_reports_restore_error(self):
         self.marks.save(BOOK["id"], EDITION, {"position": 610, "duration": 2500})
         result = await self.redeem(await self.prepare())

@@ -1,3 +1,7 @@
+## 2.0.1
+
+- En lydprøve starter nu også, når bogens side er længe om at blive klar.
+
 ## 2.0.0
 
 - Hav op til ti profiler. Tryk på personikonet for at tilføje, omdøbe eller fjerne dem.

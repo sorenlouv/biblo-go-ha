@@ -833,7 +833,7 @@ class Shelf:
             await check()
             if page.url != catalogue.work_url(book_id):
                 return fail("changed")
-            await preview.click(timeout=500)
+            await preview.click(timeout=5000)
             await page.locator(f"{PLAY}, {PAUSE}").first.wait_for(timeout=10000)
         else:
             await loans.open_loan(page, book_id, edition, navigated=navigated, check=check)
