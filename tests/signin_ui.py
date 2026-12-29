@@ -5,7 +5,7 @@ from playwright.sync_api import sync_playwright
 from volume_ui import APP, AUDIO, BOOK, DISPLAY, MA, ORIGIN, PARENT, PANEL, SOURCE, speakers, start
 
 
-def exercise(browser, width, theme, origin=ORIGIN, capture=None):
+def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False):
     page = browser.new_page(viewport={"width":width, "height":690}, has_touch=True, is_mobile=browser.browser_type.name == "chromium",
                             color_scheme=theme)
     page.set_default_timeout(4000)
@@ -20,7 +20,8 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None):
             return route.abort()
         assert "test-id" not in req.url and "test-code" not in req.url
         if path == PANEL:
-            return route.fulfill(body=PARENT, content_type="text/html")
+            parent = PARENT.replace('id:"owner"', 'id:"owner",is_admin:true') if admin else PARENT
+            return route.fulfill(body=parent, content_type="text/html")
         if path == "/remote/books":
             if signed:
                 return route.fulfill(json=dict(books=[],points={},speakers=DISPLAY,source=SOURCE))
@@ -49,7 +50,7 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None):
             assert data == dict(action="cancel", ticket="fixture")
             return route.fulfill(json=dict(state="cancelled"))
         if path in ["/remote/", "/remote/shelf.css", "/remote/shelf.js", "/remote/speakers.js",
-                    "/remote/volume.js", "/remote/queue.js"]:
+                    "/remote/volume.js", "/remote/rooms.js", "/remote/queue.js"]:
             return route.fulfill(path=APP / (path[8:] or "index.html"), headers={"Referrer-Policy":"no-referrer"})
         errors.append(path)
         route.abort()
@@ -63,6 +64,9 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None):
     assert "Bibliotekslogin" in privacy and "gemmer dem ikke" in privacy
     assert ("ukrypteret" in privacy) == origin.startswith("http:")
     frame.wait_for_function("!loginButton.disabled")
+    frame.wait_for_function("!!lastState")
+    assert frame.locator("#mine").inner_text() == "Mine lån" and not frame.locator("#output .down").count()
+    assert dialog.locator("#add-account").is_visible() == admin
     assert frame.url.endswith("/remote/") and "Testby" in dialog.inner_text()
     assert dialog.evaluate("e=> e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.clientHeight")
     if capture:
@@ -199,7 +203,7 @@ if __name__=="__main__":
         browser = pw.chromium.launch()
         exercise(browser,320,"light")
         exercise(browser,390,"dark")
-        exercise(browser,320,"light","http://192.0.2.1:8123")
+        exercise(browser,320,"light","http://192.0.2.1:8123",admin=True)
         during_story(browser, True)
         during_story(browser, False)
         refused_logout(browser)

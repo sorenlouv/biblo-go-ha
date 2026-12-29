@@ -25,7 +25,7 @@ class Settings(unittest.TestCase):
         config = yaml.safe_load((APP / "config.yaml").read_text())
         self.assertEqual(config["slug"], APP.name)
         self.assertEqual(config["options"], {"users": [], "speakers": [], "setup": False})
-        self.assertEqual(set(config["schema"]), set(FIXTURE))
+        self.assertEqual(set(config["schema"]), set(FIXTURE) | set(settings.PROFILE_FIELDS))
         self.assertNotIn("stdin", config)
         self.assertTrue(runner.setup_mode(config["options"]))
         self.assertTrue(runner.setup_mode({**FIXTURE, "setup": True}))

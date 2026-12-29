@@ -19,13 +19,15 @@ def hass_config_dir(hass_tmp_config_dir):
     return hass_tmp_config_dir
 
 
-async def test_requests_only_while_active(hass, entity_registry, hass_admin_user):
+@pytest.mark.parametrize("title,album", [("Biblo GO!", None), ("Biblo GO! 2", None),
+                                         ("A story - Biblo GO!", "Biblo GO! 2")])
+async def test_requests_only_while_active(hass, entity_registry, hass_admin_user, title, album):
     user = Context(user_id=hass_admin_user.id)
     data = yaml.safe_load((Path(__file__).parents[1] / "biblo_volume.yaml").read_text())
     speaker = entity_registry.async_get_or_create("media_player", "cast", "test",
                                                    suggested_object_id="cast_a").entity_id
     entity_sources(hass)[speaker] = {"domain":"cast"}
-    attrs = dict(app_name="Music Assistant", app_id="C35B0678", media_title="Biblo GO!",
+    attrs = dict(app_name="Music Assistant", app_id="C35B0678", media_title=title, media_album_name=album,
                  volume_level=0.1, is_volume_muted=False)
     hass.states.async_set(speaker, "playing", attrs)
     assert await async_setup_component(hass, "template", data)

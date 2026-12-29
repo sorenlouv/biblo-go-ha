@@ -17,9 +17,12 @@ HISTORY_SECONDS = 40
 CLOCK_SKEW = .25
 
 
-def report():
+SECOND_SIGNAL = SIGNAL.with_name("second.json")
+
+
+def report(path=None):
     try:
-        data = json.loads(SIGNAL.read_text())
+        data = json.loads((path or SIGNAL).read_text())
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}

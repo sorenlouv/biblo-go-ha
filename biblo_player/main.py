@@ -1,4 +1,4 @@
-"""HA ingress remote for one persistent Biblo tab. Start via run.sh."""
+"""HA ingress remote for each persistent Biblo browser. Start via run.sh."""
 
 import asyncio
 import logging
@@ -12,11 +12,12 @@ from aiohttp import web
 from playwright.async_api import async_playwright, Error as BrowserError
 
 from channel import Channel, PACING
-from playback_health import report
+from playback_health import report, SECOND_SIGNAL
 import catalogue
 import local_login
+import onboarding
 from signin import SignIn
-from settings import DISPLAY, NATIVE, SOURCE, TARGETS, USERS
+from settings import NATIVE, PROFILES, TARGETS, USERS
 import shelf
 from policy import HEIGHT, WIDTH, LINKS, HOME, allowed, authorized, valid
 
@@ -45,11 +46,12 @@ async def guard(route, request):
 
 
 class Remote:
-    def __init__(self, context, send):
+    def __init__(self, context, send, profile=PROFILES[0]):
+        self.profile = profile
         self.context = context
-        self.shelf = shelf.Shelf(self, send)
+        self.shelf = shelf.Shelf(self, send, profile=profile)
         self.lock = asyncio.Lock()
-        self.signin = SignIn(self)
+        self.signin = SignIn(self, profile.home / "manual-login")
 
     @property
     def tabs(self):
@@ -88,7 +90,8 @@ class Remote:
 
     async def static(self, request):
         # Only the explicit static routes registered below reach this handler.
-        if request.path == "/browser":
+        route = request.path.removeprefix(self.profile.prefix)
+        if route == "/browser":
             await self.signin.dismiss_own_form("ingress:" + request.headers["X-Remote-User-Name"])
             if self.signin.active:
                 raise web.HTTPConflict()
@@ -96,7 +99,7 @@ class Remote:
             # development login paused across restarts until confirmed.
             self.pause_local_login()
             self.shelf.clear_library()
-        name = {"/": "index.html", "/browser": "browser.html"}.get(request.path, request.path[1:])
+        name = {"/": "index.html", "/browser": "browser.html"}.get(route, route[1:])
         return web.FileResponse(HERE / name)
 
     async def frame(self, request):
@@ -110,7 +113,7 @@ class Remote:
                             headers={"X-Biblo-Input": "1" if focused else "0"})
 
     async def status(self, request):
-        data = report()
+        data = report(SECOND_SIGNAL) if self.profile.second else report()
         now = time.time()
         active = now - (data.get("last_signal_at") or 0) < 3
         ready = now - data.get("updated_at", 0) < 4 and bool(self.tabs)
@@ -132,7 +135,7 @@ class Remote:
         return web.json_response(dict(ready=ready, signIn=self.signin.generation, guest=bool(self.shelf.guest_at),
                                       **player, finished=finished, canQueue=can_queue,
                                       **self.shelf.queue.status(),
-                                      signal=active, source=SOURCE, speakers=DISPLAY,
+                                      signal=active, **self.shelf.configuration(),
                                       book=self.shelf.current if bound else None,
                                       timelineId=self.shelf.timeline_id if bound else None,
                                       point=self.shelf.last_point if bound else None,
@@ -184,7 +187,7 @@ class Remote:
         """Check the live registry pair without publishing configured device IDs."""
         data = await self.input_data(request)
         matched = any(data == dict(player=p, cast=NATIVE[p], ma_id=ma, cast_uuid=uid)
-                      for p, (ma, uid) in TARGETS.items())
+                      for p, (ma, uid) in TARGETS.items() if p in self.profile.players)
         return web.json_response({"matched": matched})
 
     def pause_local_login(self):
@@ -246,22 +249,50 @@ class Remote:
                 raise web.HTTPConflict()
             await page.keyboard.insert_text(data["text"])
 
-    def app(self):
-        app = web.Application(middlewares=[self.ingress], client_max_size=2048)
-        app.cleanup_ctx.append(catalogue.lifecycle)
+    def routes(self, app):
+        # Bind each URL to one immutable account. Selecting a room on one
+        # phone cannot retarget another client's outstanding requests.
+        prefix = self.profile.prefix
         for route in ["/", "/browser", "/app.js", "/app.css", "/shelf.js", "/shelf.css",
-                      "/speakers.js", "/volume.js", "/queue.js"]:
-            app.router.add_get(route, self.static)
-        app.router.add_get("/frame", self.frame)
-        app.router.add_get("/status", self.status)
-        app.router.add_post("/login", self.login)
-        app.router.add_post("/control", self.control)
-        app.router.add_post("/speaker", self.speaker)
-        app.router.add_get("/books", self.shelf.books)
-        app.router.add_post("/search", self.shelf.search)
-        app.router.add_post("/queue", self.shelf.edit_queue)
-        app.router.add_post("/play", self.shelf.play)
-        return app
+                      "/speakers.js", "/volume.js", "/queue.js", "/rooms.js"]:
+            app.router.add_get(prefix + route, self.static)
+        for route, handler in (("/frame", self.frame), ("/status", self.status), ("/books", self.shelf.books)):
+            app.router.add_get(prefix + route, handler)
+        for route, handler in (("/login", self.login), ("/control", self.control), ("/speaker", self.speaker),
+                               ("/search", self.shelf.search), ("/queue", self.shelf.edit_queue),
+                               ("/play", self.shelf.play)):
+            app.router.add_post(prefix + route, handler)
+
+    def room(self):
+        shelf = self.shelf
+        linked = shelf.link.player
+        bound = bool(linked and self.tabs and shelf.matches(self.page) and shelf.current)
+        return dict(**shelf.configuration(), output=linked, loading=shelf.loading or bool(shelf.prepared),
+                    book=shelf.current if bound else None, timelineId=shelf.timeline_id if bound else None,
+                    held=shelf.link.held, sleepUntil=shelf.sleep_until,
+                    playout=shelf.rescue.display()[0] if bound else None)
+
+
+def application(remotes):
+    async def rooms(request):
+        return web.json_response({"rooms": [r.room() for r in remotes]})
+
+    async def idle(request):
+        return web.json_response({"idle": await all_idle(remotes)})
+
+    app = web.Application(middlewares=[remotes[0].ingress], client_max_size=2048)
+    app.cleanup_ctx.append(catalogue.lifecycle)
+    for remote in remotes:
+        remote.routes(app)
+    app.router.add_get("/rooms", rooms)
+    app.router.add_get("/idle", idle)
+    onboarding.register_setup(app, USERS, profiles=True)
+    return app
+
+
+async def all_idle(remotes):
+    return (all(await asyncio.gather(*(r.signin.idle() for r in remotes)))
+            and not any(r.signin.active or r.shelf.loading or r.shelf.prepared for r in remotes))
 
 
 async def listen(channel, books, pacing):
@@ -301,8 +332,30 @@ async def listen(channel, books, pacing):
         raise
 
 
+async def watch_player(remote, channel, pacing):
+    monitor = asyncio.create_task(listen(channel, remote.shelf, pacing))
+    warm = asyncio.create_task(remote.shelf.warm())
+    try:
+        while True:
+            if monitor.done():
+                raise RuntimeError("Speaker monitor stopped")
+            if not remote.tabs:
+                remote.shelf.forget()
+                await remote.open()
+            await remote.shelf.check_timer()
+            book = remote.shelf.rescue
+            starting = book.tracking() and time.monotonic() - book.playout.started < 3
+            await asyncio.sleep(.3 if starting else 1)
+    finally:
+        remote.shelf.intervene()
+        monitor.cancel()
+        warm.cancel()
+        await asyncio.gather(monitor, warm, return_exceptions=True)
+
+
 async def run():
-    channel = Channel(int(os.environ.pop("GUARD_FD")))
+    channels = [Channel(int(os.environ.pop("SECOND_GUARD_FD" if p.second else "GUARD_FD")))
+                for p in PROFILES]
     login_fd = os.environ.pop("LOGIN_FD", None)
     login_socket = socket.socket(fileno=int(login_fd)) if login_fd is not None else None
     if login_socket:
@@ -311,83 +364,82 @@ async def run():
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
-    children = []
-    pacing = None
+    children, pacers, remotes, tasks = [], [], [], []
 
-    async def start(*args, stdin=asyncio.subprocess.DEVNULL):
-        process = await asyncio.create_subprocess_exec(*args, stdin=stdin,
-                                                       stdout=asyncio.subprocess.DEVNULL)
-        children.append(process)
+    async def launch(pw, profile):
+        # Separate servers prevent even a browser using the default sink
+        # from mixing two rooms. Never inherit either account's guard pipe.
+        runtime = Path("/tmp/biblo/second" if profile.second else "/tmp/biblo")
+        runtime.mkdir(mode=0o700, exist_ok=True)
+        profile.home.mkdir(mode=0o700, exist_ok=True)
+        audio = runtime / "audio"
+        env = dict(os.environ, HOME=str(profile.home), PULSE_SERVER="unix:" + str(audio),
+                   XDG_RUNTIME_DIR=str(runtime), BIBLO_SECOND="1" if profile.second else "0")
 
-    try:
+        async def start(*args, stdin=asyncio.subprocess.DEVNULL):
+            children.append(await asyncio.create_subprocess_exec(*args, stdin=stdin, env=env,
+                                                                  stdout=asyncio.subprocess.DEVNULL))
+
         await start("pulseaudio", "-n", "--daemonize=no", "--exit-idle-time=-1", "--disable-shm=yes",
-                    "--load=module-native-protocol-unix socket=/tmp/biblo/audio auth-anonymous=1",
+                    f"--load=module-native-protocol-unix socket={audio} auth-anonymous=1",
                     "--load=module-null-sink sink_name=biblo rate=44100 channels=2 format=s16le")
         for _ in range(100):
-            if Path("/tmp/biblo/audio").is_socket():
+            if audio.is_socket():
                 break
             await asyncio.sleep(.1)
         else:
             raise RuntimeError("Private audio missing")
-        # A separate one-way pipe carries only pacing hints. The sender
-        # never receives HA state, the stream URL or browser commands.
         writer, reader = socket.socketpair(type=socket.SOCK_DGRAM)
-        pacing = Channel(writer.detach(), hints=True)
+        pacers.append(Channel(writer.detach(), hints=True))
         with reader:
             await start("python3", "-B", "/app/sender.py", stdin=reader)
+        context = await pw.firefox.launch_persistent_context(
+            str(profile.home / "profile"), env=env, headless=True, locale="da-DK",
+            viewport={"width": WIDTH, "height": HEIGHT}, accept_downloads=False,
+            service_workers="block", firefox_user_prefs={
+                "signon.rememberSignons": False, "browser.formfill.enable": False,
+                "browser.cache.disk.enable": False, "browser.sessionstore.resume_from_crash": False,
+                "media.peerconnection.enabled": False, "media.autoplay.default": 0,
+                "browser.tabs.warnOnClose": False,
+            })
+        context.on("close", lambda *_: stop.set())
+        remotes.append(Remote(context, channels[len(remotes)].send, profile))
+
+    try:
         async with async_playwright() as pw:
-            context = await pw.firefox.launch_persistent_context(
-                "/data/home/profile", headless=True, locale="da-DK",
-                viewport={"width": WIDTH, "height": HEIGHT}, accept_downloads=False,
-                service_workers="block", firefox_user_prefs={
-                    "signon.rememberSignons": False, "browser.formfill.enable": False,
-                    "browser.cache.disk.enable": False, "browser.sessionstore.resume_from_crash": False,
-                    "media.peerconnection.enabled": False, "media.autoplay.default": 0,
-                    "browser.tabs.warnOnClose": False,
-                })
-            context.on("close", lambda *_: stop.set())
-            remote = Remote(context, channel.send)
-            await remote.open()
-            runner = web.AppRunner(remote.app(), access_log=None)
+            for profile in PROFILES:
+                await launch(pw, profile)
+            await asyncio.gather(*(r.open() for r in remotes))
+            runner = web.AppRunner(application(remotes), access_log=None)
             await runner.setup()
             await web.TCPSite(runner, "172.30.32.1", 8973).start()
             local = None
             if login_socket:
-                # Only PID 1 has permission to inspect or unlink this path.
+                # The opt-in Mac helper only signs in the original account.
                 local = await asyncio.start_unix_server(
-                    lambda r, w: local_login.serve(remote.signin, r, w),
+                    lambda r, w: local_login.serve(remotes[0].signin, r, w,
+                                                   others=[other.signin for other in remotes[1:]]),
                     sock=login_socket, limit=4096, cleanup_socket=False)
             print("Biblo GO! ready via Supervisor ingress.")
-            monitor = asyncio.create_task(listen(channel, remote.shelf, pacing))
-            warm = asyncio.create_task(remote.shelf.warm())
+            tasks = [asyncio.create_task(watch_player(*args)) for args in zip(remotes, channels, pacers)]
             try:
                 while not stop.is_set():
-                    if monitor.done():
-                        raise SystemExit("Biblo GO! lost its speaker connection.")
-                    if any(p.returncode is not None for p in children):
+                    if any(task.done() for task in tasks) or any(p.returncode is not None for p in children):
                         raise RuntimeError("A helper stopped")
-                    if not remote.tabs:
-                        remote.shelf.forget()
-                        await remote.open()
-                    await remote.shelf.check_timer()
-                    monitor_book = remote.shelf.rescue
-                    starting = (monitor_book.tracking()
-                                and time.monotonic() - monitor_book.playout.started < 3)
-                    await asyncio.sleep(.3 if starting else 1)
+                    await asyncio.sleep(.3)
             finally:
                 if local:
                     local.close()
                     local.close_clients()
-                remote.shelf.intervene()
-                monitor.cancel()
-                warm.cancel()
-                await asyncio.gather(monitor, warm, return_exceptions=True)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
                 await runner.cleanup()
-                await remote.shelf.checkpoint()
-                await context.close()
+                await asyncio.gather(*(r.shelf.checkpoint() for r in remotes), return_exceptions=True)
+                await asyncio.gather(*(r.context.close() for r in remotes), return_exceptions=True)
     finally:
-        if pacing:
-            pacing.socket.close()
+        for pipe in channels + pacers:
+            pipe.socket.close()
         for process in reversed(children):
             if process.returncode is None:
                 process.terminate()

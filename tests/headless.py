@@ -1,7 +1,7 @@
 """Offline Docker smoke test. Use the real launcher, browser, PulseAudio and VBAN sender.
 
 Substitute the external observer, HA bind address, GO! pages and library account.
-The only receiver is the loopback socket inside the unnetworked test container.
+Both receivers are loopback sockets inside the unnetworked test container.
 """
 import asyncio
 import json
@@ -33,25 +33,35 @@ async def player():
         page = self.page
         await page.route("**/*", lambda route: route.fulfill(content_type="text/html", body="<title>GO!</title>"))
         await page.goto(main.HOME)
+        await page.evaluate("name => localStorage.setItem('reader', name)", self.profile.name)
         assert (await self.frame(None)).content_type == "image/jpeg"
 
     async def exercise(shelf):
         page = shelf.remote.page
-        await page.evaluate("""async () => {
+        # Both pages are on the same origin. A library session must stay
+        # private to its Firefox profile even after the other page opens.
+        assert await page.evaluate("localStorage.getItem('reader')") == shelf.profile.name
+        await page.evaluate("""async frequency => {
           window.ctx = new AudioContext();
           const source = ctx.createOscillator(), gain = ctx.createGain();
           gain.gain.value = 0.1;
+          source.frequency.value = frequency;
           source.connect(gain).connect(ctx.destination);
           source.start();
           await ctx.resume();
-        }""")
+        }""", 880 if shelf.profile.second else 440)
+        if shelf.profile.second:
+            return
         await asyncio.sleep(1)
         other = await shelf.background_page()
         assert shelf.remote.tabs == [page]
         await asyncio.sleep(1)
         await shelf.close_background(other)
+        while not Path("/tmp/both-playing").exists():
+            await asyncio.sleep(.05)
         await page.evaluate("ctx.suspend()")
-        await asyncio.sleep(1)
+        while not Path("/tmp/second-alone").exists():
+            await asyncio.sleep(.05)
         await page.evaluate("ctx.resume()")
 
     with (patch.object(main.Remote, "open", open_fixture),
@@ -68,49 +78,71 @@ async def test():
     for path in (Path("/data/home"), Path("/tmp/biblo")):
         path.mkdir(mode=0o700, parents=True)
         os.chown(path, 10001, 10001)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
-        receiver.bind(("127.0.0.1", 6980))
-        receiver.setblocking(False)
+    with (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver,
+          socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as second):
+        for port, sock in enumerate((receiver, second), 6980):
+            sock.bind(("127.0.0.1", port))
+            sock.setblocking(False)
         create = asyncio.create_subprocess_exec
 
         async def launch(*args, **kwargs):
             if args[-1] == "/app/guard.py":
-                args = (*args[:-1], "-c", "import time; time.sleep(60)")
+                config = json.loads(kwargs["env"]["BIBLO_CONFIG"])
+                assert len(config["speakers"]) == 1
+                assert config["speakers"][0]["player"] == ("b" if config["second"] else "a")
+                assert config["source"] != config["peer_source"]
+                assert "users" not in config and len(kwargs["pass_fds"]) == 1
+                args = (*args[:-1], "-c", "import time; time.sleep(120)")
             else:
                 assert args[-1] == "/app/main.py"
                 args = (*args[:-1], __file__, "player")
             return await create(*args, **kwargs)
 
-        config = dict(users=["demo"], source="", go_host="go.example.dk", ma_origin="", speakers=[])
+        config = dict(users=["demo"], source="first", go_host="go.example.dk", ma_origin="",
+                      first_name="A", second_name="B", second_player="b", second_source="second",
+                      speakers=[dict(label=k, player=k, cast=k, ma_id=k, cast_uuid=k) for k in "ab"])
+        header = sender.HEADERS[sender.PCM.size]
+
+        async def sample(sock, expected):
+            packet = await asyncio.get_running_loop().sock_recv(sock, 1200)
+            assert packet[:24] == expected
+            pcm = sender.PCM.unpack(packet[28:])[::2]
+            if max(map(abs, pcm)) <= 64:
+                return 0
+            # 256 frames span ~5 zero crossings at 440 Hz, ~10 at 880 Hz.
+            return sum((a < 0) != (b < 0) for a, b in zip(pcm, pcm[1:]))
+
+        async def expect_tones(first):
+            streak = 0
+            while streak < 45:
+                a, b = await asyncio.gather(sample(receiver, header),
+                                            sample(second, header[:8] + b"Biblo2".ljust(16, bytes(1))))
+                correct = (4 <= a <= 6 if first else a == 0) and 9 <= b <= 11
+                streak = streak + 1 if correct else 0
+
         with patch.object(asyncio, "create_subprocess_exec", side_effect=launch):
             app = asyncio.create_task(runner.run(config))
-            samples = []
-            async with asyncio.timeout(35):
-                while not app.done():
-                    try:
-                        packet = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(receiver, 1200), .5)
-                    except TimeoutError:
-                        continue
-                    assert packet[:24] == sender.HEADERS[sender.PCM.size]
-                    audible = max(map(abs, sender.PCM.unpack(packet[28:]))) > 64
-                    if not samples and audible:
-                        reader, writer = await asyncio.open_unix_connection(str(folder / "biblo.sock"))
-                        peer = writer.get_extra_info("socket").getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-                        assert struct.unpack("3i", peer)[1:] == (10001, 10001)
-                        writer.write(b"status\n")
-                        await writer.drain()
-                        result = json.loads(await reader.readline())
-                        assert result["state"] == "idle" and result["build"] == local_login.build()
-                        writer.close()
-                        await writer.wait_closed()
-                    if samples or audible:
-                        samples.append(audible)
-                    if len(samples) > 160 and samples.count(False) > 40 and all(samples[-40:]):
-                        os.kill(os.getpid(), signal.SIGTERM)
-                        break
+            try:
+                # Allow both persistent Firefox profiles to start on slower builders.
+                async with asyncio.timeout(90):
+                    await expect_tones(True)
+                    reader, writer = await asyncio.open_unix_connection(str(folder / "biblo.sock"))
+                    peer = writer.get_extra_info("socket").getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                    assert struct.unpack("3i", peer)[1:] == (10001, 10001)
+                    writer.write(b"status\n")
+                    await writer.drain()
+                    result = json.loads(await reader.readline())
+                    assert result["state"] == "idle" and result["build"] == local_login.build()
+                    writer.close()
+                    await writer.wait_closed()
+                    Path("/tmp/both-playing").touch()
+                    await expect_tones(False)
+                    Path("/tmp/second-alone").touch()
+                    await expect_tones(True)
+            finally:
+                os.kill(os.getpid(), signal.SIGTERM)
                 await app
-            assert sum(samples) > 80 and samples.count(False) > 40 and any(samples[samples.index(False)+40:])
-            print("Headless Firefox, local socket and VBAN play/pause/resume passed.")
+            print("Two isolated Firefox streams, local socket and independent VBAN play/pause/resume passed.")
 
 
 if __name__ == "__main__":

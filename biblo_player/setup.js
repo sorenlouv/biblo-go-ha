@@ -4,9 +4,9 @@
 // The setup server receives neither credentials nor the MA ingress address.
 const $ = id => document.getElementById(id);
 const form = document.querySelector("form");
-const name = "Biblo GO!";
+const primaryName = "Biblo GO!";
 const provider = "vban_receiver";
-const receiver = {
+const firstReceiver = {
   bind_ip:"127.0.0.1", bind_port:6980, sender_host:"127.0.0.1",
   vban_stream_name:"Biblo", audio_format:"S16LE", sample_rate:44100, audio_channels:2
 };
@@ -104,7 +104,7 @@ async function musicAssistant(hass) {
   }
 }
 
-async function matchesReceiver(call, instance_id) {
+async function matchesReceiver(call, instance_id, receiver) {
   // Only the reconfiguration form includes the saved transport settings.
   if (!/^vban_receiver--[a-zA-Z0-9]+$/.test(instance_id)) return false;
   const step = await call("config/providers/reconfigure", {instance_id});
@@ -114,7 +114,7 @@ async function matchesReceiver(call, instance_id) {
     step.entries?.some(entry => entry.key === key && (entry.value ?? entry.default_value) === value));
 }
 
-async function createSource(call) {
+async function createSource(call, receiver) {
   const step = await call("config/providers/setup", {provider_domain:provider});
   const fields = new Set(step.entries?.map(item => item.key));
   if (step.type !== "form" || step.step_id !== "user" || !step.flow_id ||
@@ -126,32 +126,34 @@ async function createSource(call) {
   if (done.type === "form") await call("config/flows/abort", {flow_id:step.flow_id});
   const instance_id = done.result?.instance_id;
   check(done.type === "finish" && /^vban_receiver--[a-zA-Z0-9]+$/.test(instance_id),
-    "Kunne ikke oprette lydkilden. Kontrollér UDP-port 6980 i Music Assistant.");
+    "Kunne ikke oprette lydkilden. Kontrollér UDP-port " + receiver.bind_port + " i Music Assistant.");
   return instance_id;
 }
 
-async function ensureSource(call) {
+async function ensureSource(call, second = false) {
+  const name = second ? "Biblo GO! 2" : primaryName;
+  const receiver = second ? {...firstReceiver, bind_port:6981, vban_stream_name:"Biblo2"} : firstReceiver;
   const list = await call("config/providers", {provider_domain:provider, include_unavailable:true});
   const named = list.filter(item => item.name === name);
-  check(named.length <= 1, "Flere VBAN-modtagere hedder Biblo GO! i Music Assistant.");
+  check(named.length <= 1, "Flere VBAN-modtagere hedder " + name + " i Music Assistant.");
   let instance_id = named[0]?.instance_id;
   if (named.length) {
-    check(await matchesReceiver(call, instance_id),
-      "Kontrollér indstillingerne for Biblo GO! i Music Assistant. Omdøb modtageren, hvis den bruges til andet.");
+    check(await matchesReceiver(call, instance_id, receiver),
+      "Kontrollér indstillingerne for " + name + " i Music Assistant. Omdøb modtageren, hvis den bruges til andet.");
   } else {
     // An interrupted install can leave the receiver created but still unnamed.
     const unnamed = list.filter(item => !item.name && item.status !== "unavailable");
     // MA replaces an open reconfiguration form, even for an inspection.
     if (unnamed.length) {
-      check(window.confirm("Kontrollér unavngivne VBAN-modtagere, og omdøb en matchende modtager til »Biblo GO!«? " +
+      check(window.confirm("Kontrollér unavngivne VBAN-modtagere, og omdøb en matchende modtager til »" + name + "«? " +
         "Det lukker åbne opsætninger for disse modtagere."), "Opsætningen blev afbrudt.");
     }
     for (const item of unnamed) {
-      if (!await matchesReceiver(call, item.instance_id)) continue;
-      check(!instance_id, "Flere VBAN-modtagere bruger Biblo. Giv den ønskede navnet Biblo GO! i Music Assistant.");
+      if (!await matchesReceiver(call, item.instance_id, receiver)) continue;
+      check(!instance_id, "Flere VBAN-modtagere bruger Biblo. Giv den ønskede navnet " + name + " i Music Assistant.");
       instance_id = item.instance_id;
     }
-    instance_id ||= await createSource(call);
+    instance_id ||= await createSource(call, receiver);
     await call("config/providers/save", {provider_domain:provider, instance_id,
       values:{name, allow_audio_analysis:false}});
   }
@@ -234,6 +236,12 @@ function render(pairs, previous) {
   }
 }
 
+async function validateOptions(options, message) {
+  const valid = await fetch("validate", {method:"POST",
+    headers:{"Content-Type":"application/json"}, body:JSON.stringify(options)});
+  check(valid.ok && (await valid.json()).valid, message);
+}
+
 async function setup() {
   const hass = window.parent.document.querySelector("home-assistant")?.hass;
   const denied = "Åbn appen som administrator i Home Assistant.";
@@ -246,10 +254,11 @@ async function setup() {
     type:"supervisor/api", endpoint:"/addons/" + slug + "/" + action,
     method:action === "info" ? "get" : "post", data, timeout:60
   });
+  const root = user.profiles ? new URL("./", location.href).pathname : location.pathname;
   const current = async () => {
     const info = await supervisor("info");
     check(info.slug === slug && info.ingress_url && info.ingress_url.replace(/\/$/, "") ===
-      location.pathname.replace(/\/$/, "") && info.options, denied);
+      root.replace(/\/$/, "") && info.options, denied);
     return info.options;
   };
   const initial = await current();
@@ -260,6 +269,15 @@ async function setup() {
     JSON.stringify(await current()) === JSON.stringify(initial),
     "Indstillingerne er ændret. Åbn appen igen.");
 
+  async function checkIdle() {
+    if (!user.profiles) return;
+    const result = await fetch("idle", {cache:"no-store"});
+    const idle = result.ok && (await result.json()).idle;
+    check(idle && hass.connected !== false && hass.connection?.connected !== false &&
+      previous.every(s => [s.player, s.cast].every(id => ["idle", "off"].includes(hass.states?.[id]?.state))),
+      "Stop først afspilningen på alle valgte højttalere. Tjek, at de er tilgængelige.");
+  }
+
   async function apply(prepare) {
     if ($("choices").disabled) return;
     $("choices").disabled = $("cancel").disabled = $("retry").disabled = true;
@@ -267,18 +285,25 @@ async function setup() {
     try {
       status("Kontrollerer indstillinger…");
       await unchanged();
+      await checkIdle();
       const options = await prepare();
       await unchanged();
+      await checkIdle();
       await supervisor("options", {options});
       saved = true;
       status("Genstarter Biblo GO!…");
+      await checkIdle();
       await supervisor("restart", {});
       // The restarted player may still be starting Firefox.
       for (let attempt = 0; attempt < 45; attempt++) {
         await sleep(2000);
         const ready = await fetch("status", {cache:"no-store"}).catch(() => null);
         if (ready?.ok && ready.headers.get("content-type")?.includes("application/json")) {
-          location.reload();
+          if (user.profiles) {
+            const state = await ready.json();
+            if ((state.speakers?.listener || "") !== (options.first_name || "")) continue;
+            location.replace(options.second_player && !initial.second_player ? "second/#konto" : "./");
+          } else location.reload();
           return;
         }
       }
@@ -290,6 +315,60 @@ async function setup() {
     }
   }
 
+  if (user.profiles) {
+    check(!initial.setup && previous.length >= 2, "Vælg først mindst to højttalere i appens opsætning.");
+    $("profiles").hidden = false;
+    $("installation").disabled = $("installation").hidden = true;
+    $("heading").textContent = "Bibliotekskonti";
+    $("first").value = initial.first_name || "";
+    $("second").value = initial.second_name || "";
+    for (const pair of previous) {
+      const duplicate = previous.some(o => o !== pair && o.label === pair.label);
+      $("room").add(new Option(duplicate ? pair.label + " (" + pair.cast + ")" : pair.label, pair.player));
+    }
+    $("room").value = initial.second_player || previous[1].player;
+    $("room").onchange = () => {
+      $("first-rooms").textContent = previous.filter(p => p.player !== $("room").value).map(p => p.label).join(", ");
+    };
+    $("room").onchange();
+    $("one").parentElement.hidden = !initial.second_player;
+    $("one").onchange = () => {
+      $("names").disabled = $("one").checked;
+      $("retained").hidden = !$("one").checked;
+    };
+    $("back").hidden = false;
+    status("");
+    form.hidden = false;
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (!form.reportValidity()) return;
+      apply(async () => {
+        const options = {...initial};
+        if ($("one").checked) {
+          Object.assign(options, {first_name:"", second_name:"", second_player:"", second_source:""});
+        } else {
+          Object.assign(options, {first_name:$("first").value.trim(), second_name:$("second").value.trim(),
+            second_player:$("room").value, second_source:"vban_receiver--Pending://audio_source/main"});
+        }
+        await validateOptions(options, "Vælg to forskellige navne og en højttaler til hver konto.");
+        if (options.second_player) {
+          const session = await musicAssistant(hass);
+          try {
+            const pairs = await discover(hass, session.call, previous);
+            check(previous.every(old => pairs.some(p => p.player === old.player && p.cast === old.cast &&
+              p.ma_id === old.ma_id && p.cast_uuid === old.cast_uuid)),
+              "Højttalerne er ændret. Tjek først appens opsætning.");
+            status("Klargør lydkilden til den anden konto…");
+            options.second_source = await ensureSource(session.call, true);
+            await validateOptions(options, "Tjek lydkilderne i Music Assistant.");
+          } finally { session.close(); }
+        }
+        return options;
+      });
+    };
+    return;
+  }
+  $("profiles").disabled = true;
   let pairs, ma;
   try {
     ma = await musicAssistant(hass);
@@ -328,13 +407,20 @@ async function setup() {
         await checkSpeakers();
         const ma_origin = await streamOrigin(call);
         const options = {users, go_host, speakers, ma_origin, setup:false};
+        if (initial.second_player) {
+          const old = previous.find(p => p.player === initial.second_player);
+          const next = speakers.find(p => p.ma_id === old?.ma_id && p.cast_uuid === old.cast_uuid);
+          check(next && speakers.length >= 2, "Behold en højttaler til hver konto, eller slå den anden konto fra på boghylden.");
+          Object.assign(options, {first_name:initial.first_name, second_name:initial.second_name,
+            second_player:next.player, second_source:initial.second_source});
+        }
         // Check the complete configuration before creating anything.
         const candidate = {...options, source:"vban_receiver--Pending://audio_source/main"};
-        const valid = await fetch("validate", {method:"POST",
-          headers:{"Content-Type":"application/json"}, body:JSON.stringify(candidate)});
-        check(valid.ok && (await valid.json()).valid, "Kontrollér GO!-adressen og højttalerne.");
+        await validateOptions(candidate, "Kontrollér GO!-adressen og højttalerne.");
         status("Klargør lydkilden i Music Assistant…");
         options.source = await ensureSource(call);
+        if (options.second_player) options.second_source = await ensureSource(call, true);
+        await validateOptions(options, "Kontrollér lydkilderne i Music Assistant.");
         await checkSpeakers();
         return options;
       } finally { session.close(); }

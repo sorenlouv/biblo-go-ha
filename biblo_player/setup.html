@@ -16,9 +16,10 @@
       </svg>
       Biblo GO!
     </header>
-    <h1>Opsætning</h1>
+    <h1 id="heading">Opsætning</h1>
     <form hidden>
       <fieldset id="choices">
+        <fieldset id="installation">
         <label for="library">Bibliotekets GO!-adresse</label>
         <input id="library" required inputmode="url" autocomplete="off" autocapitalize="off"
                spellcheck="false" placeholder="https://www.go.example.dk/" aria-describedby="hint">
@@ -29,9 +30,26 @@
           <div id="list"></div>
         </fieldset>
         <p id="details"></p>
+        </fieldset>
+        <fieldset id="profiles" hidden>
+          <p>Brug to forskellige lånerkonti fra samme bibliotek.</p>
+          <fieldset id="names">
+            <label for="first">Navn på den første konto</label>
+            <input id="first" autocomplete="off" required maxlength="24" placeholder="Fornavn eller kaldenavn">
+            <p id="first-rooms"></p>
+            <label for="second">Navn på den anden konto</label>
+            <input id="second" autocomplete="off" required maxlength="24" placeholder="Fornavn eller kaldenavn">
+            <label for="room">Højttaler til den anden konto</label>
+            <select id="room"></select>
+          </fieldset>
+          <label hidden><input type="checkbox" id="one"> Brug kun den første konto igen</label>
+          <p id="retained" hidden>Den anden kontos browser, bogmærker og lydkilde bevares.</p>
+          <p>Alle med adgang til appen kan bruge begge konti. Appen opretter en ekstra lydkilde i Music Assistant ved behov.</p>
+        </fieldset>
         <button id="save" type="submit">Gem og genstart appen</button>
       </fieldset>
     </form>
+    <a id="back" href="./" hidden>Tilbage til boghylden</a>
     <p id="status" role="status" aria-live="polite">Finder højttalere i Music Assistant…</p>
     <button id="retry" type="button" hidden>Prøv igen</button>
     <button id="cancel" type="button" hidden>Annuller og genstart appen</button>

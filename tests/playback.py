@@ -22,7 +22,7 @@ from bookmarks import Bookmarks
 from channel import Channel, MAX_PACKET
 import loans
 from main import listen
-from settings import PLAYERS
+from settings import PLAYERS, profiles
 from speaker_sync import Reports
 from shelf import Shelf, player_state
 import timeline
@@ -101,6 +101,53 @@ class PlayerFixture(unittest.IsolatedAsyncioTestCase):
 
     async def playing(self):
         return (await player_state(self.page))["playing"]
+
+
+class ParallelPlayback(PlayerFixture):
+    async def test_two_loans_pause_bookmark_and_sleep_independently(self):
+        opts = json.loads(Path(__file__).with_name("options.json").read_text())
+        first, second = profiles(dict(opts, first_name="A", second_name="B", second_player=MINI,
+                                      second_source="vban_receiver--Second://audio_source/main"))
+        other_page = await self.browser.new_page()
+        other_remote = Mock(page=other_page, lock=asyncio.Lock(), input_data=AsyncMock(side_effect=lambda body: body),
+                            status=AsyncMock(return_value=web.json_response({})))
+        a = Shelf(self.remote, Mock(), self.marks, profile=first)
+        b = Shelf(other_remote, Mock(), Bookmarks(self.path.with_name("second.db")), profile=second)
+        a.cache, b.cache = library(), library()
+
+        async def open_book(page, *args, **kwargs):
+            await page.set_content(PLAYER)
+
+        with patch("loans.open_loan", side_effect=open_book):
+            results = await asyncio.gather(a.play(dict(action="loan", id=BOOK["id"], output=NEST)),
+                                           b.play(dict(action="loan", id=OTHER["id"], output=MINI)))
+        self.assertEqual([r.status for r in results], [200, 200])
+        self.assertEqual((a.link.player, b.link.player), (NEST, MINI))
+        self.assertEqual((a.current["id"], b.current["id"]), (BOOK["id"], OTHER["id"]))
+        await self.move(410)
+        await other_page.evaluate('slider.setAttribute("aria-valuenow", "120")')
+        await a.play(dict(action="timer", output=NEST, minutes=15))
+        deadline = a.sleep_until
+        await b.play(dict(action="timer", output=MINI, minutes=30))
+        pause = dict(player=MINI, before="playing", state="paused", at=time.time())
+        self.assertFalse(a.capture_speaker(pause))
+        self.assertTrue(b.capture_speaker(pause))
+        await b.speaker_event(pause)
+        self.assertTrue(await self.playing())
+        self.assertFalse((await player_state(other_page))["playing"])
+        self.assertEqual(b.marks.load(OTHER["id"], OTHER_EDITION)["position"], 120)
+        self.assertFalse(a.marks.load(OTHER["id"], OTHER_EDITION))
+        await b.speaker_event(dict(player=MINI, before="paused", state="playing", at=time.time()))
+        self.assertTrue((await player_state(other_page))["playing"])
+        self.assertEqual(a.sleep_until, deadline)
+        a.sleep_until = time.time() - 1
+        await a.check_timer()
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(), 410)
+        self.assertTrue((await player_state(other_page))["playing"])
+        self.assertEqual(b.link.player, MINI)
+        self.assertGreater(b.sleep_until, deadline)
+        await b.play(dict(action="stop", output=MINI))
 
 
 class Playback(PlayerFixture):

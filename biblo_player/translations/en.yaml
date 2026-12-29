@@ -4,7 +4,7 @@ configuration:
     description: Restart the app to change the library and speakers.
   users:
     name: Users
-    description: Home Assistant usernames with access to the shared library account.
+    description: Home Assistant usernames with access to all library accounts.
   go_host:
     name: Library GO! address
   speakers:
@@ -13,3 +13,11 @@ configuration:
     name: Music Assistant audio source
   ma_origin:
     name: Music Assistant stream server
+  first_name:
+    name: First listener
+  second_name:
+    name: Second listener
+  second_player:
+    name: Second listener’s speaker
+  second_source:
+    name: Second Music Assistant source

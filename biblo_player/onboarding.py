@@ -28,18 +28,33 @@ def application(users):
         response.headers.update(HEADERS)
         return response
 
+    app = web.Application(middlewares=[ingress], client_max_size=65536)
+    register_setup(app, users)
+    return app
+
+
+def register_setup(app, users, *, profiles=False):
+    """The same admin form runs at first install and from the shelf's account menu."""
+    page = "/profiles" if profiles else "/"
+
     async def asset(request):
-        name = {"/": "setup.html", "/setup.js": "setup.js", "/setup.css": "setup.css"}
+        name = {page: "setup.html", "/setup.js": "setup.js", "/setup.css": "setup.css"}
         return web.FileResponse(HERE / name[request.path])
 
     async def identity(request):
-        return web.json_response({"username": request.headers["X-Remote-User-Name"],
-                                  "id": request.headers["X-Remote-User-Id"]})
+        identity = {"username": request.headers["X-Remote-User-Name"],
+                    "id": request.headers.get("X-Remote-User-Id")}
+        if profiles:
+            identity["profiles"] = True
+        return web.json_response(identity)
 
     async def validate(request):
         if request.content_type != "application/json":
             raise web.HTTPForbidden()
         try:
+            if profiles:
+                # The player limits ordinary control requests to 2 KiB.
+                request = request.clone(client_max_size=65536)
             proposed = await request.json()
             settings.validate(proposed)
             if proposed["users"] != (users or [request.headers["X-Remote-User-Name"]]):
@@ -48,12 +63,10 @@ def application(users):
             raise web.HTTPBadRequest() from None
         return web.json_response({"valid": True})
 
-    app = web.Application(middlewares=[ingress], client_max_size=65536)
-    for route in ("/", "/setup.css", "/setup.js"):
+    for route in (page, "/setup.css", "/setup.js"):
         app.router.add_get(route, asset)
     app.router.add_get("/identity", identity)
     app.router.add_post("/validate", validate)
-    return app
 
 
 if __name__ == "__main__":

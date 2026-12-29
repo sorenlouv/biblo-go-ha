@@ -2,7 +2,7 @@
 
 import time
 
-from settings import PLAYERS, SOURCE
+from settings import SOURCE_NAME, PLAYERS, SOURCE
 
 STATES = ("playing", "paused", "buffering", "away")
 
@@ -15,7 +15,7 @@ def state(row):
     members = attrs.get("group_members") or []
     content = attrs.get("media_content_id")
     # MA may omit the URI while loading. Pause and Play always require it.
-    if (attrs.get("source") == "Biblo GO!"
+    if (attrs.get("source") == SOURCE_NAME
             and (content == SOURCE or row["state"] == "buffering" and content is None)
             and (not members or members == [row["entity_id"]])
             and row["state"] in ("paused", "playing", "buffering")):

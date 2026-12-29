@@ -8,4 +8,5 @@ Denne pakke er kun til telefonens fysiske lydstyrkeknapper i Home Assistant Comp
 2. Kontrollér konfigurationen, og genstart Home Assistant.
 3. Vælg **Biblo GO!** under **Companion app → Media controls** på telefonen.
 
+Opdatér også pakken, hvis du tilføjer en anden bibliotekskonto.
 Knapperne følger højttaleren, mens boghylden er i forgrunden. Android afgør, hvilken mediesession der modtager trykket.

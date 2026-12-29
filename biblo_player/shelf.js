@@ -217,14 +217,15 @@ async function openLogin() {
     if (attempt === current) loginMessage(errors.offline, true);
   }
 }
-$(".account").onclick = () => {
+$(".account").onclick = () => speakers.listener ? showRooms(true) : accountLogin();
+function accountLogin() {
   // A loaded loan can be visible before the list arrives on a second phone.
   const loan = lastState?.book && !lastState.book.sample && !lastState.guest && libraryError !== "login";
   if (loggingOut || !(hasAccount || loan)) return openLogin();
   $("#notice").hidden = true;
   showAccount();
   account.showModal();
-};
+}
 $("#retry-login").onclick = openLogin;
 $("#empty a").onclick = event => {
   if (libraryError === "login") { event.preventDefault(); openLogin(); }
@@ -323,9 +324,10 @@ function showQueue() {
     retry.textContent = next ? "Afspil næste bog" : "Opdatér lån";
     retry.onclick = () => next ? play("loan", next, {fromTimeline:lastState.timelineId}) : library(true);
   }
+  const loans = $("#mine").textContent;
   $("#queue p").textContent = lastState?.queueError ? "Den næste bog kunne ikke starte automatisk." :
-    items.length ? "" : lastState?.canQueue ? "Køen er tom. Tryk på en anden bog under Mine lån, og vælg Føj til kø." :
-    "Køen er tom. Start en bog under Mine lån, og vælg derefter en anden bog til køen.";
+    items.length ? "" : lastState?.canQueue ? "Køen er tom. Tryk på en anden bog under " + loans + ", og vælg Føj til kø." :
+    "Køen er tom. Start en bog under " + loans + ", og vælg derefter en anden bog til køen.";
   const rows = items.map(({id, title}, index) => {
     const row = document.createElement("li"), name = document.createElement("strong");
     row.dataset.id = id;
@@ -493,7 +495,7 @@ async function library(force = false, signedIn = false) {
     if (read !== libraryRead) return;
     // Cover taps already have an output picker if the initial GO! browser
     // status read is still in flight.
-    speakers.configure(data);
+    configureShelf(data);
     hasAccount = true;
     books = data.books;
     points = data.points;
@@ -590,6 +592,7 @@ $("#more").onclick = () => search(nextPage);
 
 function choose(after) {
   if (!speakers.available) return notice("Ingen adgang til højttalere. Åbn Biblo GO! igen i Home Assistant.");
+  if (speakers.listener) return showRooms(false);
   const choices = $("#outputs");
   choices.replaceChildren();
   for (const [id, {label}] of speakers.outputs) {
@@ -797,7 +800,7 @@ function update(data) {
   if (choice.open && (changed || lastState.timelineId !== data.timelineId)) choice.close();
   if (lastState?.timelineId !== data.timelineId) cancelQueueDrag();
   lastState = data;
-  speakers.configure(data);
+  configureShelf(data);
   showPlayer();
   if (changed) {
     markPlaying();
@@ -927,4 +930,8 @@ window.addEventListener("pageshow", event => {
   if (event.persisted) { sync(); library(true); }
 });
 const initialStatus = sync();
+if (location.hash === "#konto") initialStatus.then(state => {
+  navigate("#laan");
+  if (state?.speakers.listener) accountLogin();
+});
 library();

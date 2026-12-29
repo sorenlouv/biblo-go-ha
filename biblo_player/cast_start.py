@@ -8,7 +8,7 @@ import asyncio
 from datetime import datetime
 import time
 
-from settings import FAST, NATIVE as RECEIVERS, TARGETS
+from settings import SOURCE_NAME, FAST, NATIVE as RECEIVERS, TARGETS
 from cast_watch import MA_APP, valid_url
 
 NATIVE = RECEIVERS.get(FAST)
@@ -112,13 +112,13 @@ class Startup:
                     attrs.get("app_id") != MA_APP
                     or status == "playing"
                     and (
-                        attrs.get("media_title") not in (None, "Biblo GO!")
+                        attrs.get("media_title") not in (None, SOURCE_NAME)
                         or self.url
                         and attrs.get("media_content_id") not in (None, self.url)
                     )
                 )
                 or entity == FAST
-                and attrs.get("source") != "Biblo GO!"
+                and attrs.get("source") != SOURCE_NAME
             ):
                 self.abort("different load")
             return

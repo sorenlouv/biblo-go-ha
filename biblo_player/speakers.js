@@ -9,13 +9,20 @@ class Speakers {
     this.id = null;
     this.source = null;
     this.sent = null;
+    this.sourceName = "Biblo GO!";
+    this.base = "";
   }
 
   configure({speakers, source}) {
     this.outputs = new Map(speakers.outputs.map(item => [item.player, item]));
     this.origin = speakers.origin;
+    this.listener = speakers.listener;
+    this.second = !!speakers.second;
+    this.sourceName = this.second ? "Biblo GO! 2" : "Biblo GO!";
     this.source = source;
-    if (!this.outputs.has(this.id)) this.id = null;
+    if (!this.outputs.has(this.id)) {
+      this.id = this.listener ? this.outputs.keys().next().value : null;
+    }
   }
 
   get hass() {
@@ -39,13 +46,13 @@ class Speakers {
   }
 
   isLive(player) {
-    return player?.attributes?.source === "Biblo GO!" &&
+    return player?.attributes?.source === this.sourceName &&
       ["playing", "paused", "buffering"].includes(player.state);
   }
 
   hasBibloLabel(a) {
-    return a?.app_name === "Music Assistant" && (a.media_title === "Biblo GO!" ||
-      a.media_album_name === "Biblo GO!" && typeof a.media_title === "string" &&
+    return a?.app_name === "Music Assistant" && (a.media_title === this.sourceName ||
+      a.media_album_name === this.sourceName && typeof a.media_title === "string" &&
       /^\S.* - Biblo GO!$/.test(a.media_title));
   }
 
@@ -81,7 +88,7 @@ class Speakers {
     if (ma?.entity_id !== player || ma.platform !== "music_assistant" || ma.disabled_by ||
         receiver?.entity_id !== cast || receiver.platform !== "cast" || receiver.disabled_by)
       throw new Error("changed");
-    const {matched} = await api("speaker", {player, cast, ma_id:ma.unique_id,
+    const {matched} = await api(this.base + "speaker", {player, cast, ma_id:ma.unique_id,
       cast_uuid:receiver.unique_id}, timeout);
     if (!matched || !this.hass || !current() || this.hass.connection !== hass.connection ||
         this.hass.connected === false || hass.connection?.connected === false)
@@ -141,7 +148,7 @@ class Speakers {
       if (!Array.isArray(members) ||
           members.some(m => m !== entity && [entity, m].some(e => e === id || e === cast))) return "group";
       if (entity !== id && entity !== cast && ["playing","paused","buffering"].includes(state.state) &&
-          (attrs.source === "Biblo GO!" || attrs.media_content_id === source || this.hasBibloLabel(attrs))) return "other";
+          (attrs.source === this.sourceName || attrs.media_content_id === source || this.hasBibloLabel(attrs))) return "other";
     }
     return null;
   }
@@ -277,6 +284,10 @@ class Speakers {
     const player = this.check(this.id);
     if (!this.isLive(player) || player.state === "paused") return;
     await this.verifyIdentity();
+    return this.pauseVerified(player);
+  }
+
+  async pauseVerified(player) {
     // MA's VBAN source rejects media_pause. Only pause the corresponding
     // Cast receiver if both entities still identify this Biblo stream.
     const castId = this.outputs.get(this.id).cast;

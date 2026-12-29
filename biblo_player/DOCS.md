@@ -13,9 +13,34 @@ Tilføj højttaleren i både Music Assistant (Chromecast) og Google Cast.
 
 Slå **Vis opsætning** (`setup`) til under **Konfiguration**, og genstart appen for at ændre opsætningen.
 
+## To bøger på én gang
+
+Du kan lytte til forskellige bøger på to højttalere med to forskellige
+lånerkonti på samme bibliotek. Brug én konto pr. lytter. Hvis du åbner
+en anden lånt bog med samme login, kan biblioteket afbryde den første.
+
+1. Vælg mindst to højttalere i opsætningen. Stop afspilningen på dem begge.
+2. Tryk på personikonet og vælg **Tilføj bibliotekskonto**. Skriv to
+   kaldenavne, og vælg højttaleren til den anden konto. Den første konto
+   beholder de øvrige højttalere og sine bogmærker.
+3. Vælg **Gem og genstart appen**. Log ind med den anden låners oplysninger.
+4. Tryk på højttalernavnet for at se begge boghylder. Vælg en højttaler
+   og start en bog fra dens hylde. Du kan skifte hylde uden at flytte eller
+   stoppe den anden bog. Du kan også sætte en bog på pause direkte i listen.
+
+Hver konto har egne lån, bogmærker, kø og sovetimer. Tryk på personikonet
+og vælg et navn for at logge ind eller ud på den konto. Under **Navne og
+højttalere** kan du bytte højttalere eller vælge **Brug kun den første
+konto igen**. Log først ud af den anden konto, hvis du vil afslutte dens
+session. Deaktivering bevarer dens browserprofil, bogmærker og lydkilde.
+
+Den anden konto bruger en ekstra Firefox-browser og en separat VBAN-modtager
+i Music Assistant, **Biblo GO! 2** på lokal UDP-port 6981. Opsætningen
+opretter modtageren, hvis den mangler. Den første bruger fortsat port 6980.
+
 ## Bibliotekslogin
 
-Tryk på personikonet for at åbne login med det samme. Kontrollér bibliotekets navn,
+Tryk på personikonet. Vælg eventuelt et navn. Kontrollér bibliotekets navn,
 og indtast lånernummer, bruger-id eller CPR og pinkode. Appen sender oplysningerne
 via Home Assistant til Bibliotekslogin. De gemmes ikke i appens indstillinger.
 Login virker både med HTTP og HTTPS. Med HTTP sendes dit bruger-id og din
@@ -27,7 +52,7 @@ Biblioteket kan kræve nyt login efter en genstart eller opdatering.
 Tryk på personikonet og vælg **Log ud**, også mens du lytter eller har sat
 bogen på pause. Menuen i sig selv ændrer ikke afspilningen. Når du logger
 ud, gemmer appen din plads, stopper afspilningen og rydder køen og sovetimeren
-for alle, der bruger boghylden. Hvis appen ikke kan gemme din plads,
+for alle, der bruger den konto. Hvis appen ikke kan gemme din plads,
 får du besked og bliver stadig logget ud.
 
 Vælg **Åbn GO! i browseren** under personikonet for at håndtere
@@ -52,7 +77,7 @@ Sovetimeren gælder for hele køen. Hvis du ser
 Du kan først fjerne en bog eller ændre rækkefølgen. Når du opdaterer dine lån,
 forsvinder afleverede og udløbne lån fra køen.
 
-Alle brugere deler køen. Pause bevarer den. Stop, genstart af appen og åbning
+Alle på samme konto deler køen. Pause bevarer den. Stop, genstart af appen og åbning
 af GO! i browseren rydder den.
 
 ## Lydstyrke på Android
@@ -65,10 +90,10 @@ Skyderen virker uden tilvalg. Til telefonens lydstyrkeknapper findes
 Appen bruger værtsnetværket og har administratoradgang til Home Assistants API.
 Vi anbefaler HTTPS. Behold beskyttelsestilstand. Første opsætning giver din bruger adgang.
 Tilføj andre administratorers Home Assistant-brugernavne under **Konfiguration → Brugere** (`users`).
-Alle brugere deler bibliotekskonto, lån og bogmærker.
+Alle med adgang til appen kan bruge begge konti og se deres lån og bogmærker.
 
 Bogtitler kan vises på Cast-enheder og i Home Assistants historik.
-Browserprofil og bogmærker indgår ikke i appens backup.
+Browserprofiler og bogmærker indgår ikke i appens backup.
 
 ### Valgfrit login under udvikling
 
@@ -77,8 +102,9 @@ En administrator kan oprette undermappen `login` som root med rettighederne
 `0700` inden start for at aktivere en lokal Unix-socket (`biblo.sock`, `0600`).
 Den er som standard slået fra og åbner ingen netværksport. Den tilbyder kun
 status, kontrol af login og en enkelt loginhandling til en lokal root-proces.
-Når du logger ud eller åbner GO! i browseren, sætter appen automatisk login
-på pause. Du kan bekræfte dit kontovalg på den
+Den lokale funktion gælder kun den første konto og kræver ro på begge hylder.
+Når du logger ud eller åbner GO! i browseren på den første konto, sætter
+appen automatisk login på pause. Du kan bekræfte dit kontovalg på den
 betroede computer for at logge ind én gang. Hvis et automatisk login
 bliver afbrudt eller afvist, skal du selv logge ind på boghylden.
 Brug kun funktionen, hvis du har tillid til alle apps med root-adgang til mappen.

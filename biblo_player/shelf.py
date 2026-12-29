@@ -5,7 +5,6 @@ import math
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, field
-from pathlib import Path
 import secrets
 import time
 
@@ -14,7 +13,7 @@ from playwright.async_api import Error as BrowserError
 
 import catalogue
 import loans
-from settings import DISPLAY, FAST, PLAYERS, SOURCE
+from settings import FAST, PROFILES, ORIGIN
 import timeline
 from bookmarks import Bookmarks
 from book_queue import BookQueue
@@ -113,7 +112,8 @@ async def press_pause(page):
 
 
 class Shelf:
-    def __init__(self, remote, send, bookmarks=None):
+    def __init__(self, remote, send, bookmarks=None, *, profile=PROFILES[0]):
+        self.profile = profile
         self.remote = remote
         self.cache = {}
         self.queue = BookQueue()
@@ -127,7 +127,7 @@ class Shelf:
         self.open_lock = asyncio.Lock()
         self.prepared = None
         self.refresh_lock = asyncio.Lock()
-        self.marks = bookmarks or Bookmarks(Path("/data/home/bookmarks.sqlite3"))
+        self.marks = bookmarks or Bookmarks(profile.home / "bookmarks.sqlite3")
         self.rescue = Rescue(self, send)
         self.pending = None
         self.queue_wait = None
@@ -362,6 +362,12 @@ class Shelf:
         except Exception:
             self.report("unavailable")
 
+    def configuration(self):
+        display = self.profile.display(ORIGIN)
+        if self.profile.name:
+            display.update(listener=self.profile.name, second=self.profile.second)
+        return dict(speakers=display, source=self.profile.source)
+
     async def books(self, request):
         if request.query.get("points") == "1":
             return web.json_response({"points": self.points()})
@@ -373,7 +379,7 @@ class Shelf:
                 await self.library(force)
             return web.json_response({
                 "books": [book_fields(book) for book in self.cache.values()],
-                "points": self.points(), "speakers": DISPLAY, "source": SOURCE,
+                "points": self.points(), **self.configuration(),
                 "refresh": time.monotonic() - self.refresh_at >= CACHE_SECONDS,
             })
         except loans.LoanError as err:
@@ -869,7 +875,7 @@ class Shelf:
         starting = action in START_ACTIONS
         if action == "prepare" and data.get("intent") not in START_ACTIONS:
             return fail("action", 400)
-        if (starting or action == "prepare" or output is not None) and output not in PLAYERS:
+        if (starting or action == "prepare" or output is not None) and output not in self.profile.players:
             return fail("speaker", 400)
         if not starting and action not in ("prepare", "seek", "pause", "stop", "timer"):
             return fail("action", 400)

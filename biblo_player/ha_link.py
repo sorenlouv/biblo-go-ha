@@ -11,7 +11,7 @@ import time
 
 import aiohttp
 
-from settings import FAST, PLAYERS, SOURCE, TIMERS
+from settings import FAST, PEER_PLAYERS, PEER_SOURCE, PLAYERS, SOURCE, TIMERS
 
 ENDPOINT = "ws://supervisor/core/websocket"
 SNAPSHOT_TIMEOUT = 3
@@ -138,6 +138,13 @@ class Link:
             return
         data = call.get("service_data") or {}
         targets = _targets(data)
+        # A concurrent start of the other configured input is independent.
+        # Unknown targets, grouping and duplicate uses of our own source still veto.
+        if (PEER_SOURCE and call["domain"] == "media_player" and call["service"] == "play_media"
+                and len(targets) == 1 and targets.issubset(PEER_PLAYERS)
+                and data.get("media_content_id") == PEER_SOURCE and not data.get("announce")
+                and not data.get("enqueue") and data.get("media_content_type") == "music"):
+            return
         own = False
         if self.expected:
             player, tag = self.expected

@@ -43,7 +43,7 @@ def build():
     return digest.hexdigest()
 
 
-async def serve(login, reader, writer):
+async def serve(login, reader, writer, *, others=()):
     ticket = None
 
     async def send(result):
@@ -56,6 +56,10 @@ async def serve(login, reader, writer):
             if struct.unpack("3i", peer)[1] != 0:
                 return
             action = await reader.readline()
+            for other in others:
+                if other.active or not await other.idle():
+                    await send(dict(state="busy", build=build(), host=GO_HOST))
+                    return
             if action in (b"status\n", b"check\n"):
                 state = "idle" if await login.idle() and not login.active else "busy"
                 if action == b"check\n" and state == "idle":

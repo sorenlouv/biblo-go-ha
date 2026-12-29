@@ -25,12 +25,11 @@ from zeroconf import IPVersion, ServiceStateChange
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
 
 from playback_health import HISTORY_SECONDS
-from settings import FAST, LABELS, ORIGIN, TARGETS
+from settings import FAST, LABELS, ORIGIN, SOURCE_NAME, TARGETS
 
 SERVICE = "_googlecast._tcp.local."
 MA_APP = "C35B0678"
-SOURCE_NAME = "Biblo GO!"
-SUFFIX = " - " + SOURCE_NAME
+SUFFIX = " - Biblo GO!"
 UNRESOLVED = object()  # A lookup timeout is not a change of identity.
 
 
@@ -327,7 +326,7 @@ class Observer(BaseController):
             new_id = extended.get("mediaSessionId")
             if (state != "IDLE" or extended.get("playerState") != "LOADING"
                     or not valid_url(self.player, url) or url == self.url
-                    or media.get("metadata", {}).get("title") != "Biblo GO!"
+                    or media.get("metadata", {}).get("title") != SOURCE_NAME
                     or (new_id is not None and (type(new_id) is not int or new_id < 0))
                     or (self.pending and self.pending[1] != url)):
                 self.clear()

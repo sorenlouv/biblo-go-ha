@@ -1,0 +1,147 @@
+"""Exercise both accounts on the same ingress and each isolated observer."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from aiohttp.test_utils import TestClient, TestServer
+
+APP = Path(__file__).resolve().parents[1] / "biblo_player"
+sys.path.insert(0, str(APP))
+import main
+import settings
+
+SINGLE = json.loads(Path(__file__).with_name("options.json").read_text())
+A, B = SINGLE["speakers"]
+DUAL = dict(SINGLE, first_name="Alma", second_name="Max", second_player=B["player"],
+            second_source="vban_receiver--Second://audio_source/main")
+
+
+class Profiles(unittest.TestCase):
+    def test_require_distinct_complete_assignments(self):
+        for key in settings.PROFILE_FIELDS:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                settings.validate({**DUAL, key:""})
+        for changes in (dict(first_name="mAX"), dict(second_name=" " * 4),
+                        dict(second_name="a"*25), dict(second_source=SINGLE["source"]),
+                        dict(second_source="other"), dict(second_player=B["cast"]),
+                        dict(speakers=[B]), dict(speakers=[dict(A, fast=False, timer=B["timer"]), B])):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                settings.validate({**DUAL, **changes})
+
+    def test_swapping_speakers_preserves_logins_and_sources(self):
+        settings.validate(DUAL)
+        original, = settings.profiles(SINGLE)
+        a, b = settings.profiles(DUAL)
+        swapped = settings.profiles(dict(DUAL, second_player=A["player"]))
+        self.assertEqual(original.home, a.home)
+        self.assertEqual(original.source, a.source)
+        self.assertEqual(original.players, a.players + b.players)
+        self.assertEqual(swapped[0].players, b.players)
+        self.assertEqual(swapped[1].players, a.players)
+        for before, after in zip((a, b), swapped):
+            self.assertEqual(before.home, after.home)
+            self.assertEqual(before.source, after.source)
+
+    def test_observer_allows_only_distinct_ungrouped_sessions(self):
+        a, b = settings.profiles(DUAL)
+        for own, peer in [(a, b), (b, a)]:
+            config = dict(speakers=own.speakers, source=own.source, second=own.second,
+                          peer_players=peer.players, peer_source=peer.source)
+            subprocess.run([sys.executable, "-B", "-c", OBSERVER], cwd=APP, check=True,
+                           env={**os.environ, "BIBLO_CONFIG":json.dumps(config)})
+
+
+OBSERVER = """
+from unittest.mock import Mock
+import cast_watch, ha_link, recovery, settings, speaker_sync
+
+player, = settings.PLAYERS
+peer, = settings.PEER_PLAYERS
+label, other = ("Biblo GO!", "Biblo GO! 2") if player.endswith("_a") else ("Biblo GO! 2", "Biblo GO!")
+assert cast_watch.biblo_title("Story - Biblo GO!", label)
+assert not cast_watch.biblo_title("Story - Biblo GO!", other)
+row = dict(state="playing", attributes=dict(source=label, media_content_id=settings.SOURCE))
+assert speaker_sync.state(row) == "playing"
+guard = recovery.Guard(Mock())
+attrs = dict(source=other, media_content_id=settings.PEER_SOURCE)
+guard.states[peer] = dict(state="playing", attributes=attrs)
+assert speaker_sync.state(guard.states[peer]) == "away"
+assert guard.solo(player)
+attrs["group_members"] = [peer, player]
+assert not guard.solo(player)
+del attrs["group_members"]
+attrs["media_content_id"] = settings.SOURCE
+assert not guard.solo(player)
+sink = Mock()
+link = ha_link.Link(None, sink, None)
+data = dict(entity_id=peer, media_content_id=settings.PEER_SOURCE, media_content_type="music")
+event = dict(time_fired="2026-01-01T10:00:00+00:00",
+             data=dict(domain="media_player", service="play_media", service_data=data))
+link._service(event)
+sink.command.assert_not_called()
+data["media_content_id"] = settings.SOURCE
+link._service(event)
+sink.command.assert_called_once()
+"""
+
+
+class Ingress(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.remotes = [main.Remote(Mock(pages=[]), Mock(), p) for p in settings.profiles(DUAL)]
+        self.first, self.second = self.remotes
+        for remote in self.remotes:
+            remote.signin.idle = AsyncMock(return_value=True)
+        self.client = TestClient(TestServer(main.application(self.remotes)))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+        self.enterContext(patch.object(main, "authorized", side_effect=lambda ip, user, users: user in users))
+        self.headers = {"X-Remote-User-Name":"demo", "X-Biblo":"1"}
+
+    async def test_dual_routes_and_ownership(self):
+        for path in ("/rooms", "/second/", "/second/status", "/profiles", "/idle"):
+            self.assertEqual((await self.client.get(path)).status, 403)
+        rooms = await (await self.client.get("/rooms", headers=self.headers)).json()
+        self.assertEqual([r["speakers"]["listener"] for r in rooms["rooms"]], ["Alma", "Max"])
+        self.assertNotIn("cast_uuid", str(rooms))
+        for remote, pair, other in [(self.first, A, B), (self.second, B, A)]:
+            prefix = remote.profile.prefix
+            for path in ("/", "/rooms.js", "/status"):
+                response = await self.client.get(prefix + path, headers=self.headers)
+                self.assertEqual(response.status, 200)
+                await response.read()
+            for item in (pair, other):
+                data = {k:item[k] for k in ("player", "cast", "ma_id", "cast_uuid")}
+                result = await self.client.post(prefix+"/speaker", headers=self.headers, json=data)
+                self.assertEqual(await result.json(), {"matched":item == pair})
+            serial = remote.shelf.serial
+            for action in ("prepare", "resume", "pause", "stop"):
+                result = await self.client.post(prefix+"/play", headers=self.headers,
+                    json=dict(action=action, intent="resume", output=other["player"]))
+                self.assertEqual((await result.json())["error"], "speaker")
+                self.assertEqual(remote.shelf.serial, serial)
+
+    async def test_separate_bookmarks_timers_login_and_queue(self):
+        a, b = self.first.shelf, self.second.shelf
+        self.assertNotEqual(a.marks.path, b.marks.path)
+        self.assertNotEqual(self.first.signin.manual, self.second.signin.manual)
+        self.assertIsNot(a.queue, b.queue)
+        a.sleep_until = 123
+        self.assertFalse(b.sleep_until)
+        self.second.signin.idle.return_value = False
+        self.assertFalse((await (await self.client.get("/idle", headers=self.headers)).json())["idle"])
+        self.first.signin.logout = AsyncMock()
+        self.second.signin.logout = AsyncMock(return_value={"state":"signed-out"})
+        headers = {**self.headers, "X-Forwarded-Host":"test", "X-Forwarded-Proto":"https", "Origin":"https://test"}
+        response = await self.client.post("/second/login", headers=headers, json={"action":"logout"})
+        self.assertEqual(response.status, 200)
+        self.first.signin.logout.assert_not_called()
+        self.second.signin.logout.assert_awaited_once()
+
+    async def test_validate_only_existing_users(self):
+        for users, status in [(["demo"], 200), (["different"], 400)]:
+            result = await self.client.post("/validate", headers=self.headers, json=dict(DUAL, users=users))
+            self.assertEqual(result.status, status)

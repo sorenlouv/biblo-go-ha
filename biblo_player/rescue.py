@@ -3,9 +3,8 @@ import asyncio
 import secrets
 import time
 
-from settings import PLAYERS
 from channel import OUTAGE_LIMIT, READY_TIMEOUT, RECOVERY_TIMEOUT, book_title, valid_section
-from playback_health import Playout, Progress, fresh, report
+from playback_health import Playout, Progress, SECOND_SIGNAL, fresh, report
 import timeline
 
 VERIFY_AUDIO = 6
@@ -57,6 +56,9 @@ class Rescue:
         self.stalled = False
         self.revision = 0
 
+    def meter(self):
+        return report(SECOND_SIGNAL) if self.s.profile.second else report()
+
     def cancel(self):
         # Runs before taking the browser lock, even during a seek.
         self.revision += 1
@@ -82,7 +84,7 @@ class Rescue:
     def arm(self, *, continuous=False, resumed=False):
         self.cancel()
         s = self.s
-        if (s.link.player in PLAYERS and s.current and not s.link.held and s.was_playing
+        if (s.link.player in s.profile.players and s.current and not s.link.held and s.was_playing
                 and not (s.restore_error or s.save_error or s.need_pause or s.paused_at)):
             self.key = secrets.token_hex(12)
             if not ((continuous or resumed) and self.playout and self.binding and
@@ -114,7 +116,7 @@ class Rescue:
             async with asyncio.timeout(.25):
                 point = await timeline.read(page)
             tick = time.monotonic()
-            data = report()
+            data = self.meter()
             offset = data.get("offset")
             wire = tick + offset if type(offset) in (float, int) else None
             timing = [point["position"], point["duration"], wire, data.get("feed")]
@@ -173,7 +175,7 @@ class Rescue:
     def observe(self, state):
         if not self.tracking():
             return
-        data, now, tick = report(), time.time(), time.monotonic()
+        data, now, tick = self.meter(), time.time(), time.monotonic()
         self.playout.sample(state, data, now, tick)
         # The local timer owns these observations, even with no shelf
         # open. Keep them separate from Play authorisation and its nonce.
@@ -265,7 +267,7 @@ class Rescue:
                         or not timeline.same_duration(state["duration"], duration)
                         or not start - 1 <= state["position"] <= start + 15):
                     raise InterruptedError
-                data = report()
+                data = self.meter()
                 if (state["position"] >= start + .5 and fresh(data, time.time())
                         and data["last_signal_at"] > clicked
                         and data["packets"] > baseline["packets"]
@@ -285,7 +287,7 @@ class Rescue:
                 before = await player_state(page)
                 if self.stalled:
                     self.verify(key)
-                    if not self.progress.still_stalled(before, report()):
+                    if not self.progress.still_stalled(before, self.meter()):
                         # The evidence changed before we touched anything.
                         # Leave playback and the current speaker link alone.
                         self.held = self.stalled = self.pending_stall = False
@@ -361,7 +363,7 @@ class Rescue:
                     if self.stalled:
                         # Keep the original relay watermark so a delayed tap
                         # still wins. Only count new packets after this Play.
-                        baseline = report()
+                        baseline = self.meter()
                         if not fresh(baseline, time.time()) or baseline["packets"] < self.progress.packets:
                             raise InterruptedError
                     else:

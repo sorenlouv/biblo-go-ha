@@ -19,6 +19,8 @@ MA = "/api/hassio_ingress/music/ws"
 EXAMPLE = json.loads(Path(__file__).with_name("options.json").read_text())
 PAIR = EXAMPLE["speakers"][0]
 INSTANCE = "vban_receiver--Example"
+SECOND = "vban_receiver--Second"
+SECOND_SOURCE = SECOND + "://audio_source/main"
 PARENT = """<!doctype html><meta name="viewport" content="width=device-width">
 <body style="margin:0"><home-assistant></home-assistant>
 <script>
@@ -57,7 +59,9 @@ class SetupUI(unittest.TestCase):
         self.completion_event = False
         self.fields = list(RECEIVER)
         self.cast = PAIR["cast_uuid"]
-        self.started = False
+        self.started = self.profiles = False
+        self.idle = True
+        self.states = {s[key]: {"state":"idle"} for s in EXAMPLE["speakers"] for key in ("cast", "player")}
 
     def ha(self, msg):
         if msg["type"] == "config/entity_registry/list":
@@ -120,6 +124,13 @@ class SetupUI(unittest.TestCase):
                                         "values":{"allow_audio_analysis":{"value":False}}},
                 "music/live_sources":[{"name":"Biblo GO!", "id":EXAMPLE["source"]}],
             }
+            if self.profiles:
+                second = EXAMPLE["speakers"][1]
+                responses["players/all"].append(dict(player_id=second["ma_id"], type="player",
+                    protocols=[dict(domain="chromecast", protocol_id=second["cast_uuid"])]))
+                done["result"]["instance_id"] = SECOND
+                responses["config/providers/get"]["name"] = "Biblo GO! 2"
+                responses["music/live_sources"].append(dict(name="Biblo GO! 2", id=SECOND_SOURCE))
             ws.send(json.dumps({"event":"notification"}))
             ws.send(json.dumps({"message_id":msg["message_id"], "result":responses[command]}))
             if self.progress and command == "config/flows/submit":
@@ -132,18 +143,30 @@ class SetupUI(unittest.TestCase):
         url = urlsplit(route.request.url)
         assert url.netloc == "local.invalid"
         if url.path == self.panel:
-            return route.fulfill(content_type="text/html", body=PARENT)
+            parent = PARENT.replace("is_admin:true},", "is_admin:true},states:" + json.dumps(self.states) + ",")
+            if self.profiles:
+                parent = parent.replace(INGRESS, INGRESS + "profiles")
+            return route.fulfill(content_type="text/html", body=parent)
         if url.path == "/favicon.ico":
             return route.abort()
         assert url.path.startswith(INGRESS)
         name = url.path[len(INGRESS):]
         if name == "identity":
-            return route.fulfill(json={"username":"demo", "id":"user"})
+            return route.fulfill(json={"username":"demo", "id":"user", "profiles":self.profiles})
+        if name == "profiles":
+            name = ""
+        if name == "idle":
+            return route.fulfill(json={"idle":self.idle})
         if name == "validate":
-            settings.validate(route.request.post_data_json)
+            try:
+                settings.validate(route.request.post_data_json)
+            except ValueError:
+                return route.fulfill(status=400)
             return route.fulfill(json={"valid": True})
         if name == "status" and self.started:
-            return route.fulfill(json={"ready": True})
+            return route.fulfill(json={"ready": True, "speakers":{"listener":self.options.get("first_name")}})
+        if self.started and name == "second/":
+            return route.fulfill(content_type="text/html", body="<h1>Login</h1>")
         if self.started and name == "":
             return route.fulfill(content_type="text/html; charset=utf-8", body="<h1>Mine lån</h1>")
         assert name in ("", "setup.js", "setup.css")
@@ -170,6 +193,69 @@ class SetupUI(unittest.TestCase):
 
     def tearDown(self):
         self.assertEqual(self.errors, [])
+
+    def accounts(self, **fields):
+        self.profiles = True
+        self.options = dict(EXAMPLE, **fields)
+        self.receivers = [dict(name="Biblo GO!", instance_id=INSTANCE)]
+        self.open()
+        self.ui.locator("#first").fill("Alma")
+        self.ui.locator("#second").fill("Max")
+
+    def test_add_account_and_open_its_login(self):
+        self.accounts()
+        expect(self.ui.locator("#first-rooms")).to_have_text("Speaker A")
+        self.submit()
+        expect(self.ui.get_by_text("Login")).to_be_visible(timeout=6000)
+        self.assertEqual(self.writes, ["config/providers/setup", "config/flows/submit",
+                                       "config/providers/save", "options", "restart"])
+        self.assertEqual(dict(self.requests)["config/flows/submit"]["values"],
+                         dict(RECEIVER, bind_port=6981, vban_stream_name="Biblo2"))
+        self.assertEqual(self.options, dict(EXAMPLE, first_name="Alma", second_name="Max",
+            second_player=EXAMPLE["speakers"][1]["player"], second_source=SECOND_SOURCE))
+
+    def test_invalid_names_before_writes(self):
+        self.accounts()
+        self.ui.locator("#second").fill("ALMA")
+        self.submit()
+        expect(self.ui.locator("#status")).to_contain_text("forskellige navne")
+        self.assertFalse(self.writes)
+
+    def test_busy_browser_blocks_profiles(self):
+        self.idle = False
+        self.accounts()
+        self.submit()
+        expect(self.ui.locator("#status")).to_contain_text("Stop først")
+        self.assertFalse(self.writes)
+
+    def test_active_second_cast_blocks_profiles(self):
+        self.states[EXAMPLE["speakers"][1]["cast"]]["state"] = "paused"
+        self.accounts()
+        self.submit()
+        expect(self.ui.locator("#status")).to_contain_text("Stop først")
+        self.assertFalse(self.writes)
+
+    def test_swap_speakers_reuses_second_receiver(self):
+        self.accounts(first_name="Alma", second_name="Max", second_source=SECOND_SOURCE,
+                      second_player=EXAMPLE["speakers"][1]["player"])
+        self.receivers.append(dict(name="Biblo GO! 2", instance_id=SECOND))
+        self.transport = dict(RECEIVER, bind_port=6981, vban_stream_name="Biblo2")
+        self.ui.locator("#room").select_option(PAIR["player"])
+        expect(self.ui.locator("#first-rooms")).to_have_text("Speaker B")
+        self.submit()
+        expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=6000)
+        self.assertEqual(self.writes, ["config/flows/abort", "options", "restart"])
+        self.assertEqual(self.options["second_player"], PAIR["player"])
+        self.assertEqual(self.options["source"], EXAMPLE["source"])
+
+    def test_back_to_one_without_modifying_sources(self):
+        self.accounts(first_name="Alma", second_name="Max", second_source=SECOND_SOURCE,
+                      second_player=EXAMPLE["speakers"][1]["player"])
+        self.ui.locator("#one").check()
+        self.submit()
+        expect(self.ui.get_by_text("Mine lån")).to_be_visible(timeout=6000)
+        self.assertEqual(self.writes, ["options", "restart"])
+        self.assertEqual(settings.profiles(self.options), settings.profiles(EXAMPLE))
 
     def test_from_empty_to_player(self):
         self.open()

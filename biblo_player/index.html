@@ -9,10 +9,12 @@
   <script defer src="speakers.js"></script>
   <script defer src="volume.js"></script>
   <script defer src="queue.js"></script>
+  <script defer src="rooms.js"></script>
   <script defer src="shelf.js"></script>
 </head>
 <body>
   <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
     <symbol id="i-phones" viewBox="0 0 24 24"><path d="M3 16v-4a9 9 0 0 1 18 0v4M3 13h3q2 0 2 2v4q0 2-2 2H5q-2 0-2-2zM21 13h-3q-2 0-2 2v4q0 2 2 2h1q2 0 2-2z"/></symbol>
     <symbol id="i-speaker" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="4"/><circle cx="12" cy="14" r="4"/><path d="M11.5 6h1"/></symbol>
     <symbol id="i-login" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></symbol>
@@ -109,7 +111,14 @@
     </form>
     <button class="pill" id="logout" hidden>Log ud</button>
     <button class="pill" id="retry-login" hidden>Prøv igen</button>
+    <a href="profiles" id="add-account" hidden>Tilføj bibliotekskonto</a>
     <a href="browser" id="advanced">Åbn GO! i browseren</a>
+  </dialog>
+  <dialog id="accounts" aria-labelledby="accounts-title">
+    <form method="dialog"><button aria-label="Luk">×</button></form>
+    <h2 id="accounts-title">Bibliotekskonti</h2>
+    <div id="listeners" class="rooms"></div>
+    <a id="manage" class="pill" href="profiles">Navne og højttalere</a>
   </dialog>
   <dialog id="book-choice" aria-labelledby="selected-title">
     <form method="dialog"><button aria-label="Luk">×</button></form>
@@ -130,6 +139,7 @@
     <form method="dialog"><button aria-label="Luk">×</button></form>
     <h2>Vælg højttaler</h2>
     <div id="outputs"></div>
+    <p id="room-help" hidden>Vælg en højttaler for at se dens boghylde. Det ændrer ikke afspilningen.</p>
     <a href="/app/d5369777_music_assistant" target="_top">Åbn Music Assistant <svg><use href="#i-up"/></svg></a>
   </dialog>
   <dialog id="sleep">

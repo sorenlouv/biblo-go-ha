@@ -12,7 +12,7 @@ import re
 import secrets
 import time
 
-from settings import FAST, LABELS, NATIVE, PLAYERS, SOURCE, TARGETS, TIMERS
+from settings import SOURCE_NAME, FAST, LABELS, NATIVE, PLAYERS, SOURCE, TARGETS, TIMERS
 from cast_start import Startup
 from channel import OUTAGE_LIMIT, READY_TIMEOUT, RECOVERY_TIMEOUT, STALL_SECONDS
 from cast_watch import SUFFIX, biblo_title, valid_url
@@ -509,7 +509,7 @@ class Guard:
             if members - {entity} and (entity in targets or members & targets):
                 return False
             if entity not in targets and state["state"] in ACTIVE and (
-                    a.get("source") == "Biblo GO!" or a.get("media_content_id") == SOURCE or
+                    a.get("source") == SOURCE_NAME or a.get("media_content_id") == SOURCE or
                     a.get("app_name") == "Music Assistant" and
                     biblo_title(a.get("media_title"), a.get("media_album_name"))):
                 return False
@@ -520,7 +520,7 @@ class Guard:
         cast = self.states.get(NATIVE[player], {})
         m, c = ma.get("attributes", {}), cast.get("attributes", {})
         volume = (c.get("volume_level"), c.get("is_volume_muted"))
-        if (m.get("source") != "Biblo GO!" or not self.solo(player)
+        if (m.get("source") != SOURCE_NAME or not self.solo(player)
                 or c.get("app_name") != "Music Assistant" or c.get("app_id") != "C35B0678"
                 or volume[0] is None or volume[1] is not False):
             return None

@@ -1,5 +1,6 @@
-## 1.4.5
+## 1.5.0
 
-- Tryk på personikonet og vælg **Log ud**, også mens en bog spiller eller er sat på pause.
-- Du kan åbne og lukke menuen uden at afbryde bogen. Når du logger ud, gemmer appen din plads, stopper afspilningen og rydder køen og sovetimeren.
-- Du får besked, hvis appen ikke kan gemme din plads.
+- Lyt til to forskellige bøger samtidig på hver sin højttaler med to lånerkonti fra samme bibliotek.
+- Tilføj en konto under personikonet. Hver konto har sin egen boghylde, kø, sovetimer og egne bogmærker.
+- Tryk på højttalernavnet for at skifte hylde eller sætte den anden bog på pause.
+- Bruger du Androids fysiske lydstyrkeknapper, skal du også opdatere den valgfrie Home Assistant-pakke for at styre den anden højttaler.
