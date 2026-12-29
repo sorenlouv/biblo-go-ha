@@ -118,6 +118,8 @@ def before_play(browser, width, theme):
     def pick(name):
         frame.locator("#output").tap()
         frame.locator("#outputs button", has_text=name).tap()
+        if frame.locator("#sound").is_visible():
+            frame.locator("#sound").tap()
         assert slider.is_visible() and slider.is_enabled()
         assert name in frame.locator("#volume").get_attribute("aria-label")
 
@@ -125,7 +127,7 @@ def before_play(browser, width, theme):
     assert level.inner_text() == "22 %"
     assert frame.locator("#clock, #now, .controls").evaluate_all("els => els.every(e => !e.offsetHeight)")
     assert frame.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    y = slider.bounding_box()["y"]
+    assert frame.locator("#sound").is_hidden()
     assert not page.evaluate("calls.length || signals.length || window.requestVolume")
     frame.get_by_role("button", name="Skru ned").tap()
     page.wait_for_function("calls.length === 1")
@@ -145,15 +147,15 @@ def before_play(browser, width, theme):
     assert not page.evaluate("signals.length || window.requestVolume")
     assert not requests
 
-    # A stopped book restores the transport controls without moving the slider.
+    # A stopped book restores the transport controls and folds the slider away.
     playback.update(loaded=True, playing=False, book=BOOK, position=5, duration=60, timelineId="loan")
     frame.evaluate("update", playback)
     assert frame.locator("#toggle").is_visible()
-    assert slider.bounding_box()["y"] == y
+    assert slider.is_hidden() and frame.locator("#sound").inner_text() == "50 %"
     pick("Speaker A")
     assert level.inner_text() == "21 %"
     page.evaluate("id => hass.states[id].attributes.volume_level = .17", MA)
-    frame.get_by_text("17 %", exact=True).wait_for()
+    frame.locator("#volume").get_by_text("17 %", exact=True).wait_for()
     slider.press("ArrowRight")
     page.wait_for_function("calls.length === 4")
     assert page.evaluate("calls[3]") == ["media_player", "volume_set", dict(entity_id=AUDIO, volume_level=.18)]
@@ -263,18 +265,26 @@ def opening(browser, width, theme):
     frame.get_by_role("button", name="Speaker A").tap()
     page.wait_for_function("calls.length === 1")
     assert frame.locator("#now span").inner_text() == "Åbner…"
+    if width <= 600:
+        assert frame.locator("#level").is_hidden()
+        frame.locator("#sound").tap()
 
     def layout():
-        return [frame.locator(s).bounding_box() for s in ("footer", "#toggle", "#position", "#level")]
+        return [frame.locator(s).bounding_box() for s in
+                ("footer", "#back", "#toggle", "#forward", "#position", "#level")]
 
     initial = layout()
     assert all(initial), initial
     assert frame.locator("#position").is_disabled()
+    assert frame.locator(".jump:disabled").count() == 2
     assert frame.locator("#volume output").inner_text() == "53 %"
     assert frame.locator("#volume :disabled").count() == 3
     assert not page.evaluate("signals.length")
     frame.locator("#level").tap(force=True)
     frame.locator("#position").tap(force=True)
+    if width <= 600:
+        assert frame.locator("#level").is_hidden()
+        frame.locator("#sound").tap()
 
     # MA can report playing before Cast has joined. Keep the controls in place.
     page.evaluate("id => hass.states[id].state = 'playing'", MA)
@@ -283,6 +293,7 @@ def opening(browser, width, theme):
     page.evaluate("id => hass.states[id].state = 'playing'", AUDIO)
     frame.locator("#position:enabled").wait_for()
     assert frame.locator("#now span").inner_text() == "På pause"
+    assert frame.locator(".jump:enabled").count() == 2
     assert layout() == initial
     page.evaluate("Object.values(hass.states).forEach(s => s.state = 'paused')")
     frame.locator("#level:enabled").wait_for()
@@ -313,9 +324,15 @@ def smoke(browser, width, theme):
     assert page.evaluate("calls.length === 0")
     assert frame.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert frame.locator("#volume output").text_content() == "4 %"
+    sound = frame.get_by_role("button", name="Lydstyrke · Speaker A, 4 %")
+    assert frame.locator("#level").is_hidden()
+    footer = frame.locator("footer").bounding_box()
+    sound.tap()
+    assert frame.locator("footer").bounding_box() == footer
     assert frame.locator("#level").bounding_box()["width"] > 130
     assert frame.locator("#quieter").bounding_box()["height"] >= 44
-    assert frame.locator("#volume").bounding_box()["y"] > frame.locator("#clock").bounding_box()["y"]
+    box = frame.locator("#volume").bounding_box()
+    assert box["y"] + box["height"] <= footer["y"]
     frame.get_by_role("button", name="Skru ned").tap()
     page.wait_for_function("calls.length === 1")
     frame.get_by_role("button", name="Skru op").tap()
@@ -323,6 +340,9 @@ def smoke(browser, width, theme):
     frame.locator("#level").press("ArrowRight")
     page.wait_for_function("calls.length === 3")
     assert frame.locator("#volume output").inner_text() == "5 %"
+    frame.locator("#level").press("Escape")
+    assert frame.locator("#level").is_hidden()
+    assert frame.locator("#sound small").inner_text() == "5 %"
     assert page.evaluate("calls") == [
         ["media_player", "volume_set", dict(entity_id=AUDIO, volume_level=n/100)] for n in (3, 4, 5)]
     page.evaluate("""() => requestVolume({
@@ -330,6 +350,15 @@ def smoke(browser, width, theme):
         data:{view:signals[0].event_data.view, change:'down'}})""")
     page.wait_for_function("calls.length === 4")
     assert page.evaluate("calls[3][2].volume_level") == 0.04
+    assert sound.is_visible()
+    sound.tap()
+    page.set_viewport_size({"width": 900, "height": 700})
+    frame.locator("#sound").wait_for(state="hidden")
+    assert frame.locator("#level").is_visible()
+    assert frame.locator("#volume").bounding_box()["y"] > frame.locator("#clock").bounding_box()["y"]
+    page.set_viewport_size({"width": width, "height": 700})
+    sound.wait_for()
+    assert frame.locator("#level").is_hidden()
     page.evaluate("history.pushState({}, '', '/lovelace')")
     page.wait_for_function("!signals.at(-1).event_data.active && !requestVolume")
     assert frame.locator("#volume :disabled").count() == 3

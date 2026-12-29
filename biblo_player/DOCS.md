@@ -69,6 +69,12 @@ eller **Log ud** under personikonet.
 Hvis biblioteket kræver en ekstra bekræftelse, kan du ikke give den på
 boghylden. Kontakt biblioteket, hvis du har brug for hjælp.
 
+## Hop i bogen
+
+Tryk på **15** til venstre eller højre for afspilningsknappen for at hoppe
+15 sekunder tilbage eller frem. Træk i tidslinjen for at hoppe længere.
+En bog på pause bliver på pause, og sovetimeren fortsætter som før.
+
 ## Afspil flere lydbøger i træk
 
 Tryk på en anden lånt bog, mens du lytter. **Føj til kø** lægger den sidst i køen.
@@ -89,9 +95,13 @@ forsvinder afleverede og udløbne lån fra køen.
 Alle på samme konto deler køen. Pause bevarer den. Køen ryddes, når du
 trykker på **Stop**, logger ud eller genstarter appen.
 
-## Lydstyrke på Android
+## Lydstyrke
 
-Skyderen virker uden tilvalg. Til telefonens lydstyrkeknapper findes
+På telefonen kan du se lydstyrken ved siden af månen, når en bog er åben.
+Tryk på højttalerikonet for at vise skyderen. Før du åbner en bog, kan du
+justere lydstyrken, så snart du har valgt en højttaler.
+
+Skyderen virker uden tilvalg. Til lydstyrkeknapperne på Android findes
 [en valgfri Home Assistant-pakke](https://github.com/sorenlouv/biblo-go-ha/tree/main/optional).
 
 ## Adgang og data

@@ -3,6 +3,71 @@ from playwright.sync_api import sync_playwright
 from volume_ui import BOOK, SOURCE, MA, speakers, start
 
 
+def jumps(browser, width, theme):
+    state = dict(loaded=True, playing=True, source=SOURCE, book=BOOK, duration=100.25,
+                 timelineId="original", position=63, output=MA, playout="ready", listenPosition=42.75)
+    calls = []
+
+    def handle(body):
+        calls.append(body)
+        target = body["position"]
+        state.update(position=target, listenPosition=target, finished=target == state["duration"],
+                     timelineId=str(len(calls)))
+        return state
+
+    page, frame, errors = start(browser, width, speakers(), SOURCE, theme, playback=state, on_play=handle)
+    back = frame.get_by_role("button", name="15 sekunder tilbage")
+    forward = frame.get_by_role("button", name="15 sekunder frem")
+    play = frame.locator("#toggle").bounding_box()
+    left, right = back.bounding_box(), forward.bounding_box()
+    assert left["x"] + left["width"] <= play["x"] < play["x"] + play["width"] <= right["x"]
+    assert all(min(rect["width"], rect["height"]) >= 44 for rect in (left, play, right))
+    assert frame.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+    def jump(button, target, *, keyboard=False):
+        timeline = state["timelineId"]
+        if keyboard:
+            button.press("Enter")
+        else:
+            button.tap()
+        frame.wait_for_function("id => !command && lastState.timelineId !== id", arg=timeline)
+        assert calls[-1] == dict(action="seek", sample=False, output=MA, timelineId=timeline, position=target)
+        assert frame.locator("#toggle").bounding_box() == play
+
+    jump(back, 27.75)  # Relative to the speaker, not the upstream or rounded slider time.
+    jump(forward, 42.75)
+    state.update(playout="waiting", startPosition=3, position=60)
+    frame.evaluate("update", state)
+    jump(back, 45)
+    state.update(playing=False, position=8)
+    frame.evaluate("update", state)
+    jump(back, 0)
+    assert back.is_disabled()
+    jump(forward, 15, keyboard=True)
+    assert frame.locator("#toggle").get_attribute("aria-label") == "Afspil"
+    state.update(position=97)
+    frame.evaluate("update", state)
+    jump(forward, 100.25)
+    assert forward.is_disabled()
+    state.update(position=0)  # GO! can reset the clock after reaching the end.
+    frame.evaluate("update", state)
+    jump(back, 85.25)
+
+    # A finger down on one book must not move its replacement.
+    page.mouse.move(left["x"] + 20, left["y"] + 20)
+    page.mouse.down()
+    state.update(timelineId="new")
+    frame.evaluate("update", state)
+    page.mouse.up()
+    assert frame.evaluate("!command") and len(calls) == 7
+    for invalid in [dict(restoreError=True), dict(loading=True), dict(timelineId=None), dict(duration=0)]:
+        frame.evaluate("update", {**state, **invalid})
+        assert back.is_disabled() and forward.is_disabled()
+    assert not errors and not page.evaluate("calls.length")
+    print(f"15-second jumps passed at {width}px ({theme})")
+    page.close()
+
+
 def smoke(browser, width, theme):
     state = dict(loaded=True, playing=True, source=SOURCE, book=BOOK, duration=27000.4,
                  timelineId="original", position=3700, point={"position":3700})
@@ -79,4 +144,6 @@ if __name__ == "__main__":
         browser = pw.chromium.launch()
         for size, theme in [(320, "light"), (412, "dark")]:
             smoke(browser, size, theme)
+            jumps(browser, size, theme)
+        jumps(browser, 980, "light")
         browser.close()

@@ -30,6 +30,15 @@ let libraryError = "", libraryRead = 0, fetching = false, searching = false, com
 let poll, searchDelay, searchController, lastState, revision = 0, notifyTimer;
 let fastUntil = 0;
 
+const compact = matchMedia("(max-width:600px)");
+function layoutVolume() {
+  const row = $("#volume");
+  const popup = compact.matches && !$("footer").classList.contains("volume-only") && "popover" in row;
+  $("#sound").hidden = !popup;
+  row.toggleAttribute("popover", popup);
+}
+compact.addEventListener("change", layoutVolume);
+
 const volume = new Volume(speakers, () => (!command || command.action === "seek") &&
   !lastState?.loading && !$("footer").hidden,
   level => {
@@ -42,6 +51,8 @@ const volume = new Volume(speakers, () => (!command || command.action === "seek"
     if (slider.disabled === disabled && output.value === label &&
         slider.valueAsNumber === (level ?? 0) && row.getAttribute("aria-label") === name) return;
     row.setAttribute("aria-label", name);
+    $("#sound small").textContent = label;
+    $("#sound").setAttribute("aria-label", name + ", " + label);
     slider.disabled = disabled;
     slider.value = level ?? 0;
     slider.setAttribute("aria-valuetext", level === null ? "Ikke tilgængelig" : label);
@@ -671,6 +682,23 @@ $("#restart").onclick = () => restartBook(lastState?.book);
 
 const position = $("#position");
 let scrub = null;
+function timelinePosition(state, phase) {
+  // GO! can be several seconds ahead of the sound at the speaker. When
+  // unconfirmed, use GO!'s current time. startPosition can predate a pause.
+  if (state.finished) return state.duration;
+  return phase === "ready" ? state.listenPosition : state.position;
+}
+for (const [button, seconds] of [[$("#back"), -15], [$("#forward"), 15]]) {
+  let pressed;
+  button.onpointerdown = () => { pressed = lastState?.timelineId; };
+  button.onclick = event => {
+    const {timelineId, duration} = lastState;
+    if (scrub || position.disabled || (event.detail && pressed !== timelineId)) return;
+    const from = timelinePosition(lastState, playbackPhase(lastState));
+    const target = Math.min(duration, Math.max(0, from + seconds));
+    if (target !== from) run("seek", null, {timelineId, position:target});
+  };
+}
 function previewTime(seconds) {
   $("#clock time").textContent = timeLabel(seconds);
   position.setAttribute("aria-valuetext", timeLabel(seconds) + " af " + timeLabel(lastState.duration));
@@ -684,6 +712,9 @@ function showTimeline(state, busy, phase) {
   // Keep the thumb under the finger across status polls. A replacement
   // recording must never receive the previous recording's pointer release.
   position.disabled = disabled || !!scrub && scrub.id !== state.timelineId;
+  const from = timelinePosition(state, phase);
+  $("#back").disabled = disabled || !(from > 0);
+  $("#forward").disabled = disabled || !(from < state.duration);
   if (pending) {
     position.max = 1;
     position.value = 0;
@@ -695,15 +726,14 @@ function showTimeline(state, busy, phase) {
   position.max = Math.ceil(state.duration);
   // Keep the slider usable during buffering. Never advance it based on the
   // upstream book while waiting for the selected receiver.
-  const heard = phase === "ready" ? state.listenPosition : state.position;
   const waiting = phase && phase !== "ready" && command?.position == null;
   if (waiting) {
     if (position.dataset.timeline !== state.timelineId) position.value = state.startPosition ?? 0;
     $("#clock time").textContent = "–:––";
     position.setAttribute("aria-valuetext", "Afventer lyd");
   } else {
-    position.value = command?.position ?? (state.finished ? position.max : heard);
-    previewTime(command?.position ?? (state.finished ? state.duration : heard));
+    position.value = command?.position ?? (state.finished ? position.max : from);
+    previewTime(command?.position ?? from);
   }
   position.dataset.timeline = state.timelineId;
   $("#clock time:last-child").textContent = timeLabel(state.duration);
@@ -757,6 +787,7 @@ function showPlayer() {
   const showTransport = !!(busy || state.loaded || connected || book);
   $("footer").hidden = !showTransport && !speakers.outputs.has(speakers.id);
   $("footer").classList.toggle("volume-only", !showTransport);
+  layoutVolume();
   volume.refresh();
   if (!showTransport) return;
   const art = $("#art");

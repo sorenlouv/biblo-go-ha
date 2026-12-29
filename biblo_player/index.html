@@ -23,6 +23,8 @@
     <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M7 4 20 12 7 20z"/></symbol>
     <symbol id="i-replay" viewBox="0 0 24 24"><path d="M4 4v6h6M4 10a8.5 8.5 0 1 1 1 7"/><path fill="currentColor" stroke="none" d="M10 8.5 16 12l-6 3.5Z"/></symbol>
     <symbol id="i-pause" viewBox="0 0 24 24"><path stroke-width="4" d="M8 5v14M16 5v14"/></symbol>
+    <symbol id="i-jump" viewBox="0 0 32 32"><path d="M11.5 6.3a11.7 11.7 0 1 1-6.4 6.4M15.5 1.8l-4.4 4.6 5.6 2.2"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zM16 9a5 5 0 0 1 0 6M19 6a9 9 0 0 1 0 12"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect fill="currentColor" x="5" y="5" width="14" height="14" rx="2"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.7 14a9 9 0 0 1-10.8-11A9 9 0 1 0 20.7 14Z"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="M4 13l5 5L20 6"/></symbol>
@@ -76,14 +78,20 @@
   </div>
   <footer hidden>
     <div id="player">
-      <div id="now"><div id="art"></div><div class="meta"><strong></strong><span id="playback" role="status"></span></div></div>
-      <div class="controls">
+      <div id="now">
+        <div id="art"></div>
+        <div class="meta"><strong></strong><span id="playback" role="status"></span></div>
         <button id="timer" aria-label="Sovetimer" title="Sovetimer" aria-haspopup="dialog"><svg><use href="#i-moon"/></svg><small></small></button>
+        <button id="sound" popovertarget="volume" aria-label="Lydstyrke" title="Lydstyrke" hidden><svg><use href="#i-volume"/></svg><small></small></button>
+      </div>
+      <div class="controls">
+        <button id="restart" title="Start forfra" aria-label="Start forfra"><svg><use href="#i-replay"/></svg></button>
+        <button id="back" class="jump" aria-label="15 sekunder tilbage" title="15 sekunder tilbage"><svg aria-hidden="true"><use href="#i-jump"/></svg>15</button>
         <button id="toggle" aria-label="Afspil" aria-describedby="playback"><svg><use href="#i-play"/></svg></button>
+        <button id="forward" class="jump" aria-label="15 sekunder frem" title="15 sekunder frem"><svg aria-hidden="true"><use href="#i-jump"/></svg>15</button>
         <button id="stop" aria-label="Stop" title="Stop"><svg><use href="#i-stop"/></svg></button>
       </div>
       <div id="clock">
-        <button id="restart" title="Start forfra" aria-label="Start forfra"><svg><use href="#i-replay"/></svg></button>
         <time>0:00</time>
         <input id="position" type="range" min="0" max="1" value="0" step="1" aria-label="Tid i bogen">
         <time>0:00</time>

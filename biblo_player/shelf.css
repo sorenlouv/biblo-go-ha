@@ -27,7 +27,7 @@ button:active:not(:disabled),a:active {transform:scale(.97)}
 :focus-visible {outline:3px solid #e48730;outline-offset:3px}
 button:disabled {opacity:.55;cursor:default}
 header,main,#player {max-width:var(--width);margin:auto;padding-inline:var(--gap)}
-header,.brand,nav,#search form,#now,.controls,#clock,#notice,.choices,.options {display:flex;align-items:center}
+header,.brand,nav,#search form,#now,#clock,#notice,.choices,.options {display:flex;align-items:center}
 header {padding-block:20px 14px;gap:10px}
 .brand {gap:8px;font-size:clamp(20px,4vw,27px);font-weight:850;letter-spacing:-.06em;white-space:nowrap;margin-right:auto}
 .brand svg {background:var(--accent);border-radius:12px;width:36px;height:36px;padding:7px;color:#183e39;stroke-width:2.4}
@@ -87,16 +87,29 @@ footer {position:fixed;z-index:1;bottom:0;inset-inline:0;background:var(--surfac
 .meta strong,.meta span {display:block}
 .meta strong {font-size:15px}
 .meta span {font-size:13px;margin-top:3px}
-.controls {gap:4px}
-.controls button {width:44px}
+#now .meta {flex:1}
+#now button {flex:none;width:44px;flex-direction:column;gap:0}
+#now small {font-size:11px;font-variant-numeric:tabular-nums}
+.controls {display:grid;grid-template-columns:44px 48px 48px 48px 44px;gap:4px;align-items:center}
+.jump {position:relative;height:48px;padding-top:3px;font:750 12px system-ui;letter-spacing:-.05em}
+.jump svg {position:absolute;inset:0;margin:auto;width:32px;height:32px;stroke-width:2.1}
+#back {grid-column:2}
+#forward svg {transform:scaleX(-1)}
+#restart,#stop {color:var(--quiet)}
 #toggle {width:48px;height:48px;position:relative}
 body.waiting #toggle::after,body.waiting .current .badge::after {
   content:"";position:absolute;inset:4px;border:2px solid currentColor;
   border-right-color:transparent;border-radius:50%;pointer-events:none
 }
-#timer {flex-direction:column;gap:0}
-#timer small {font-size:11px}
-#volume {grid-column:1/-1;display:flex;align-items:center;margin:-5px 0}
+#volume {grid-column:1/-1;align-items:center;margin:-5px 0;display:flex}
+#volume[popover]:not(:popover-open) {display:none}
+#volume[popover] {
+  inset:auto 12px calc(166px + env(safe-area-inset-bottom)) auto;
+  width:min(360px,100% - 24px);margin:0;padding:6px;
+  background:var(--surface);color:inherit;border:1px solid var(--line);border-radius:20px;
+  box-shadow:0 4px 24px #0002
+}
+#volume[popover] output {text-align:center}
 #volume button {width:44px;font-size:23px;border-radius:50%}
 #level {flex:1;min-width:0;height:44px;margin:0 6px;cursor:pointer;accent-color:var(--ink);touch-action:pan-y}
 #volume output {width:5ch;white-space:nowrap;text-align:right;font-size:14px;font-weight:650;font-variant-numeric:tabular-nums}
@@ -104,7 +117,6 @@ body.waiting #toggle::after,body.waiting .current .badge::after {
 #clock time {width:7ch;text-align:center}
 #position {flex:1;min-width:0;height:44px;margin:0;cursor:pointer;accent-color:var(--ink);touch-action:pan-y}
 #position:disabled,#level:disabled {cursor:default}
-#restart {width:44px;color:var(--ink)}
 .restart {font-size:13px;gap:5px;color:var(--quiet)}
 .restart svg {width:16px;height:16px}
 dialog {width:min(360px,92vw);color:inherit;background:var(--surface);border:0;border-radius:24px;padding:24px;box-shadow:0 10px 100px #0002}
@@ -119,15 +131,20 @@ dialog h2 {font-size:21px;letter-spacing:-.035em;margin-bottom:16px}
 dialog a,#sleep>button {font-size:14px;color:var(--quiet)}
 dialog a svg {width:16px}
 #outputs button {display:flex;width:100%;justify-content:start;padding:0 14px;min-height:54px;background:var(--pale);border-radius:14px;margin-bottom:10px}
+@media(max-width:600px) {
+  footer:not(.volume-only) #player {grid-template-columns:minmax(0,1fr);gap:0;padding-block:8px 10px}
+  #now {gap:8px}
+  #art {width:44px}
+  #clock {margin:0}
+  .controls {order:1;justify-content:space-between;width:min(100%,360px);margin:auto}
+}
 @media(max-width:420px) {
   .brand {gap:5px}
   .brand svg {width:30px;height:30px;padding:5px;border-radius:10px}
   #output {padding-inline:10px;gap:4px;font-size:13px}
   header {gap:5px;padding-block:12px 6px}
   #player {padding-inline:12px;column-gap:4px}
-  #now {gap:8px}
   #art {width:40px}
-  .controls {gap:0}
   .options {flex-wrap:wrap}
 }
 @media(max-width:355px) {
