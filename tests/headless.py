@@ -102,7 +102,7 @@ async def player():
             if url.startswith(policy.HOME):
                 cookies = SimpleCookie((await route.request.all_headers()).get("cookie", ""))
                 note("login", number, cookies["SSESSexample"].value if "SSESSexample" in cookies else "guest")
-            if "&device=" in url:
+            if "?device=" in url:
                 note("device", number, url.rpartition("=")[2])
             await go.route(route)
 

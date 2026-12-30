@@ -4,6 +4,7 @@ import secrets
 import time
 
 from channel import OUTAGE_LIMIT, READY_TIMEOUT, RECOVERY_TIMEOUT, book_title, valid_section
+from errors import ShelfError
 from playback_health import Playout, Progress, fresh, report
 import timeline
 
@@ -15,7 +16,7 @@ unconfirmed = None
 
 
 async def play_if_current(page, deadline):
-    """Check time in the same browser turn as the click. No delayed auto-wait click."""
+    """Check time and GO!'s questions in the same browser turn as the click. No delayed auto-wait click."""
     from shelf import PLAY, PAUSE
     global unconfirmed
     # Also expire permission if the browser was stalled after HA's last check.
@@ -23,15 +24,17 @@ async def play_if_current(page, deadline):
     # A Stop can cancel this call while the click is on its way. A busy
     # browser may still dispatch it as late as the limit.
     unconfirmed = page, time.monotonic() + limit - time.time()
-    pressed = await page.locator(PLAY).evaluate_all("""(buttons, limit) => {
+    done = await page.locator(PLAY).evaluate_all("""(buttons, limit) => {
+        if ([...document.querySelectorAll("[role=dialog],[role=alertdialog],dialog[open]")]
+            .some(d => d.getClientRects().length)) return "asked";
         if (buttons.length !== 1 || buttons[0].matches(':disabled, [aria-disabled="true"]')
-                || Date.now() >= limit) return false;
+                || Date.now() >= limit) return "";
         buttons[0].click();
-        return true;
+        return "pressed";
     }""", limit * 1000)
-    if not pressed:
+    if done != "pressed":
         unconfirmed = None
-        raise InterruptedError
+        raise ShelfError("session") if done else InterruptedError
     unconfirmed = page, time.monotonic()
     await page.locator(PAUSE).first.wait_for(timeout=PLAY_ALLOWANCE * 1000)
     unconfirmed = None
@@ -324,7 +327,7 @@ class Rescue:
                 if (not before["playing"] or not s.unchanged_pause(page, state, check_library=False)
                         or not 0 < state["position"] < state["duration"] - .5):
                     raise InterruptedError
-                checkpoint = s.last_point if s.mark_key() else state
+                checkpoint = s.last_point if s.loan else state
                 if not checkpoint or not timeline.same_duration(checkpoint["duration"], state["duration"]):
                     raise InterruptedError
                 # All later checks must agree with the original pause, even if
@@ -353,7 +356,7 @@ class Rescue:
                     await self.position(key, pos, duration)
                     # Hold the last durable point until the recap catches up,
                     # even if a tap, timeout or failed seek interrupts it.
-                    if s.mark_key():
+                    if s.loan:
                         s.protect_until, s.recap = checkpoint["position"], rewind
                         s.restore_error = True
                     try:
@@ -389,7 +392,7 @@ class Rescue:
                     # The clock may run past the bookmark during a silent
                     # confirmation. Until commit, no tick or shutdown may
                     # replace it. A later manual resume will seek it again.
-                    s.replay_pending = bool(s.mark_key())
+                    s.replay_pending = bool(s.loan)
                     try:
                         # Undo a pending click at expiry even if the guard
                         # cannot deliver its cancellation promptly.

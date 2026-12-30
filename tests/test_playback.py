@@ -8,8 +8,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from player import (BOOK, EDITION, MINI, NEST, OTHER, OTHER_EDITION, OTHER_LOAN, PROFILES, PlayerFixture,
-                    player_state)
+from player import BOOK, LOAN, MINI, NEST, OTHER, OTHER_LOAN, PROFILES, PlayerFixture, player_state
 from channel import Channel, MAX_PACKET
 from main import listen
 from speaker_sync import Reports
@@ -38,8 +37,8 @@ class ParallelPlayback(PlayerFixture):
         await b.speaker_event(pause)
         self.assertTrue(await self.playing())
         self.assertFalse(await self.playing(b))
-        self.assertEqual(b.marks.load(OTHER["id"], OTHER_EDITION)["position"], 120)
-        self.assertFalse(a.marks.load(OTHER["id"], OTHER_EDITION))
+        self.assertEqual(b.marks.load(OTHER)["position"], 120)
+        self.assertFalse(a.marks.load(OTHER))
         await b.speaker_event(dict(player=MINI, before="paused", state="playing", at=time.time()))
         self.assertTrue(await self.playing(b))
         self.assertEqual(a.sleep_until, deadline)
@@ -64,7 +63,7 @@ class ParallelPlayback(PlayerFixture):
 
 class Playback(PlayerFixture):
     async def test_restart_explicit_zero_survives_reopen(self):
-        self.marks.save(BOOK["id"], EDITION, {"position": 3642, "duration": 7200})
+        self.marks.save(BOOK, {"position": 3642, "duration": 7200})
         self.assertEqual((await self.start(restart=True)).status, 200)
         self.assertEqual(await self.played(), [0])
         self.assertEqual(self.saved(), 0)
@@ -186,7 +185,7 @@ class Playback(PlayerFixture):
         await self.s.checkpoint()
         self.s.current = {**BOOK,"sample":True}
         self.s.suggestions[BOOK["id"]] = BOOK
-        self.s.edition = self.s.last_point = None
+        self.s.loan = self.s.last_point = None
         self.assertEqual((await self.seek(15)).status, 200)
         self.assertEqual((await self.s.play({"action":"restart","id":BOOK["id"],
                                             "sample":True,"output":NEST})).status, 200)
@@ -212,7 +211,7 @@ class Playback(PlayerFixture):
         await self.start()
         self.s.current = {**BOOK, "sample": True}
         self.s.suggestions[BOOK["id"]] = BOOK
-        self.s.edition = self.s.last_point = None
+        self.s.loan = self.s.last_point = None
         seek, entered = timeline.seek, asyncio.Event()
         async def slow(*args, **kw):
             entered.set()
@@ -235,7 +234,7 @@ class Playback(PlayerFixture):
         await self.start()
         self.s.current = {**BOOK, "sample": True}
         self.s.suggestions[BOOK["id"]] = BOOK
-        self.s.edition = self.s.last_point = None
+        self.s.loan = self.s.last_point = None
         with patch("timeline.seek", return_value=False):
             await self.refuse(dict(action="seek", timelineId=self.s.timeline_id, output=NEST, position=15),
                               409, "restore")
@@ -494,17 +493,42 @@ class Playback(PlayerFixture):
         await self.start(OTHER)
         self.assertEqual(await self.played(), [0])
         await self.move(262.333)
-        self.s.cache[BOOK["id"]]["edition"] = "870970-basis:1111"
-        await self.start()
-        self.assertEqual(self.marks.load(OTHER["id"], OTHER_EDITION)["position"],262.333)
+        borrowed = self.s.cache[BOOK["id"]]
+        # The same book in another recording has a place of its own.
+        self.s.cache[BOOK["id"]] = dict(borrowed, edition="870970-basis:1111", isbn="9780000001111", loan="loan-1111")
+        self.go.recordings["loan-1111"] = dict(seconds=7200, start=0, wait=0)
+        self.assertEqual((await self.start()).status, 200)
+        self.assertEqual(self.marks.load(OTHER)["position"],262.333)
         self.assertEqual(await self.played(), [0])
-        self.s.cache[BOOK["id"]]["edition"] = EDITION
+        self.s.cache[BOOK["id"]] = borrowed
         response = await self.start(duration=2500)
         self.assertEqual(json.loads(response.body)["error"], "restore")
         self.assertFalse(await self.playing())
         await self.s.check_timer()
         await self.s.checkpoint()
         self.assertEqual(self.saved(),503.625)
+
+    async def test_a_book_that_the_catalogue_loses_keeps_its_place(self):
+        works = self.go.works
+
+        async def shelf(works):
+            self.go.works = works
+            self.catalogue.editions.clear()
+            await self.s.library(force=True)
+            return next(book for book in self.s.cache.values() if book["loan"] == LOAN)
+
+        self.assertEqual((await self.start()).status, 200)
+        await self.move(610)
+        await self.s.play({"action": "stop"})
+        book = await shelf([])
+        self.assertNotEqual(book["id"], BOOK["id"])
+        self.assertEqual(self.s.points()[book["id"]]["position"], 610)
+        self.assertEqual((await self.start(book)).status, 200)
+        self.assertEqual(await self.played(), [605])
+        await self.move(900)
+        await self.s.play({"action": "stop"})
+        book = await shelf(works)
+        self.assertEqual((book["id"], self.s.points()[book["id"]]["position"]), (BOOK["id"], 900))
 
     async def test_timer_disconnect_and_late_resume(self):
         await self.start()
@@ -625,7 +649,7 @@ class Playback(PlayerFixture):
         self.assertTrue(await self.playing())
 
     async def test_failed_read_cannot_clobber_good_bookmark(self):
-        self.marks.save(BOOK["id"], EDITION, {"position": 137, "duration": 7200})
+        self.marks.save(BOOK, {"position": 137, "duration": 7200})
         connection = sqlite3.connect(self.s.profile.home / "bookmarks.sqlite3")
         try:
             connection.execute("BEGIN EXCLUSIVE")
@@ -640,7 +664,7 @@ class Playback(PlayerFixture):
         self.assertEqual(await self.played(), [132])
 
     async def test_pausing_during_replayed_context_keeps_original_point(self):
-        self.marks.save(BOOK["id"], EDITION, {"position": 27.52, "duration": 7200})
+        self.marks.save(BOOK, {"position": 27.52, "duration": 7200})
         await self.start()
         await self.move(25.32)
         await self.event("playing", "paused")
@@ -665,7 +689,7 @@ class Playback(PlayerFixture):
         self.assertEqual(self.saved(), 7199)
         await self.move(0)
         await self.s.play({"action":"pause"})
-        self.assertIsNone(self.marks.load(BOOK["id"], EDITION))
+        self.assertIsNone(self.marks.load(BOOK))
 
     async def test_go_leaving_its_page_and_tab_closure_do_not_change_saved_book(self):
         await self.start()
@@ -692,7 +716,7 @@ class Playback(PlayerFixture):
         self.assertIsNone(self.s.link.player)
 
     async def test_preview_not_saved_or_restored(self):
-        self.marks.save(BOOK["id"], EDITION, {"position":105, "duration":7200})
+        self.marks.save(BOOK, {"position":105, "duration":7200})
         self.lend_sample()
         self.assertEqual((await self.s.play({"action":"preview", "id":BOOK["id"], "output":MINI})).status, 200)
         self.assertEqual((await self.played(), self.go.opened), ([0], []))
@@ -700,7 +724,7 @@ class Playback(PlayerFixture):
         await self.s.check_timer()
         await self.s.play({"action":"pause"})
         self.assertEqual(self.saved(),105)
-        self.assertIsNone(self.s.mark_key())
+        self.assertIsNone(self.s.loan)
 
 
 if __name__ == "__main__":

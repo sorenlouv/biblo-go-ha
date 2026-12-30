@@ -29,7 +29,6 @@ TIMER = "timer.example"
 BOOK = {"id": "work-of:870970-basis:1001", "title": "En bog", "edition": "870970-basis:1003"}
 OTHER = {"id": "work-of:870970-basis:1002", "title": "En anden bog", "edition": "870970-basis:1004"}
 THIRD = {"id": "work-of:870970-basis:1005", "title": "Tredje", "edition": "870970-basis:1006"}
-EDITION, OTHER_EDITION = BOOK["edition"], OTHER["edition"]
 LOAN, OTHER_LOAN, THIRD_LOAN = "loan-1001", "loan-1002", "loan-1005"
 MUTED = {"media.volume_scale": "0.0"}
 
@@ -237,7 +236,7 @@ class PlayerFixture(Shared):
         return await (page or self.page).evaluate("played")
 
     def saved(self, book=BOOK):
-        return (self.marks.load(book["id"], book["edition"]) or {}).get("position")
+        return (self.marks.load(book) or {}).get("position")
 
     def lend_sample(self, book=BOOK, **recording):
         """Find a free sample, as a search does."""

@@ -17,7 +17,7 @@ from aiohttp import ClientSession, ClientTimeout, web
 from playwright.async_api import Error as BrowserError
 
 from account import Account
-from browser import Browser, Driver
+from browser import Browser, Driver, forget_login
 from catalogue import Catalogue
 from channel import Channel, PACING
 from library import Library
@@ -98,12 +98,16 @@ class Remote:
         if self.shelf.cache:
             self.wake()
 
-    async def sleep(self, **kwargs):
+    async def sleep(self, *, forget=False):
         """End Firefox. A story that is still on the shelf keeps its place there."""
         await self.shelf.rest()
         if browser := self.browser:
             self.browser = None
-            await browser.close(**kwargs)
+            await browser.close()
+        if forget and not self.browser:
+            # Otherwise somebody has started the next one meanwhile. For a guest it forgets the login first.
+            async with self.turn:
+                forget_login(self.profile)
 
     async def tend(self):
         """End a Firefox that has failed, or that nobody needs any more."""
@@ -116,12 +120,15 @@ class Remote:
             else:
                 self.failed = time.monotonic()
             async with self.lock:
-                await self.shelf.lost()
+                if self.browser is browser:
+                    await self.shelf.lost()
         elif not await self.unneeded():
             return
-        # Nobody waits for the lock while Firefox ends. The next one starts after it.
-        self.browser = None
-        await browser.close()
+        # A sign-out can have ended it meanwhile, and somebody can have started the next one.
+        if self.browser is browser:
+            # Nobody waits for the lock while Firefox ends. The next one starts after it.
+            self.browser = None
+            await browser.close()
 
     async def unneeded(self):
         """Take a story nobody has played for long out of Firefox. False if somebody still needs the player."""

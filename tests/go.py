@@ -31,7 +31,7 @@ FORM = """<form method="post" id="borchk-login-form" action="/login/identityProv
 # the page returns to the address it came from. The player starts paused.
 PAGE = """<!doctype html><html lang="da"><meta charset="utf-8"><title>GO!</title><body>
 <script>
-const listener = LISTENER, silent = SILENT, follows = FOLLOWS, state = {loan: null};
+const listener = LISTENER, silent = SILENT, follows = FOLLOWS, eager = EAGER, state = {loan: null};
 var slider, toggle, played = [], clicks = 0;
 // The container test listens to the sound of a book.
 let sound;
@@ -67,17 +67,24 @@ function mount({seconds, start, wait, tone}) {
     setTimeout(() => { slider.setAttribute("aria-valuenow", start); toggle.disabled = false; }, wait);
     if (!wait) slider.setAttribute("aria-valuenow", start);
     document.body.append(bar);
+    if (eager) toggle.click();
 }
 var ask = text => {
     if (silent) return;
     document.querySelector("[role=dialog]")?.remove();
     document.body.insertAdjacentHTML("beforeend", `<div role="dialog">${text}</div>`);
 };
+async function call(name) {
+    const answer = await fetch("https://SDK/" + name);
+    // The player signs in again by itself when its login is outdated.
+    return answer.status === 401 ? fetch("https://SDK/" + name) : answer;
+}
 async function open_loan(loan) {
     if (!listener || state.loan === loan) return;  // GO! keeps the player of the loan it has.
     state.loan = loan;
     const device = localStorage["@wdb/device-id"] ??= crypto.randomUUID();
-    const answer = await fetch(`https://SDK/Streaming-audiobook_playlist?checkoutId=${loan}&device=${device}`);
+    const known = await call("Devices-add?device=" + device);
+    const answer = known.ok || eager ? await call("Streaming-audiobook_playlist?checkoutId=" + loan) : known;
     if (!answer.ok) return ask("Du kan ikke lytte her");
     if (state.loan === loan) mount(await answer.json());
 }
@@ -115,6 +122,8 @@ class Go:
         self.hydration = 0  # Milliseconds before the buttons on the page of a book work.
         self.follows = True  # Whether the page for a loan opens it from its address.
         self.silent = False  # A refusal without a dialog.
+        self.eager = False  # A player that starts by itself, and goes on although GO! refuses the device.
+        self.outdated = 0  # How many more calls to the sound service come with a login that has ended.
         self.greeting = ""  # A dialog that meets the listener on the page of a book.
         self.asked = []
         self.logins = self.logouts = 0
@@ -280,7 +289,8 @@ class Go:
         ident, reader = path.removeprefix("/work/").removesuffix("/read"), path.endswith("/read")
         content = READER if reader else self.buttons(ident, self.signed_in(request))
         page = PAGE.replace("SDK", SDK).replace("CONTENT", content)
-        for name, value in (("LISTENER", self.signed_in(request)), ("SILENT", self.silent), ("FOLLOWS", self.follows)):
+        for name, value in (("LISTENER", self.signed_in(request)), ("SILENT", self.silent), ("FOLLOWS", self.follows),
+                            ("EAGER", self.eager)):
             page = page.replace(name, json.dumps(value))
         return web.Response(text=page, content_type="text/html")
 
@@ -342,6 +352,11 @@ class Go:
 
     async def sound(self, request, path):
         """GO!'s own player asks its sound service, and shows the time bar from the answer."""
+        if self.outdated:
+            self.outdated -= 1
+            return web.json_response({"error": {"status": "UNAUTHENTICATED"}}, status=401)
+        if path == "/Devices-add":
+            return web.json_response({})
         recording = self.recordings.get(request.query.get("checkoutId"))
         return recording and web.json_response(recording)
 

@@ -15,8 +15,9 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, CookieJar
 from yarl import URL
 
 from account import Account
-from catalogue import CatalogueError, ISBN
+from catalogue import CatalogueError, ISBN, unlisted
 from errors import ShelfError
+import migrate
 from policy import HOME, allowed
 
 PROVIDER = URL("https://login.bib.dk/login")
@@ -191,14 +192,17 @@ class Library:
     async def adopt(self, login):
         """Replace the listener's cookies with those of a completed login."""
         browser, login.browser = login.browser, None
-        await self.change(browser)
-        self.keep(browser)
-
-    async def change(self, browser):
         # Late replies to the previous login update its own cookies only.
         previous, self.browser = self.browser, browser
         self.renewals += 1
         await previous.close()
+        self.keep(browser)
+
+    @staticmethod
+    async def exchange(browser):
+        """Have GO! make a session from a login at the library. Where it then sends the listener tells whether it did."""
+        async with browser.http.get(HOME + CALLBACK, allow_redirects=False) as response:
+            return URL(response.headers.get("Location", ""), encoded=True).path
 
     async def renew(self, earlier):
         """Exchange a live library login for a fresh GO! session. False for a guest."""
@@ -207,8 +211,7 @@ class Library:
                 return True  # Another request has just done it.
             browser = self.browser
             for attempt in range(2):
-                async with browser.http.get(HOME + CALLBACK, allow_redirects=False) as response:
-                    path = URL(response.headers.get("Location", ""), encoded=True).path
+                path = await self.exchange(browser)
                 if browser is not self.browser:
                     raise ShelfError("refresh")
                 if path == SIGNED_IN:
@@ -270,10 +273,11 @@ class Library:
             books = {}
             for loan in loans:
                 isbn = loan["material_id"]
-                # A borrowed book the catalogue lacks is still playable.
-                book = editions.get(isbn) or {
-                    "id": "work-of:biblio:" + isbn, "edition": "biblio:" + isbn, "cover": "",
-                    "title": " ".join(loan["title"].split()), "author": " ".join(loan["author"].split())}
+                book = editions.get(isbn)
+                if not book:  # It is still playable.
+                    work, edition = unlisted(isbn)
+                    book = {"id": work, "edition": edition, "cover": "", "title": " ".join(loan["title"].split()),
+                            "author": " ".join(loan["author"].split())}
                 if book["title"] and book["id"] not in books:
                     books[book["id"]] = {**book, "isbn": isbn, "loan": loan["id"], "end": moment(loan["end"])}
             return books
@@ -294,16 +298,22 @@ class Library:
         return [dict(name=cookie.key, value=cookie.value, url=HOME, httpOnly=True, secure=True)
                 for cookie in self.browser.jar.filter_cookies(URL(HOME)).values()]
 
-    async def logout(self):
-        """End the login at GO! and the library. Forget it here even if they do not answer."""
-        browser = self.browser
+    def part(self):
+        """Be a guest from now on, whoever asks. Return the session that is still signed in, for end()."""
+        session, self.browser = self.browser, Browser()
+        self.renewals += 1
+        self.file.unlink(missing_ok=True)
+        migrate.forget(self.file.parent)
+        return session
+
+    async def end(self, session):
+        """End a login at GO! and the library too. It is already forgotten here, also if they do not answer."""
         try:
             async with asyncio.timeout(25):
                 # GO! only passes a live session on to the library's own logout.
-                if await self.renew(self.renewals):
-                    await browser.walk(URL(HOME + "auth/logout"))
+                if await self.exchange(session) == SIGNED_IN:
+                    await session.walk(URL(HOME + "auth/logout"))
         except (ClientError, TimeoutError, ShelfError, KeyError, ValueError):
             pass
         finally:
-            await self.change(Browser())
-            self.file.unlink(missing_ok=True)
+            await session.close()

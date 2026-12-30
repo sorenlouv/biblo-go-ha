@@ -153,6 +153,8 @@ class SignIn:
         async with self.lock:
             shelf = self.shelf
             shelf.intervene()
+            # From here on every phone is a guest, so none of them can bring the old login back.
+            login = shelf.go.part()
             shelf.clear_library()
             if shelf.loading:
                 shelf.cancelled = True
@@ -163,19 +165,13 @@ class SignIn:
                         result["saveError"] = True
                     # Firefox ends with the story. The next one starts as a guest.
                     await shelf.leave()
-                    result["stopped"] = True
-                    # Forgets the login here also if the library doesn't answer.
-                    await shelf.logout()
-                    result["state"] = "signed-out"
+                    result.update(state="signed-out", stopped=True)
             except TimeoutError:
                 pass
             finally:
-                # Discard any old loans read during the sign-out.
-                shelf.clear_library()
-            if result["state"] == "signed-out":
-                shelf.guest_at = time.monotonic()
-                shelf.report("needs sign-in")
-            if result.get("stopped"):
-                # Other phones must recheck, also after an unknown result.
-                self.generation += 1
+                await shelf.go.end(login)
+            shelf.guest_at = time.monotonic()
+            shelf.report("needs sign-in")
+            # Other phones must recheck, also after an unknown result.
+            self.generation += 1
             return result

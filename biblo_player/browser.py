@@ -32,7 +32,7 @@ SLOW = 3600  # Seconds to leave GO!'s quick way alone after it has failed.
 _GUEST = 'button[data-cy="profile-button"][aria-label="Login"]'
 _LISTEN = ('button[data-cy="work-page-button-logged-in"][aria-label="Lyt til lydbog"]:visible'
            ':enabled:not([aria-disabled="true"])')
-_DIALOG = '[role="dialog"]:visible, [role="alertdialog"]:visible, dialog[open]:visible'
+DIALOG = '[role="dialog"]:visible, [role="alertdialog"]:visible, dialog[open]:visible'
 _PLAYER = 'button[aria-label="Afspil"]:visible, button[aria-label="Pause"]:visible'
 # Give GO!'s page the address of a loan, as a link in it does. Its player then
 # opens the loan at the bottom, and the page returns to the empty address.
@@ -78,14 +78,14 @@ class Tab:
         self.clean = False  # GO!'s page is loaded, and nothing has gone wrong on it since.
         self.loaded = 0
         self.login = self.loan = None
-        self.refused = False
+        self.refused = None
         context.set_default_timeout(6000)
         self.page.on("response", self.answer)
 
     def answer(self, response):
-        # The sound service gives this answer when it will not serve this Firefox.
-        if response.status == 403 and (urlsplit(response.url).hostname or "").endswith(".cloudfunctions.net"):
-            self.refused = True
+        # The sound service gives these answers when it will not serve this Firefox or this login.
+        if response.status in (401, 403) and (urlsplit(response.url).hostname or "").endswith(".cloudfunctions.net"):
+            self.refused = response.status
 
     @property
     def empty(self):
@@ -110,7 +110,7 @@ class Tab:
 
     async def open(self, book, sample):
         """Put a book in GO!'s player, paused. The caller marks the tab clean once all has gone well."""
-        clean, self.clean, self.refused = self.clean, False, False
+        clean, self.clean, self.refused = self.clean, False, None
         if sample:
             self.loan = None
             await self.sign_in()
@@ -125,20 +125,21 @@ class Tab:
                 self.clean = False
             self.loan = loan
             found = await self.page.evaluate(_OPEN, {"address": "?loanId=" + quote(loan, safe=""), "limit": QUICK_MS})
-            if found == "ready":
+            self.stop(found == "dialog", ready=found == "ready")
+            if found:
                 # Playwright can hear of the address a moment after the page itself.
                 await self.page.wait_for_url(WAITING, wait_until="commit")
                 return
-            self.stop(found == "dialog")
             print("GO! opens loans from the page of each book for now.")
             Tab.slow = time.monotonic() + SLOW
         self.loan = loan
         await self.sign_in()
         await self.press_listen(book)
 
-    def stop(self, dialog):
+    def stop(self, dialog=False, *, ready=False):
         """Never try another way round a refusal or a question to the listener."""
-        if self.refused:
+        # GO!'s player can renew an outdated login by itself and get through after all.
+        if self.refused == 403 or self.refused and not ready:
             print("GO! refused to play here.")
             raise ShelfError("refused")
         if dialog:
@@ -148,21 +149,25 @@ class Tab:
         page, url = self.page, work_url(book["id"])
         await page.goto(url, wait_until="commit", timeout=15000)
         preview = page.get_by_role("button", name="Prøv lydbog", exact=True).first
-        await preview.wait_for()
-        if page.url != url:
-            raise ShelfError("preview")
-        await preview.click(timeout=5000)
-        await page.locator(_PLAYER).first.wait_for(timeout=10000)
+        try:
+            await preview.wait_for()
+            if page.url != url:
+                raise ShelfError("preview")
+            await preview.click(timeout=5000)
+            await page.locator(_PLAYER).first.wait_for(timeout=10000)
+        except BrowserTimeout:
+            self.stop(await page.locator(DIALOG).count())
+            raise
 
     async def press_listen(self, book):
         """Open a loan as a person does it, on the page of the book."""
-        page, dialog = self.page, self.page.locator(_DIALOG)
+        page, dialog = self.page, self.page.locator(DIALOG)
         url = work_url(book["id"]) + "&edition=" + quote(book["edition"], safe="")
         await page.goto(url, wait_until="commit", timeout=15000)
         # GO! only shows this control when there is an active audiobook loan.
         # It shows Login while it looks for the listener, so give it the full time.
         try:
-            await page.locator(f"{_LISTEN}, {_DIALOG}").first.wait_for(timeout=HYDRATION_MS)
+            await page.locator(f"{_LISTEN}, {DIALOG}").first.wait_for(timeout=HYDRATION_MS)
         except BrowserTimeout:
             guest = await page.locator(_GUEST).is_visible()
             raise ShelfError("login" if guest else "unavailable") from None
@@ -170,11 +175,12 @@ class Tab:
         if not await page.locator(_LISTEN).evaluate_all(_PRESS, url):
             raise ShelfError()
         try:
-            await page.locator(f"{_PLAYER}, {_DIALOG}").first.wait_for(timeout=PLAYER_MS)
+            await page.locator(f"{_PLAYER}, {DIALOG}").first.wait_for(timeout=PLAYER_MS)
         except BrowserTimeout:
-            self.stop(False)
+            self.stop()
             raise
-        self.stop(await dialog.count())
+        asked = await dialog.count()
+        self.stop(asked, ready=not asked)
 
 
 class Driver:
@@ -201,10 +207,24 @@ class Driver:
 
 
 async def _end(process):
+    # The next Firefox of this profile waits for this one's programs to end.
+    with suppress(ProcessLookupError, TimeoutError):
+        if process.returncode is None:
+            process.terminate()
+            async with asyncio.timeout(3):
+                await process.wait()
     if process.returncode is None:
         with suppress(ProcessLookupError):
-            process.terminate()
+            process.kill()
     await process.wait()
+
+
+def forget_login(profile):
+    """Remove both logins from the folder of a Firefox that has ended, but not this device's number."""
+    folder = profile.home / "profile"
+    shutil.rmtree(folder / "storage/default" / ("https+++" + urlsplit(HOME).hostname) / "idb", ignore_errors=True)
+    for file in folder.glob("cookies.sqlite*"):
+        file.unlink(missing_ok=True)
 
 
 async def _shut(context):
@@ -264,6 +284,8 @@ class Browser:
             async with AsyncExitStack() as stack:
                 # The previous Firefox of this profile has the same folder, sound and port.
                 await stack.enter_async_context(self.turn)
+                if self.library.stamp is None:
+                    forget_login(self.profile)  # Somebody has signed out.
                 context = await self.launch(stack)
                 stack.push_async_callback(_shut, context)
                 await self.show(context)
@@ -322,18 +344,13 @@ class Browser:
     def gone(self, *_):
         self.lost = True
 
-    async def close(self, *, forget=False):
-        """End Firefox and the sound. Forgetting also removes both logins from its folder, but not this device's number."""
+    async def close(self):
+        """End Firefox and the sound."""
         await asyncio.wait({self.starting}, timeout=12)
         self.starting.cancel()
         await asyncio.wait({self.starting}, timeout=5)
         if self.resources:
             await self.resources.aclose()
-        if forget:
-            folder = self.profile.home / "profile"
-            shutil.rmtree(folder / "storage/default" / ("https+++" + urlsplit(HOME).hostname) / "idb", ignore_errors=True)
-            for file in folder.glob("cookies.sqlite*"):
-                file.unlink(missing_ok=True)
 
 
 PREFERENCES = {

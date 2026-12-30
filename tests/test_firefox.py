@@ -225,6 +225,22 @@ class Trouble(FirefoxFixture):
         self.assertIsNone(self.remote.browser)
         self.assertEqual((await self.start()).status, 200)
 
+    async def test_a_new_firefox_outlives_the_end_of_the_one_that_crashed(self):
+        await self.awake()
+        first = self.remote.browser
+        await first.tab.page.context.close()
+        await until(first.broken)
+        async with self.remote.lock:
+            tending = asyncio.create_task(self.remote.tend())
+            await asyncio.sleep(.05)
+            # Before the app can look after the crash, somebody signs out and the next one comes.
+            await self.s.leave()
+            second = self.remote.wake()
+            await second.ready()
+        await tending
+        self.assertIs(self.remote.browser, second)
+        self.assertFalse(second.broken())
+
     async def test_a_closed_tab_counts_as_a_crash(self):
         page = await self.awake()
         await page.close()
@@ -343,6 +359,7 @@ class Processes(FirefoxFixture):
                 self.order.append(args[0])
                 die(-15)
             process.die, process.terminate, process.wait = die, terminate, ended.wait
+            process.kill = lambda: die(-9)
             self.commands.append((args, env))
             self.processes.append(process)
             return process
@@ -357,6 +374,7 @@ class Processes(FirefoxFixture):
         self.profile.home.mkdir()
 
     async def launched(self, *_, **__):
+        self.found = self.logins()
         self.context = context = await self.firefox.new_context()
         await context.route("**/*", self.go.route)
         await context.new_page()
@@ -373,6 +391,18 @@ class Processes(FirefoxFixture):
         player = browser.Browser(self.profile, self.driver, asyncio.Lock(), self.s.go)
         self.addAsyncCleanup(player.close)
         return player
+
+    def sign_in(self):
+        """Leave in the folder of Firefox what GO!'s page and its player keep there."""
+        folder = self.profile.home / "profile"
+        for part in ("ls", "idb"):
+            (folder / f"storage/default/https+++{SITE}" / part).mkdir(parents=True, exist_ok=True)
+        for name in ("cookies.sqlite", "cookies.sqlite-wal"):
+            (folder / name).touch()
+
+    def logins(self):
+        folder = self.profile.home / "profile"
+        return sorted(path.name for path in (*folder.glob("*.sqlite*"), *folder.glob("storage/default/*/*")))
 
     async def test_a_profile_only_uses_its_own_folder_and_sound(self):
         player = self.open()
@@ -417,6 +447,15 @@ class Processes(FirefoxFixture):
                 await player.close()
         self.assertTrue(all(process.returncode for process in self.processes))
 
+    async def test_a_program_that_does_not_end_is_killed(self):
+        player = self.open()
+        await player.ready()
+        self.processes[1].terminate = Mock()
+        real = asyncio.timeout
+        with patch("browser.asyncio.timeout", lambda seconds: real(seconds / 100)):
+            await player.close()
+        self.assertEqual([process.returncode for process in self.processes], [-15, -9])
+
     async def test_a_failed_start_leaves_nothing_behind(self):
         self.playwright.firefox.launch_persistent_context.side_effect = BrowserError("sensitive")
         player = self.open()
@@ -452,21 +491,19 @@ class Processes(FirefoxFixture):
             self.assertTrue(self.driver.running)
         self.assertEqual(self.playwright.stop.await_count, 2)
 
-    async def test_signing_out_forgets_both_logins_but_not_the_device(self):
-        folder = self.profile.home / "profile"
-        site = folder / f"storage/default/https+++{SITE}"
-        for part in ("ls", "idb"):
-            (site / part).mkdir(parents=True)
-        for name in ("cookies.sqlite", "cookies.sqlite-wal"):
-            (folder / name).touch()
-        player = self.open()
-        await player.ready()
-        await player.close()
-        self.assertEqual({part.name for part in site.iterdir()}, {"ls", "idb"})
-        self.assertEqual(len(list(folder.iterdir())), 3)
-        await player.close(forget=True)
-        self.assertEqual([part.name for part in site.iterdir()], ["ls"])
-        self.assertEqual([part.name for part in folder.iterdir()], ["storage"])
+    async def test_a_guest_never_starts_with_the_logins_of_an_earlier_listener(self):
+        self.sign_in()
+        everything = self.logins()
+        self.assertEqual(everything, ["cookies.sqlite", "cookies.sqlite-wal", "idb", "ls"])
+        for signed_in in (True, False):
+            if not signed_in:
+                self.s.clear_library()
+            player = self.open()
+            await player.ready()
+            await player.close()
+            # GO! must still know the device, or each sign-out would use up one of the listener's six.
+            self.assertEqual(self.found, everything if signed_in else ["ls"])
+        self.assertEqual(self.logins(), ["ls"])
 
     async def test_the_sound_must_reach_music_assistant_first(self):
         player = self.open()

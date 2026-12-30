@@ -8,8 +8,8 @@ from unittest.mock import Mock, patch
 
 from playwright.async_api import Error as BrowserError
 
-from player import (BOOK, EDITION, GuardedFixture, LOAN, MINI, NEST, OTHER, OTHER_EDITION, OTHER_LOAN, PROFILES,
-                    THIRD, THIRD_LOAN, player_state, until)
+from player import (BOOK, GuardedFixture, LOAN, MINI, NEST, OTHER, OTHER_LOAN, PROFILES, THIRD, THIRD_LOAN,
+                    player_state, until)
 from browser import Tab
 from errors import ShelfError
 from shelf import press_pause
@@ -71,7 +71,7 @@ class QueueFlow(GuardedFixture):
         self.assertFalse(self.s.queue.items)
 
     async def test_two_natural_endings_without_a_phone_preserve_stream_timer_and_position(self):
-        self.marks.save(OTHER["id"], OTHER_EDITION, dict(position=151, duration=7200))
+        self.marks.save(OTHER, dict(position=151, duration=7200))
         await self.edit(book=THIRD)
         await self.edit()
         await self.edit("move", target=0)
@@ -87,7 +87,7 @@ class QueueFlow(GuardedFixture):
             self.assertNotEqual(self.s.rescue.key, old_key)
             self.assertTrue(self.s.rescue.tracking())
             self.assertTrue(self.g.matches(self.s.rescue.key, "playing"))
-            self.assertIsNone(self.marks.load(BOOK["id"], EDITION))
+            self.assertIsNone(self.marks.load(BOOK))
             self.assertFalse(self.link.calls)
         await self.finish()
         await self.s.check_timer()
@@ -351,7 +351,7 @@ class QueueFlow(GuardedFixture):
         self.assertEqual(await self.played(), [5610])
 
     async def test_queue_respects_explicit_local_position_even_near_the_end(self):
-        self.marks.save(OTHER["id"], OTHER_EDITION, dict(position=7198, duration=7200))
+        self.marks.save(OTHER, dict(position=7198, duration=7200))
         await self.open_at_library_position(7199)
         self.assertEqual(await self.played(), [7193])
 
@@ -525,6 +525,21 @@ class QueueFlow(GuardedFixture):
         self.assertEqual(self.go.opened, [LOAN, OTHER_LOAN])
         self.assertFalse(await self.playing())
 
+    async def test_an_updated_shelf_leaves_the_next_book_on_its_way_alone(self):
+        await self.edit()
+        await self.finish()
+        self.hold()
+        ticking = asyncio.create_task(self.s.check_timer())
+        await self.asked(2)
+        await self.s.library(force=True)
+        self.release()
+        await ticking
+        await asyncio.gather(*self.s.chores)
+        self.assertEqual(self.s.current["id"], OTHER["id"])
+        self.assertTrue(await self.playing())
+        self.assertEqual((await self.played(), self.go.count("/read?")), ([0], 1))
+        self.assertFalse(self.s.queue.failed or self.link.calls)
+
     async def test_stop_on_speaker_ends_queue_even_if_away_report_arrives_first(self):
         await self.edit()
         await self.event("playing", "away")
@@ -570,6 +585,15 @@ class QueueFlow(GuardedFixture):
         self.assertTrue(self.s.completed)
         self.assertIsNone(self.s.rescue.key)
         self.assertEqual((self.go.opened, self.link.calls), ([LOAN], []))
+
+    async def test_a_loan_that_has_ended_never_opens_from_the_queue(self):
+        await self.edit()
+        await self.finish()
+        self.s.cache[OTHER["id"]]["end"] = time.time() - 1
+        await self.s.check_timer()
+        self.assertEqual((self.go.opened, self.link.calls), ([LOAN], []))
+        self.assertTrue(self.s.queue.failed and self.s.completed)
+        self.assertFalse(await self.playing())
 
     async def test_stop_while_opening_abandons_the_next_book(self):
         await self.edit()

@@ -235,7 +235,7 @@ class StagedBook(PlayerFixture):
 
     async def test_resume_open_sample_after_search_has_changed(self):
         self.s.current = dict(BOOK, sample=True)
-        self.s.edition = None
+        self.s.loan = None
         self.s.suggestions = {}
         reply = await self.prepare(intent="resume", id=None)
         key = reply["stage"]

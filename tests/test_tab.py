@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from playwright.async_api import Error as BrowserError
 
-from player import BOOK, EDITION, LOAN, OTHER, OTHER_LOAN, PlayerFixture
+from player import BOOK, LOAN, OTHER, OTHER_LOAN, PlayerFixture
 from browser import FRESH, SLOW, WAITING, Tab
 from catalogue import work_url
 from errors import ShelfError
@@ -78,21 +78,33 @@ class Opening(TabFixture):
         self.assertEqual(await self.place(), 77)
 
     async def test_a_refusal_ends_the_attempt_without_trying_another_way(self):
-        for quiet in (False, True):
-            with self.subTest(quiet=quiet):
-                self.go.answers["checkoutId="] = 403
-                self.go.asked.clear()
-                if quiet:  # GO! says nothing about it.
+        for silent in (False, True):  # GO! does not always say anything about it.
+            self.go.silent = silent
+            for part, status in (("checkoutId=", 403), ("checkoutId=", 401), ("Devices-add", 403), ("Devices-add", 401)):
+                with self.subTest(silent=silent, part=part, status=status):
+                    self.go.answers = {part: status}
                     await self.load()
-                    await self.page.evaluate("ask = () => {}")
                     self.go.asked.clear()
-                with patch("browser.QUICK_MS", 300):
-                    await self.fails("refused")
-                self.assertEqual((self.go.opened, self.loads[1], Tab.slow), ([LOAN], 0, 0))
+                    with patch("browser.QUICK_MS", 300):
+                        await self.fails("refused")
+                    self.assertEqual((self.loads, Tab.slow), ((0, 0), 0))
+                    self.assertLessEqual(set(self.go.opened), {LOAN})
         # The next explicit choice asks GO! again.
-        self.go.answers.clear()
+        self.go.answers = {}
         await self.open()
-        self.assertEqual(self.go.opened, [LOAN, LOAN])
+        self.assertEqual(self.go.opened[-1], LOAN)
+
+    async def test_a_player_that_renews_its_own_login_is_no_refusal(self):
+        self.go.outdated = 1
+        await self.open()
+        self.assertEqual((self.go.count("Devices-add"), self.go.opened, self.loads), (2, [LOAN], (1, 0)))
+
+    async def test_a_refusal_counts_even_when_a_player_appears(self):
+        self.go.eager = True
+        await self.load()
+        self.go.answers = {"Devices-add": 403}
+        await self.fails("refused")
+        self.assertEqual((await self.page.locator("wdb-player-bar").count(), self.loads[1]), (1, 0))
 
     async def test_a_question_from_go_ends_the_attempt(self):
         self.go.answers["checkoutId="] = 409
@@ -100,7 +112,7 @@ class Opening(TabFixture):
         self.assertEqual((self.go.opened, self.loads[1], Tab.slow), ([LOAN], 0, 0))
 
     async def test_a_guest_has_no_player(self):
-        await self.s.logout()
+        await self.s.go.end(self.s.go.part())
         self.s.account.clear()
         await self.load()
         self.assertTrue(self.tab.empty)
@@ -121,7 +133,7 @@ class Opening(TabFixture):
         self.assertEqual((self.go.opened, self.loads), ([LOAN], (2, 0)))
         self.assertTrue(after["go-session.0"].startswith("known-"))
         self.assertNotEqual(before["go-session.0"], after["go-session.0"])
-        await self.s.logout()
+        await self.s.go.end(self.s.go.part())
         self.s.account.clear()
         await self.load()
         self.assertEqual(await names(), {})
@@ -140,7 +152,7 @@ class Button(TabFixture):
     async def test_the_button_opens_the_loan_and_the_next_ones_for_an_hour(self):
         await self.open()
         self.assertEqual((self.go.opened, self.loads, await self.page.evaluate("clicks")), ([LOAN], (0, 1), 1))
-        self.assertEqual(self.page.url, work_url(BOOK["id"]) + "&edition=" + EDITION.replace(":", "%3A"))
+        self.assertEqual(self.page.url, work_url(BOOK["id"]) + "&edition=" + BOOK["edition"].replace(":", "%3A"))
         self.assertAlmostEqual(Tab.slow, time.monotonic() + SLOW, delta=5)
         with patch("browser._OPEN", "() => { throw Error('not now'); }"):
             await self.open(OTHER)
@@ -165,12 +177,18 @@ class Button(TabFixture):
         self.assertEqual(self.go.opened, [])
 
     async def test_a_refusal_or_question_ends_the_attempt(self):
-        for status, code in ((403, "refused"), (409, "session")):
+        for status, code in ((403, "refused"), (401, "refused"), (409, "session")):
             with self.subTest(code=code):
                 self.go.asked.clear()
                 self.go.answers["checkoutId="] = status
                 await self.fails(code)
-                self.assertEqual((self.go.opened, self.loads[1]), ([LOAN], 1))
+                # The player itself asks once more after signing in again.
+                self.assertEqual((self.go.opened, self.loads[1]), ([LOAN] * (2 if status == 401 else 1), 1))
+
+    async def test_a_player_that_renews_its_own_login_is_no_refusal(self):
+        self.go.outdated = 1
+        await self.open()
+        self.assertEqual((self.go.count("Devices-add"), self.go.opened), (2, [LOAN]))
 
     async def test_a_refusal_that_go_keeps_to_itself(self):
         self.go.answers["checkoutId="] = 403
@@ -196,6 +214,14 @@ class Samples(TabFixture):
         self.go.asked.clear()
         await self.open()
         self.assertEqual((self.go.opened, self.loads), ([LOAN], (1, 0)))
+
+    async def test_a_question_in_the_way_of_a_sample_is_never_answered(self):
+        self.lend_sample()
+        self.go.greeting = "Godkend vilkår"
+        self.go.hydration = 60000
+        self.tab.context.set_default_timeout(300)
+        await self.fails("session", sample=True)
+        self.assertEqual(self.go.count("/samples/"), 0)
 
     async def test_a_book_without_a_sample_fails(self):
         self.s.suggestions[OTHER["id"]] = OTHER

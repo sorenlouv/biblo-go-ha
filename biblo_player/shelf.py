@@ -11,6 +11,7 @@ import time
 from aiohttp import web
 from playwright.async_api import Error as BrowserError
 
+from browser import DIALOG
 import catalogue
 from errors import ShelfError
 from settings import FAST, PROFILES, ORIGIN
@@ -48,7 +49,6 @@ class Preparation:
     connected: bool = False
     away: bool = False
     binding: tuple | None = None
-    edition: str | None = None
     opening: asyncio.Task | None = None
     expiry: asyncio.TimerHandle | None = None
     stage: str | None = None
@@ -85,6 +85,10 @@ def fail(code, status=409):
     return web.json_response({"error": code}, status=status)
 
 
+def over(loan):
+    return bool(loan["end"] and time.time() >= loan["end"])
+
+
 def book_fields(book):
     # Never send GO!'s account data, loan numbers or arbitrary links.
     return {"id": book["id"], "title": book["title"], "author": book.get("author") or "",
@@ -95,6 +99,8 @@ def book_fields(book):
 @dataclass
 class Opened:
     """A book in GO!'s player, paused at its place. Nobody has chosen it for the shelf yet."""
+    book: dict
+    sample: bool
     page: object
     saved: dict | None
 
@@ -108,6 +114,11 @@ async def player_state(page):
         return {"loaded": False, "playing": False}
     playing = await button.get_attribute("aria-label", timeout=800) == "Pause"
     return {"loaded": True, "playing": playing, **await timeline.read(page)}
+
+
+async def asking(page):
+    """GO! has a question for the listener. Nobody can answer it here, and nothing may play past it."""
+    return bool(await page.locator(DIALOG).count())
 
 
 def finished(state):
@@ -135,7 +146,7 @@ class Shelf:
         self.queue = BookQueue()
         self.library_revision = 0
         self.reported = None
-        self.refresh_at = 0
+        self.refresh_at = 0  # When GO! last told which loans there are. 0 while nobody knows.
         self.guest_at = 0
         self.suggestions = OrderedDict()
         self.prepared = None
@@ -144,6 +155,7 @@ class Shelf:
         self.rescue = Rescue(self, send)
         self.pending = None
         self.waiting = None
+        self.claim = None  # The book on its way into GO!'s tab, until it is selected or abandoned.
         self.chores = set()
         self.serial = 0
         self.latest = None  # The newest command from any phone.
@@ -227,7 +239,8 @@ class Shelf:
 
         self.link = SpeakerLink()
         # The tab that holds this story, or a Rest. Never another book's player.
-        self.edition = self.page = self.bound_url = None
+        self.page = self.bound_url = None
+        self.loan = None  # The loan as it was on the shelf when it opened. None for a sample.
         self.last_point = self.protect_until = self.paused_at = None
         self.recap = REWIND
         self.completed, self.last_seen = False, None
@@ -246,15 +259,24 @@ class Shelf:
         """Only a player opened anew can go on. GO!'s sound addresses do not last for ever."""
         return self.resting or self.paused_at is not None and time.monotonic() - self.paused_at >= 1800
 
-    def reusable(self, book_id, sample, edition):
-        """Whether GO!'s player already holds the book that is asked for."""
+    def reusable(self, book, sample):
+        """Whether GO!'s player already holds the book that is asked for. Another listener has another loan of it."""
         return bool(self.current and self.matches(self.page) and not self.restore_error and not self.stale()
-                    and (self.current["id"], self.current["sample"], self.edition) == (book_id, sample, edition))
+                    and (self.current["id"], self.current["sample"]) == (book["id"], sample)
+                    and (sample or self.loan["loan"] == book["loan"]))
+
+    def lent(self):
+        """Whether the current story is a sample or still a loan on this shelf. None while nobody knows."""
+        if not self.loan:
+            return True
+        if over(self.loan):
+            return False
+        return any(book["loan"] == self.loan["loan"] for book in self.cache.values()) if self.refresh_at else None
 
     def invalidate_library(self):
         self.library_revision += 1
         self.cache.clear()
-        self.guest_at = 0
+        self.refresh_at = self.guest_at = 0
 
     def clear_library(self):
         self.cancel_wait()
@@ -341,7 +363,7 @@ class Shelf:
                 self.report("ready" if self.cache else "empty")
                 self.refresh_at = time.monotonic()
                 # GO! may have renewed the login meanwhile.
-                self.later(self.tidy())
+                self.later(self.settle())
             except ShelfError as err:
                 if revision != self.library_revision:
                     raise ShelfError("refresh") from None
@@ -350,7 +372,7 @@ class Shelf:
                     self.account.clear()
                     self.cache.clear()
                     self.queue.clear()
-                    self.guest_at = time.monotonic()
+                    self.refresh_at, self.guest_at = 0, time.monotonic()
                     self.report("needs sign-in")
                 else:
                     self.report("unmatched" if err.code == "unmatched" else "unavailable")
@@ -372,10 +394,7 @@ class Shelf:
         await self.go.adopt(login)
         self.account.clear()
         self.account.save(await self.go.login())
-        self.later(self.tidy())
-
-    async def logout(self):
-        await self.go.logout()
+        self.later(self.settle())
 
     async def warm(self):
         """Have the loans ready before somebody opens the shelf."""
@@ -427,21 +446,15 @@ class Shelf:
         return web.json_response(dict(result, books=[book_fields(book) for book in result["books"]]))
 
     def points(self):
-        return {key: point for key, book in self.cache.items()
-                if (point := self.marks.load(key, book["edition"]))}
+        return {key: point for key, book in self.cache.items() if (point := self.marks.load(book))}
 
     def loan_edition(self, book_id):
         return self.cache.get(book_id, {}).get("edition")
 
-    def mark_key(self):
-        if self.current and not self.current["sample"]:
-            return self.current["id"], self.edition
-        return None
-
     def can_queue(self, held=False):
         # held: the caller ends a held recovery, so the speaker that recovery
         # released and its own unfinished seek do not count against the book.
-        return bool(self.mark_key() and (self.link.player or held) and not self.completed
+        return bool(self.loan and (self.link.player or held) and not self.completed
                     and not self.loading and not self.prepared and (held or not self.restore_error))
 
     def valid_selection(self, data, page, held=False):
@@ -476,7 +489,6 @@ class Shelf:
         return web.json_response(self.queue.status())
 
     async def record(self, page, state=None, *, force=False, continuing=False):
-        key = self.mark_key()
         if not self.current or page is not self.page or self.restore_error or self.replay_pending:
             return
         if state is None:
@@ -497,7 +509,7 @@ class Shelf:
             self.complete()
         elif state["playing"] and pos > 0:
             self.last_seen = {"position": pos, "duration": duration}
-        if not key:
+        if not self.loan:
             return
         if not at_end and not force and self.last_point and not state["playing"] and not self.was_playing:
             # A parent can move the chapter slider while the player is paused.
@@ -518,11 +530,11 @@ class Shelf:
         if at_end:
             if not self.last_point:
                 return
-            ok = self.marks.clear(*key)
+            ok = self.marks.clear(self.loan)
             if ok:
                 self.last_point = None
         else:
-            ok = self.marks.save(*key, state)
+            ok = self.marks.save(self.loan, state)
             if ok:
                 self.last_point = {"position": pos, "duration": duration}
         self.save_error = not ok
@@ -544,7 +556,7 @@ class Shelf:
                 or self.completed or self.replay_pending or self.cleanup_pause or self.need_pause
                 or self.restore_error or self.save_error or self.sync_error):
             return False
-        if check_library and self.mark_key() and self.loan_edition(self.current["id"]) != self.edition:
+        if check_library and not self.lent():
             return False
         timeline_id, pos, duration = self.paused_point
         return (timeline_id == self.timeline_id and duration == state["duration"]
@@ -608,12 +620,10 @@ class Shelf:
         # the ticket.
         sample = intent == "preview" or intent == "restart" and data.get("sample") is True
         if intent == "resume" and self.current:
-            book_id, sample, p.edition = self.current["id"], self.current["sample"], self.edition
-        elif not sample and isinstance(book_id, str):
-            p.edition = self.loan_edition(book_id)
-        book = self.find(book_id, sample)
-        if book and not self.reusable(book_id, sample, p.edition):
-            p.opening = asyncio.create_task(self.open(book, sample, restart=intent == "restart"))
+            book_id, sample = self.current["id"], self.current["sample"]
+        book = self.find(book_id, sample) if isinstance(book_id, str) else None
+        if book and not self.reusable(book, sample):
+            p.opening = self.begin(book, sample, restart=intent == "restart")
         reply = {"ticket": p.ticket, "reuse": bool(binding), "sleepUntil": self.sleep_until}
         if (data.get("stage") is True and output == FAST and not paused_id):
             p.stage = reply["stage"] = secrets.token_hex(12)
@@ -650,7 +660,7 @@ class Shelf:
             if not await monitor.confirm("playing"):
                 raise InterruptedError
             verify()
-        except (BrowserError, InterruptedError):
+        except (BrowserError, InterruptedError, ShelfError):
             self.cleanup_pause = True
             await undo_play(page)
             raise
@@ -684,15 +694,14 @@ class Shelf:
                 await check()
             except ShelfError:
                 # An abandoned move is no failed one. The saved point stands.
-                self.restore_error, self.replay_pending = False, bool(self.mark_key())
+                self.restore_error, self.replay_pending = False, bool(self.loan)
                 raise
         self.completed = False
         self.last_seen = self.protect_until = None
         self.replay_pending = False
-        key = self.mark_key()
         at_end = target >= duration - .5
-        if key:
-            saved = self.marks.clear(*key) if at_end else self.marks.save(*key, point)
+        if self.loan:
+            saved = self.marks.clear(self.loan) if at_end else self.marks.save(self.loan, point)
             self.save_error = not saved
             if not saved:
                 raise ShelfError("save")
@@ -716,10 +725,10 @@ class Shelf:
             if interrupted():
                 await press_pause(page)
                 return
-        except (BrowserError, InterruptedError, ShelfError):
+        except (BrowserError, InterruptedError, ShelfError) as error:
             self.cleanup_pause = True
             await undo_play(page)
-            raise ShelfError("player") from None
+            raise ShelfError("session" if getattr(error, "code", None) == "session" else "player") from None
         self.paused_at = None
         self.was_playing = True
 
@@ -740,9 +749,8 @@ class Shelf:
         if restart:
             await self.reposition(page, 0, play=True, check=check)
             return
-        key = self.mark_key()
         long_break = self.paused_at is not None and time.monotonic() - self.paused_at >= QUICK_PAUSE
-        if key and (long_break or self.replay_pending) and self.last_point:
+        if self.loan and (long_break or self.replay_pending) and self.last_point:
             await press_pause(page)
             # If seeking cannot be verified leave the saved point intact.
             self.restore_error = True
@@ -755,14 +763,14 @@ class Shelf:
             return
         try:
             await self.ensure_playing(page, check)
-        except (InterruptedError, ShelfError):
+        except (InterruptedError, ShelfError) as error:
             self.cleanup_pause = True
             await undo_play(page)
-            raise ShelfError("changed") from None
+            raise ShelfError(getattr(error, "code", "changed")) from None
         except BrowserError:
             self.cleanup_pause = True
             await undo_play(page)
-            self.restore_error = bool(key)  # next cover tap opens a fresh player
+            self.restore_error = bool(self.loan)  # next cover tap opens a fresh player
             raise
         self.paused_at = None
         self.was_playing = True
@@ -776,14 +784,21 @@ class Shelf:
         current = self.current
         return current if sample and current and current["sample"] and current["id"] == book_id else None
 
+    def begin(self, book, sample, *, restart=False):
+        """Open a book in the background. GO!'s tab is kept for it until it is selected or abandoned."""
+        self.claim = asyncio.create_task(self.open(book, sample, restart=restart))
+        # Nobody may be waiting when it fails. Python would then log the error with GO!'s addresses.
+        self.claim.add_done_callback(lambda task: task.cancelled() or task.exception())
+        return self.claim
+
     async def open(self, book, sample, *, restart=False):
         """Put a book in GO!'s player, paused at the place where it was left. The current story makes room for it."""
         saved = None
         if not sample:
-            if book["end"] and time.time() >= book["end"]:
+            if over(book):
                 raise ShelfError("ended")
             try:
-                saved = self.marks.load(book["id"], book["edition"], strict=True)
+                saved = self.marks.load(book, strict=True)
             except OSError:
                 raise ShelfError("restore") from None
         browser = self.remote.wake()
@@ -806,8 +821,10 @@ class Shelf:
                         target = None
                 if target and not await timeline.seek(page, target, rewind=REWIND):
                     raise ShelfError("restore")
+                # Only the tap may start it, even if GO! should start its player by itself.
+                await press_pause(page)
                 tab.clean = True
-                return Opened(page, saved)
+                return Opened(book, sample, page, saved)
         except BrowserError:
             self.later(browser.prove())
             raise
@@ -815,15 +832,23 @@ class Shelf:
     def abandon(self, opening):
         """Nobody waits for this book any more."""
         opening.cancel()
-        self.later(self.tidy())
+        if self.claim is opening:
+            self.claim = None
+        self.later(self.settle())
+
+    async def settle(self):
+        """Tidy up after the command under way. It can already have another book for GO!'s tab."""
+        async with self.remote.lock:
+            pass
+        await self.tidy()
 
     async def tidy(self):
-        """Have GO!'s page ready for the next book, unless it holds the current story."""
+        """Have GO!'s page ready for the next book, unless it holds the current story or one on its way."""
         with suppress(BrowserError, TimeoutError):
             if browser := self.remote.browser:
                 tab = await browser.ready()
                 async with tab.lock:
-                    if self.page is not tab.page and not tab.empty:
+                    if not self.claim and self.page is not tab.page and not tab.empty:
                         await tab.load()
 
     async def rest(self):
@@ -848,19 +873,20 @@ class Shelf:
         if self.link is not self.pending:
             self.link.bind(None)
 
-    def select(self, book, sample, opened):
+    def select(self, opened):
         """Put a newly opened book in place of the current one."""
         # The sleep timer is a bedtime. It outlives the book.
         deadline = self.sleep_until
         self.forget(switching=True)
+        self.claim = None
         self.sleep_until = deadline
         self.page, self.bound_url = opened.page, opened.page.url
-        self.current = {**book_fields(book), "sample": sample}
+        self.current = {**book_fields(opened.book), "sample": opened.sample}
         # Even if the speaker pauses during the opening, this book is now the
         # active selection. A subsequent native resume must not queue it again.
         self.queue.selected(self.current)
-        if not sample:
-            self.edition, self.last_point = book["edition"], opened.saved
+        if not opened.sample:
+            self.loan, self.last_point = opened.book, opened.saved
             self.protect_until = opened.saved and opened.saved["position"]
         self.paused_at = time.monotonic()
 
@@ -870,7 +896,8 @@ class Shelf:
         book = self.find(book_id, sample)
         if not book:
             return fail("refresh")
-        edition = None if sample else book["edition"]
+        if not sample and over(book):
+            return fail("ended")
         serial, stop_at = self.serial, self.sleep_until
 
         async def check():
@@ -880,19 +907,17 @@ class Shelf:
             if (serial != self.serial or self.cancelled or self.pending and self.pending.held
                     or stop_at and time.time() >= stop_at
                     or prepared and time.monotonic() >= prepared.expires
-                    or not sample and edition != self.loan_edition(book_id)):
+                    or not sample and self.cache.get(book_id, {}).get("loan") != book["loan"]):
                 raise ShelfError("changed")
 
-        if prepared and not sample and prepared.edition != edition:
-            return fail("changed")
-        if self.reusable(book_id, sample, edition):
+        if self.reusable(book, sample):
             state = await player_state(page)
-            if state["loaded"]:
+            if state["loaded"] and not await asking(page):
                 await self.resume(page, restart=restart or self.at_end(state), check=check)
                 return
         await self.pause(page)
         await check()
-        opening = prepared and prepared.opening or asyncio.create_task(self.open(book, sample, restart=restart))
+        opening = prepared and prepared.opening or self.begin(book, sample, restart=restart)
         if prepared:
             prepared.opening = None
         try:
@@ -900,17 +925,20 @@ class Shelf:
             # leaves the old story paused at its place.
             async with asyncio.timeout(60):
                 opened = await self.wait(opening)
+            # The ticket can be for a loan that has since been returned, or was another listener's.
+            if opened.sample != sample or not sample and opened.book["loan"] != book["loan"]:
+                raise ShelfError("changed")
         except BaseException:
             self.abandon(opening)
             raise
-        self.select(book, sample, opened)
+        self.select(opened)
         try:
             if prepared or serial != self.serial:
                 await check()
         except ShelfError:
             # Stop or a newer choice is no failed restore. Hold the saved
             # point until the next Play has moved this player to it.
-            self.replay_pending = bool(self.mark_key())
+            self.replay_pending = bool(self.loan)
             raise
         if restart:
             await self.reposition(self.page, 0, play=True, check=check)
@@ -972,7 +1000,7 @@ class Shelf:
             return fail("changed")
         if action == "prepare" and self.sleep_until and time.time() >= self.sleep_until:
             return fail("changed")
-        if action == "resume" and self.mark_key():
+        if action == "resume" and self.loan:
             if moved:
                 return fail("refresh")
             intent, book_id = "loan", self.current["id"]
@@ -985,6 +1013,8 @@ class Shelf:
             sample = intent == "preview" or action == "restart" and data["sample"]
             if book_id not in (self.suggestions if sample else self.cache):
                 return fail("refresh")
+            if not sample and over(self.cache[book_id]):
+                return fail("ended")
         paused_id = data.get("pausedId")
         if action == "prepare" and paused_id and (
                 paused_id != self.timeline_id or not self.current
@@ -1112,7 +1142,7 @@ class Shelf:
                     self.cancelled = False
                     self.pending = SpeakerLink()
                     self.pending.bind(output)
-                    if action == "resume" and (self.mark_key() or p and p.binding or self.resting):
+                    if action == "resume" and (self.loan or p and p.binding or self.resting):
                         # Require a current loan and re-open stale playback sessions.
                         if not self.current or not self.matches(page):
                             return fail("refresh")
@@ -1155,7 +1185,7 @@ class Shelf:
                         # Before the old speaker reports away, which would clear the queue.
                         # A tap there still counts until now. See speaker_event.
                         self.link.bind(None)
-                    if (action == "release" and self.mark_key() and self.last_point
+                    if (action == "release" and self.loan and self.last_point
                             and not (self.completed or self.restore_error or self.save_error)):
                         # The next speaker never got the last seconds buffered on this one.
                         self.replay_pending = True
@@ -1251,6 +1281,10 @@ class Shelf:
                         self.link.held = event == "pause"
                         print("GO! paused with speaker.")
                 elif event == "resume":
+                    if self.lent() is False:
+                        # The loan has ended, or somebody else has signed in. Only a tap on the shelf goes on.
+                        self.link.bind(None)
+                        return
                     state = await player_state(page)
                     if self.at_end(state):
                         await self.record(page, state, force=True)
@@ -1282,6 +1316,7 @@ class Shelf:
         book_id, edition = item["id"], item["edition"]
         monitor, binding = self.rescue, self.rescue.binding
         serial, deadline = self.serial, self.sleep_until
+        opening = None
         self.pending = self.link
         self.loading = self.advancing = True
 
@@ -1306,17 +1341,20 @@ class Shelf:
                 raise InterruptedError
             verify()
             async with asyncio.timeout(min(45, deadline - time.time()) if deadline else 45):
-                opened = await self.wait(self.open(self.cache[book_id], False))
+                opening = self.begin(self.cache[book_id], False)
+                opened = await self.wait(opening)
                 await check()
                 await self.ensure_playing(opened.page, check)
             # Commit without an await. Until here the old, finished book stays visible.
-            link, book = self.pending, self.cache[book_id]
-            self.select(book, False, opened)
+            link = self.pending
+            self.select(opened)
             self.link, self.paused_at = link, None
             self.was_playing, self.sync_error = True, False
         except (BrowserError, ShelfError, OSError, TimeoutError, InterruptedError):
-            # Loading GO!'s page again also takes back a late Play.
-            await self.tidy()
+            if opening:
+                self.abandon(opening)
+                # Loading GO!'s page again also takes back a late Play.
+                await self.tidy()
             expired = deadline and time.time() >= deadline
             self.queue.failed = bool(self.queue.items and serial == self.serial
                                      and not self.pending.held and not expired)
@@ -1377,7 +1415,7 @@ class Shelf:
                         self.later(browser.prove())
 
     async def checkpoint(self):
-        if self.mark_key() and self.page and not self.page.is_closed():
+        if self.loan and self.page and not self.page.is_closed():
             try:
                 await self.record(self.page, force=True)
             except BrowserError:

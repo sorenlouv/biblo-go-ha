@@ -151,7 +151,7 @@ class Loans(LibraryFixture):
         stamp = self.library.stamp
         await self.library.renew(self.library.renewals)
         self.assertNotEqual(self.library.stamp, stamp)
-        await self.library.logout()
+        await self.library.end(self.library.part())
         self.library.account.save({"name": NAME, "expires": None})
         self.assertEqual(self.library.cookies(), [])
         self.library.account.save({"name": NAME, "expires": time.time() - 1})
@@ -178,11 +178,28 @@ class SigningIn(LibraryFixture):
         self.library = self.fresh()
         self.go.sessions.clear()
         self.assertIn(BOOK["id"], await self.library.loans())
-        await self.library.logout()
+        await self.library.end(self.library.part())
         self.assertEqual((self.go.logouts, self.go.patrons, list(self.home.iterdir())), (1, set(), []))
         self.assertEqual(await self.code(self.library.loans()), "login")
         self.library = self.fresh()
         self.assertEqual(await self.code(self.library.loans()), "login")
+
+    async def test_nobody_gets_the_old_login_while_it_ends(self):
+        self.sign_in()
+        self.go.lend(BOOK)
+        self.library.account.save({"name": NAME, "expires": None})
+        self.assertIn(BOOK["id"], await self.library.loans())
+        gate = self.go.gates["/auth/logout"] = asyncio.Event()
+        ending = asyncio.create_task(self.library.end(self.library.part()))
+        self.assertFalse((self.home / "library.json").exists() or list(self.library.browser.jar))
+        async with asyncio.timeout(15):
+            while not self.go.count("/auth/logout"):
+                await asyncio.sleep(.001)
+        with patch("library.asyncio.sleep"):
+            self.assertEqual(await self.code(self.library.loans()), "login")
+        gate.set()
+        await ending
+        self.assertEqual((self.go.logouts, self.go.patrons), (1, set()))
 
     async def test_logout_forgets_the_login_here_even_without_an_answer(self):
         for down in ((SITE,), (LIBRARY,)):
@@ -191,7 +208,7 @@ class SigningIn(LibraryFixture):
                 await self.library.renew(self.library.renewals)
                 self.assertTrue((self.home / "library.json").exists())
                 self.go.down = down
-                await self.library.logout()
+                await self.library.end(self.library.part())
                 self.go.down = ()
                 self.assertFalse((self.home / "library.json").exists())
                 self.assertEqual(await self.code(self.library.loans()), "login")

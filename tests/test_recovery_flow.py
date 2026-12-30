@@ -11,8 +11,8 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from player import (BOOK, EDITION, FakeLink, Guard, MINI, NATIVE, NEST, OTHER, PlayerFixture, SOURCE, TIMER, pair,
-                    source, until)
+from player import (BOOK, FakeLink, Guard, MINI, NATIVE, NEST, OTHER, PlayerFixture, SOURCE, TIMER, pair, source,
+                    until)
 from channel import Channel
 from main import listen
 import recovery
@@ -954,7 +954,7 @@ class Flow(PlayerFixture):
         for action in ("resume", "prepare"):
             with self.subTest(action=action), patch.object(recovery, "BACKOFF", (.12,)):
                 await self.fresh()
-                self.marks.clear(BOOK["id"], EDITION)
+                self.marks.clear(BOOK)
                 await self.setup_player()
                 entered = asyncio.Event()
                 async def slow(*args, **kw):

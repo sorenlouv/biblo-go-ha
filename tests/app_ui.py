@@ -137,7 +137,7 @@ class AppUI(GuardedFixture):
         self.assertEqual(self.problems, [])
 
     async def test_the_first_view_waits_for_nothing(self):
-        self.marks.save(BOOK["id"], BOOK["edition"], dict(position=754, duration=7200))
+        self.marks.save(BOOK, dict(position=754, duration=7200))
         gate = self.hold_reply("1/status")
         self.hold_reply("1/books")
         await self.visit()
@@ -200,7 +200,7 @@ class AppUI(GuardedFixture):
         self.assertLessEqual(sum(covers.values()), 3)
 
     async def test_a_tap_plays_the_story_and_the_page_follows_the_speaker(self):
-        self.marks.save(BOOK["id"], BOOK["edition"], dict(position=754, duration=7200))
+        self.marks.save(BOOK, dict(position=754, duration=7200))
         await self.visit()
         await self.ui.get_by_role("button", name="Afspil · En bog").tap()
         await self.ui.get_by_role("button", name="Speaker A").tap()

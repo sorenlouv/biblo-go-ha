@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from aiohttp import web
 from go import FORM, NAME, PIN, SITE, USER
-from player import BOOK, NEST, OTHER, PlayerFixture, until
+from player import BOOK, LOAN, NEST, OTHER, PlayerFixture, until
 from library import Login
 import main
 from signin import SignIn
@@ -247,7 +247,77 @@ class SigningIn(SignInFixture):
         self.assertEqual(self.go.logins, 1)
 
 
+class NextListener(SignInFixture):
+    """Somebody signs in while the profile still holds the story of the one before."""
+
+    async def next_listener(self):
+        login = Login()
+        await login.open((await self.catalogue.site())["login"])
+        self.assertTrue(await login.submit(USER, PIN))
+        self.s.invalidate_library()
+        await self.s.adopt(login)
+        await self.s.library()
+
+    async def paused(self):
+        self.assertEqual((await self.start()).status, 200)
+        await self.move(610)
+        await self.event("playing", "paused")
+
+    async def test_nobody_goes_on_with_the_previous_listeners_loan(self):
+        await self.paused()
+        # The next one has borrowed the same recording.
+        self.go.loans[0]["id"] = "loan-2001"
+        self.go.recordings["loan-2001"] = self.go.recordings[LOAN]
+        await self.next_listener()
+        # A tap on the speaker says nothing about who is listening.
+        await self.event("paused", "playing")
+        self.assertFalse(await self.playing() or self.s.link.player)
+        self.assertEqual(self.go.opened, [LOAN])
+        self.assertEqual((await self.play("resume", output=NEST))[0], 200)
+        self.assertEqual((self.go.opened, await self.played()), ([LOAN, "loan-2001"], [605]))
+
+    async def test_who_signs_in_again_keeps_the_player(self):
+        await self.paused()
+        await self.next_listener()
+        await self.event("paused", "playing")
+        self.assertTrue(await self.playing())
+        self.assertEqual((await self.start()).status, 200)
+        self.assertEqual((self.go.opened, await self.played()), ([LOAN], [0, 610]))
+
+    async def test_nothing_opened_for_one_listener_starts_for_the_next(self):
+        async def session():
+            """Whose login GO!'s page has."""
+            cookies = {c["name"]: c["value"] for c in await self.page.context.cookies()}
+            return cookies["SSESSexample"], cookies["go-session.0"]
+
+        _, reply = await self.play("prepare", intent="loan", id=BOOK["id"], output=NEST)
+        await until(lambda: self.go.opened)
+        await self.next_listener()
+        await self.refuse(dict(action="loan", id=BOOK["id"], output=NEST, ticket=reply["ticket"]), 409, "changed")
+        await asyncio.gather(*self.s.chores)
+        self.assertEqual((await session())[0], "patron-1")
+        start = await self.held("checkoutId=", self.start(OTHER))
+        await self.next_listener()
+        answer = await start
+        self.assertEqual((answer.status, json.loads(answer.body)), (409, {"error": "changed"}))
+        self.release()
+        await asyncio.gather(*self.s.chores)
+        self.assertIsNone(self.s.current)
+        self.assertFalse(await self.page.locator("wdb-player-bar").count())
+        self.assertEqual((await self.start()).status, 200)
+        own = {c["name"]: c["value"] for c in self.s.go.cookies()}
+        self.assertEqual(await session(), ("patron-2", own["go-session.0"]))
+
+
 class SigningOut(SignInFixture):
+    def leave_logins(self):
+        """Fill the folder of Firefox as GO!'s page and its player do. Return what is left of it."""
+        folder = self.remote.profile.home / "profile"
+        for part in ("ls", "idb"):
+            (folder / f"storage/default/https+++{SITE}" / part).mkdir(parents=True)
+        (folder / "cookies.sqlite").touch()
+        return lambda: sorted(path.name for path in (*folder.glob("*.sqlite"), *folder.glob("storage/default/*/*")))
+
     async def logout_during_story(self, playing):
         self.assertEqual((await self.start()).status, 200)
         await self.move(175)
@@ -255,10 +325,7 @@ class SigningOut(SignInFixture):
             await self.play("pause")
         self.s.sleep_until = time.time() + 900
         self.s.queue.edit("add", OTHER["id"], self.s.cache[OTHER["id"]])
-        browser, page = self.remote.browser, self.page
-        site = self.remote.profile.home / f"profile/storage/default/https+++{SITE}"
-        for part in ("ls", "idb"):
-            (site / part).mkdir(parents=True)
+        browser, page, logins = self.remote.browser, self.page, self.leave_logins()
         self.assertEqual(await self.login.prepare("local"), {"state": "busy"})
         self.assertEqual(await self.call(action="prepare"), {"state": "signed-in"})
         self.assertEqual((await self.playing(), len(self.s.queue.items)), (playing, 1))
@@ -269,7 +336,7 @@ class SigningOut(SignInFixture):
         self.assertEqual((self.go.logouts, self.go.patrons), (1, set()))
         # Firefox has ended, with the login of its player. GO! still knows the device.
         self.assertTrue(page.is_closed() and browser.starting.done())
-        self.assertEqual([part.name for part in site.iterdir()], ["ls"])
+        self.assertEqual(logins(), ["ls"])
         self.assertEqual(self.saved(), 175)
         self.assertIsNone(self.s.current or self.s.link.player or self.s.sleep_until or self.s.page
                           or self.remote.browser)
@@ -294,37 +361,27 @@ class SigningOut(SignInFixture):
             save.assert_called()
         self.assertFalse(self.go.patrons)
 
-    async def test_nothing_opened_for_one_listener_starts_for_the_next(self):
-        async def next_listener():
-            login = Login()
-            await login.open((await self.catalogue.site())["login"])
-            self.assertTrue(await login.submit(USER, PIN))
-            self.s.invalidate_library()
-            await self.s.adopt(login)
-            await self.s.library()
-
-        async def session():
-            """Whose login GO!'s page has."""
-            cookies = {c["name"]: c["value"] for c in await self.page.context.cookies()}
-            return cookies["SSESSexample"], cookies["go-session.0"]
-
-        _, reply = await self.play("prepare", intent="loan", id=BOOK["id"], output=NEST)
-        await until(lambda: self.go.opened)
-        await next_listener()
-        await self.refuse(dict(action="loan", id=BOOK["id"], output=NEST, ticket=reply["ticket"]), 409, "changed")
-        await asyncio.gather(*self.s.chores)
-        self.assertEqual((await session())[0], "patron-1")
-        start = await self.held("checkoutId=", self.start(OTHER))
-        await next_listener()
-        answer = await start
-        self.assertEqual((answer.status, json.loads(answer.body)), (409, {"error": "changed"}))
-        self.release()
-        await asyncio.gather(*self.s.chores)
-        self.assertIsNone(self.s.current)
-        self.assertFalse(await self.page.locator("wdb-player-bar").count())
+    async def test_every_phone_is_a_guest_while_the_login_ends(self):
+        self.lend_sample()
         self.assertEqual((await self.start()).status, 200)
-        own = {c["name"]: c["value"] for c in self.s.go.cookies()}
-        self.assertEqual(await session(), ("patron-2", own["go-session.0"]))
+        logins = self.leave_logins()
+        ending = await self.held("/auth/logout", self.login.logout(OWNER))
+        self.assertEqual((self.account, self.s.cache, self.remote.browser, logins()), (GUEST, {}, None, ["ls"]))
+        self.assertEqual(await self.login.account(), "guest")
+        # GO! still knows the login, but the next Firefox must not get it.
+        self.assertTrue(self.go.patrons)
+        self.assertEqual((await self.play("preview", id=BOOK["id"], output=NEST))[0], 200)
+        self.assertFalse(await self.page.context.cookies())
+        self.release("/auth/logout")
+        self.assertEqual(await ending, {"state": "signed-out", "stopped": True})
+        self.assertFalse(self.go.patrons)
+        self.assertTrue(await self.playing())
+
+    async def test_logout_without_firefox_also_forgets_the_login_of_its_player(self):
+        logins = self.leave_logins()
+        self.assertIsNone(self.remote.browser)
+        self.assertEqual(await self.call(action="logout"), {"state": "signed-out", "stopped": True})
+        self.assertEqual(logins(), ["ls"])
 
     async def test_the_first_loan_after_a_login_waits_for_gos_page_to_sign_in(self):
         self.lend_sample()

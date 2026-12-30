@@ -80,6 +80,11 @@ def cover_url(url):
     return url if isinstance(url, str) and _COVER.fullmatch(url) else ""
 
 
+def unlisted(isbn):
+    """The work and edition of a borrowed recording that the catalogue lacks."""
+    return "work-of:biblio:" + isbn, "biblio:" + isbn
+
+
 def _audio(edition):
     return any(t["materialTypeSpecific"]["code"] == "AUDIO_BOOK_ONLINE" for t in edition["materialTypes"])
 

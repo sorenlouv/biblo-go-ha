@@ -1,4 +1,4 @@
-"""Private bookmarks for one GO! profile, keyed by catalogue work and edition."""
+"""Private bookmarks for one GO! profile, keyed by catalogue work and edition, and by ISBN."""
 
 from contextlib import closing
 from hashlib import sha256
@@ -10,14 +10,20 @@ import sqlite3
 import stat
 import time
 
+from catalogue import unlisted
+
 RETENTION = 90 * 86400
 
 
-def _key(work_id, edition):
-    if not all(isinstance(part, str) and part.strip() for part in (work_id, edition)):
+def _keys(book):
+    """Two names for the same recording. The catalogue can lose or move an edition, but never its ISBN."""
+    names = [(book["id"], book["edition"])]
+    if isbn := book.get("isbn"):
+        names.append(unlisted(isbn))
+    if not all(isinstance(part, str) and part.strip() for name in names for part in name):
         raise ValueError
     # The file contains neither literal catalogue identifiers nor account details.
-    return sha256(json.dumps([work_id, edition]).encode()).digest()
+    return list(dict.fromkeys(sha256(json.dumps(name).encode()).digest() for name in names))
 
 
 def _valid(position, duration):
@@ -50,40 +56,40 @@ class Bookmarks:
                 key BLOB PRIMARY KEY, position REAL NOT NULL, duration REAL NOT NULL,
                 saved REAL NOT NULL) WITHOUT ROWID""")
             db.execute("DELETE FROM bookmarks WHERE saved <= ?", (time.time() - RETENTION,))
-            return db.execute(sql, params).fetchone()
+            return db.execute(sql, params).fetchall()
 
-    def load(self, work_id, edition, *, strict=False):
+    def load(self, book, *, strict=False):
         try:
             if self.path.exists():
-                row = self._query("SELECT position, duration, saved FROM bookmarks WHERE key = ?",
-                                  _key(work_id, edition))
-                if row and not (_valid(row[0], row[1]) and type(row[2]) in (int, float)
-                                and math.isfinite(row[2])):
-                    raise ValueError
-                if row:
-                    return {"position": row[0], "duration": row[1]}
+                keys = _keys(book)
+                rows = self._query("SELECT position, duration, saved FROM bookmarks WHERE key IN "
+                                   f"({', '.join('?' * len(keys))}) ORDER BY saved DESC LIMIT 1", *keys)
+                for position, duration, saved in rows:
+                    if not (_valid(position, duration) and type(saved) in (int, float) and math.isfinite(saved)):
+                        raise ValueError
+                    return {"position": position, "duration": duration}
         except (OSError, sqlite3.Error, ValueError):
             if strict:
                 # Playback must distinguish a locked store from a first listen.
                 raise OSError("Bookmark unavailable") from None
         return None
 
-    def save(self, work_id, edition, point):
+    def save(self, book, point):
         if not isinstance(point, dict) or not _valid(point.get("position"), point.get("duration")):
             return False
         try:
+            keys, place = _keys(book), (point["position"], point["duration"], time.time())
             self._query("INSERT OR REPLACE INTO bookmarks (key, position, duration, saved) "
-                        "VALUES (?, ?, ?, ?)",
-                        _key(work_id, edition), point["position"], point["duration"], time.time())
+                        f"VALUES {', '.join(['(?, ?, ?, ?)'] * len(keys))}", *(x for key in keys for x in (key, *place)))
             return True
         except (OSError, sqlite3.Error, ValueError, OverflowError):
             return False
 
-    def clear(self, work_id, edition):
+    def clear(self, book):
         try:
-            key = _key(work_id, edition)
+            keys = _keys(book)
             if self.path.exists():
-                self._query("DELETE FROM bookmarks WHERE key = ?", key)
+                self._query(f"DELETE FROM bookmarks WHERE key IN ({', '.join('?' * len(keys))})", *keys)
             return True
         except (OSError, sqlite3.Error, ValueError):
             return False

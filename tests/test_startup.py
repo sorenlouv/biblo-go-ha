@@ -5,7 +5,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from player import BOOK, EDITION, GuardedFixture, LOAN, NEST, OTHER, OTHER_LOAN, SOURCE, until
+from player import BOOK, GuardedFixture, LOAN, NEST, OTHER, OTHER_LOAN, SOURCE, until
 from rescue import play_if_current
 import shelf
 import timeline
@@ -45,7 +45,7 @@ class Startup(GuardedFixture):
         self.assertEqual((await self.redeem(reply)).status, 409)
 
     async def test_the_next_book_is_in_place_before_it_is_heard(self):
-        self.marks.save(OTHER["id"], OTHER["edition"], {"position": 300, "duration": 7200})
+        self.marks.save(OTHER, {"position": 300, "duration": 7200})
         self.go.recordings[OTHER_LOAN].update(start=44, wait=200)
         await self.start()
         await self.move(610)
@@ -76,7 +76,7 @@ class Startup(GuardedFixture):
         self.assertTrue(self.s.stopped)
 
     async def interrupted_just_before_play(self, command):
-        self.marks.save(BOOK["id"], EDITION, {"position": 610, "duration": 7200})
+        self.marks.save(BOOK, {"position": 610, "duration": 7200})
         reply = await self.prepare()
         later = []
 
@@ -113,7 +113,7 @@ class Startup(GuardedFixture):
         self.assertEqual(self.saved(), 610)
 
     async def test_stop_in_the_moment_the_book_has_opened_keeps_its_place(self):
-        self.marks.save(BOOK["id"], EDITION, {"position": 610, "duration": 7200})
+        self.marks.save(BOOK, {"position": 610, "duration": 7200})
         select = self.s.select
 
         def chosen(*args):
@@ -157,7 +157,7 @@ class Startup(GuardedFixture):
         self.assertEqual(await self.page.evaluate("clicks"), 1)
 
     async def test_unreachable_saved_place_is_kept_and_reported(self):
-        self.marks.save(BOOK["id"], EDITION, {"position": 610, "duration": 2500})
+        self.marks.save(BOOK, {"position": 610, "duration": 2500})
         result = await self.redeem(await self.prepare())
         self.assertEqual(json.loads(result.body), {"error": "restore"})
         state = await self.status()
@@ -322,14 +322,14 @@ class Startup(GuardedFixture):
         self.assertEqual(self.saved(), 610)
 
     async def test_a_change_while_the_book_waits_cannot_start_it(self):
-        for fault in ("edition", "login", "expiry"):
+        for fault in ("loan", "login", "expiry"):
             with self.subTest(fault=fault):
                 await self.s.library(force=True)
                 reply = await self.prepare()
                 p = self.s.prepared
                 await p.opening
-                if fault == "edition":
-                    self.s.cache[BOOK["id"]]["edition"] = "other"
+                if fault == "loan":
+                    self.s.cache[BOOK["id"]] = {**self.s.cache[BOOK["id"]], "loan": "another"}
                 elif fault == "login":
                     self.s.clear_library()
                 else:
@@ -339,7 +339,7 @@ class Startup(GuardedFixture):
                 self.assertFalse(await self.playing())
 
     async def test_a_player_that_go_closes_before_play_opens_again_on_the_next_tap(self):
-        self.marks.save(BOOK["id"], EDITION, {"position": 610, "duration": 7200})
+        self.marks.save(BOOK, {"position": 610, "duration": 7200})
         reply = await self.prepare()
         await self.s.prepared.opening
         await self.page.evaluate("document.querySelector('wdb-player-bar').remove()")
@@ -411,11 +411,123 @@ class Startup(GuardedFixture):
         self.assertEqual((self.go.opened, self.go.count("&edition=")), ([LOAN], 0))
         await self.settled()
 
+    async def refresh(self, **renewed):
+        """Another phone updates the shelf. GO! may renew the login on the way."""
+        if renewed:
+            self.go.sessions.clear()
+        stamp = self.s.go.stamp
+        await self.s.library(force=True)
+        self.assertEqual(self.s.go.stamp != stamp, bool(renewed))
+        await asyncio.gather(*self.s.chores)
+
+    async def test_an_updated_shelf_leaves_a_book_on_its_way_alone(self):
+        for renewed in ({}, {"renewed": True}):
+            with self.subTest(**renewed):
+                reply = await self.prepare()
+                await self.s.prepared.opening
+                loads = self.go.count("/read?")
+                await self.refresh(**renewed)
+                self.assertEqual((await self.redeem(reply)).status, 200)
+                self.assertTrue(await self.playing())
+                self.assertEqual(self.go.count("/read?"), loads)
+                await self.start(OTHER)
+
+    async def test_a_second_choice_takes_over_the_tab_without_loading_it_again(self):
+        await self.prepare()
+        await self.s.prepared.opening
+        reply = await self.prepare(OTHER)
+        self.assertEqual((await self.redeem(reply, OTHER)).status, 200)
+        self.assertEqual((self.go.opened, self.go.count("/read?")), ([LOAN, OTHER_LOAN], 1))
+        self.assertEqual((self.s.current["id"], await self.played()), (OTHER["id"], [0]))
+        self.assertIsNone(self.s.claim)
+
+    async def test_a_player_that_starts_by_itself_waits_for_the_tap(self):
+        self.lend_sample()
+        self.go.eager = True
+        for intent in ("loan", "preview"):
+            with self.subTest(intent=intent):
+                reply = await self.prepare(intent=intent)
+                page = (await self.s.prepared.opening).page
+                self.assertEqual(await self.played(page), [0])
+                self.assertFalse((await shelf.player_state(page))["playing"])
+                self.assertEqual((await self.redeem(reply, intent=intent)).status, 200)
+                self.assertTrue(await self.playing())
+
+    async def test_no_play_goes_past_a_question_from_go(self):
+        self.marks.save(BOOK, {"position": 610, "duration": 7200})
+        reply = await self.prepare()
+        await self.s.prepared.opening
+        page = self.remote.browser.tab.page
+        await page.evaluate("ask('Vil du lytte her?')")
+        failed = await self.redeem(reply)
+        self.assertEqual((failed.status, json.loads(failed.body)), (409, {"error": "session"}))
+        self.assertEqual((await self.played(page), self.saved()), ([], 610))
+        # Only another tap opens the book again. GO! can then repeat its question.
+        self.assertEqual((await self.redeem(await self.prepare())).status, 200)
+        self.assertEqual((await self.played(), self.go.opened), ([605], [LOAN, LOAN]))
+
+    async def test_a_speakers_play_or_a_move_goes_past_no_question_either(self):
+        for command in ("speaker", "quick", "seek"):
+            with self.subTest(command=command):
+                await self.paused()
+                played = await self.played()
+                if command == "quick":
+                    reply = await self.prepare(intent="resume", pausedId=self.s.timeline_id)
+                    self.assertTrue(reply["native"])
+                if command == "seek":
+                    self.speaker_plays()
+                    await self.event("paused", "playing")
+                    played = await self.played()
+                await self.page.evaluate("ask('Vil du lytte her?')")
+                if command == "seek":
+                    response = await self.seek(900)
+                    self.assertEqual(json.loads(response.body), {"error": "session"})
+                else:
+                    self.speaker_plays()
+                    await self.event("paused", "playing")
+                self.assertFalse(await self.playing())
+                self.assertEqual(await self.played(), played)
+                await self.s.check_timer()
+                self.assertEqual((await self.start()).status, 200)
+                self.assertTrue(await self.playing())
+                self.assertEqual(await self.page.locator("[role=dialog]").count(), 0)
+                self.link.ready = True
+                self.link.replace()
+
     async def test_an_expired_loan_never_opens(self):
         self.s.cache[BOOK["id"]]["end"] = time.time() - 1
-        failed = await self.redeem(await self.prepare())
-        self.assertEqual((failed.status, json.loads(failed.body)), (409, {"error": "ended"}))
+        self.assertEqual(await self.prepare(), {"error": "ended"})
+        await self.refuse(dict(action="loan", id=BOOK["id"], output=NEST), 409, "ended")
         self.assertEqual(self.go.opened, [])
+        self.assertFalse(self.s.prepared or self.link.calls)
+
+    async def test_a_loan_that_expires_in_the_player_never_goes_on(self):
+        for command in ("tap", "ticket", "quick", "speaker", "restart"):
+            with self.subTest(command=command):
+                await self.s.library(force=True)
+                await self.paused()
+                opened, played = self.go.opened, await self.played()
+                if command == "ticket":
+                    ticket = await self.prepare()
+                self.s.cache[BOOK["id"]]["end"] = time.time() - 1
+                if command == "tap":
+                    await self.refuse(dict(action="resume", output=NEST), 409, "ended")
+                elif command == "ticket":
+                    self.assertEqual(json.loads((await self.redeem(ticket)).body), {"error": "ended"})
+                elif command == "quick":
+                    reply = await self.prepare(intent="resume", pausedId=self.s.timeline_id)
+                    self.assertNotIn("native", reply)
+                elif command == "restart":
+                    await self.refuse(dict(action="restart", id=BOOK["id"], sample=False, output=NEST), 409, "ended")
+                if command == "speaker":
+                    self.assertFalse((await self.remote.room())["canResume"])
+                self.speaker_plays()
+                await self.event("paused", "playing")
+                self.assertFalse(await self.playing())
+                self.assertEqual((self.go.opened, self.saved()), (opened, 610))
+                if not self.s.resting:
+                    self.assertEqual(await self.played(), played)
+                self.link.replace()
 
     async def test_a_cold_start_gives_the_speaker_ticket_more_time(self):
         self.assertIsNone(self.remote.browser)

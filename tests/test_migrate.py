@@ -1,5 +1,6 @@
 """The login of version 2.0, read from the file that Firefox left."""
 from contextlib import closing
+from pathlib import Path
 import sqlite3
 import unittest
 from unittest.mock import patch
@@ -13,7 +14,7 @@ class Migration(LibraryFixture):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.enterContext(patch("builtins.print"))
-        self.old = self.home / "profile"
+        self.old, self.waiting = self.home / "profile", self.home / "login-2.0"
         self.device = self.old / f"storage/default/https+++{SITE}/ls/data.sqlite"
         self.go.patrons.add("known")
 
@@ -29,8 +30,18 @@ class Migration(LibraryFixture):
             db.executemany("INSERT INTO moz_cookies (name, value, host, path, expiry, isSecure, isHttpOnly) "
                            "VALUES (?, ?, ?, '/', 4070908800, 1, 1)", cookies)
 
+    def firefox_starts(self):
+        """It begins without any cookies, as Tab.sign_in() has it do."""
+        for file in self.old.glob("cookies.sqlite*"):
+            file.write_bytes(b"")
+
+    def busy(self):
+        error = sqlite3.OperationalError("database is locked")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        return patch("migrate.sqlite3.connect", side_effect=error)
+
     def assert_firefox_has_no_login_but_the_same_device(self):
-        self.assertFalse(list(self.old.glob("cookies*")))
+        self.assertFalse(list(self.old.glob("cookies*")) or self.waiting.exists())
         self.assertTrue(self.device.read_bytes())
 
     async def test_a_listener_stays_signed_in_on_the_same_device(self):
@@ -66,17 +77,45 @@ class Migration(LibraryFixture):
     async def test_a_login_that_cannot_be_saved_waits_for_the_next_start(self):
         self.firefox(("SSESSexample", "known", ".example.dk"))
         self.go.lend(BOOK)
-        busy = sqlite3.OperationalError("database is locked")
-        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
-        for trouble in (patch("migrate.CookieJar.save", side_effect=OSError),
-                        patch("migrate.sqlite3.connect", side_effect=busy)):
+        for trouble in (patch("migrate.CookieJar.save", side_effect=OSError), self.busy()):
             with trouble:
                 migrate.run(self.home)
-            self.assertTrue((self.old / "cookies.sqlite").exists())
             self.assertFalse((self.home / "library.json").exists())
+            # A guest can hear samples meanwhile. Firefox must not get at the login that waits.
+            self.firefox_starts()
+        migrate.run(self.home)
+        self.assertEqual(list(await self.fresh().loans()), [BOOK["id"]])
+        self.assertFalse(self.waiting.exists())
+
+    async def test_an_interrupted_move_goes_on_at_the_next_start(self):
+        self.firefox(("SSESSexample", "known", ".example.dk"))
+        self.go.lend(BOOK)
+        replace, moved = Path.replace, []
+
+        def power_cut(file, target):
+            if moved:
+                raise OSError
+            moved.append(replace(file, target))
+        with patch.object(Path, "replace", power_cut):
+            migrate.run(self.home)
+        self.assertEqual([file.name for file in moved], ["cookies.sqlite-wal"])
+        self.assertTrue((self.old / "cookies.sqlite").exists())
         migrate.run(self.home)
         self.assertEqual(list(await self.fresh().loans()), [BOOK["id"]])
         self.assert_firefox_has_no_login_but_the_same_device()
+
+    async def test_a_login_that_waits_does_not_survive_a_sign_out(self):
+        self.firefox(("SSESSexample", "known", ".example.dk"))
+        with self.busy():
+            migrate.run(self.home)
+        self.assertTrue(self.waiting.exists())
+        self.sign_in()
+        await self.library.renew(0)
+        await self.library.end(self.library.part())
+        self.go.patrons.add("known")  # The library would still accept the old one.
+        migrate.run(self.home)
+        self.assertEqual(await self.code(self.fresh().loans()), "login")
+        self.assertFalse(self.waiting.exists())
 
     async def test_a_guest_stays_a_guest(self):
         self.firefox(("go-session.0", "old", SITE))
