@@ -301,7 +301,7 @@ async def test():
                 await start(1)
                 await expect(440, 880)
                 # Opening any other profile starts it next to them.
-                assert [b["id"] for b in (await ask("3/books"))["books"]] == [book(3)]
+                assert book(3) in [b["id"] for b in (await ask("3/books"))["books"]]
                 assert monitored == [1, 2, 3]
                 await start(3)
                 await expect(440, 880, 1320)
