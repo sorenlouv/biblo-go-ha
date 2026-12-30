@@ -205,9 +205,10 @@ class StagedBook(PlayerFixture):
     async def test_sync_initial_source_before_play(self):
         reply = await self.prepare()
         key = reply["stage"]
+        now = time.time()
         reports = [
-            dict(player=NEST, before=before, state=state, at=time.time())
-            for before, state in [("away", "playing"), ("playing", "paused"), ("paused", "playing")]
+            dict(player=NEST, before=before, state=state, at=now + step / 1000)
+            for step, (before, state) in enumerate([("away", "playing"), ("playing", "paused"), ("paused", "playing")])
         ]
         await self.speaker_event(reports[0])
         self.r.message("staging", key, reports[1]["at"])
