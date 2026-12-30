@@ -78,14 +78,16 @@ class Tab:
         self.clean = False  # GO!'s page is loaded, and nothing has gone wrong on it since.
         self.loaded = 0
         self.login = self.loan = None
-        self.refused = None
+        self.refused = 0, ""  # The worst answer from the sound service since a book began to open, and to what.
         context.set_default_timeout(6000)
         self.page.on("response", self.answer)
 
     def answer(self, response):
+        url = urlsplit(response.url)
         # The sound service gives these answers when it will not serve this Firefox or this login.
-        if response.status in (401, 403) and (urlsplit(response.url).hostname or "").endswith(".cloudfunctions.net"):
-            self.refused = response.status
+        if response.status in (401, 403) and (url.hostname or "").endswith(".cloudfunctions.net"):
+            # A login that ends after a refusal does not undo it.
+            self.refused = max(self.refused, (response.status, url.path.strip("/").partition("/")[0]))
 
     @property
     def empty(self):
@@ -110,7 +112,7 @@ class Tab:
 
     async def open(self, book, sample):
         """Put a book in GO!'s player, paused. The caller marks the tab clean once all has gone well."""
-        clean, self.clean, self.refused = self.clean, False, None
+        clean, self.clean, self.refused = self.clean, False, (0, "")
         if sample:
             self.loan = None
             await self.sign_in()
@@ -138,9 +140,10 @@ class Tab:
 
     def stop(self, dialog=False, *, ready=False):
         """Never try another way round a refusal or a question to the listener."""
+        status, service = self.refused
         # GO!'s player can renew an outdated login by itself and get through after all.
-        if self.refused == 403 or self.refused and not ready:
-            print("GO! refused to play here.")
+        if status == 403 or status and not ready:
+            print(f"GO! refused to play here ({service}).")
             raise ShelfError("refused")
         if dialog:
             raise ShelfError("session")

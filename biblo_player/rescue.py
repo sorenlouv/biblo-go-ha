@@ -255,7 +255,7 @@ class Rescue:
             s.sync_error = True
         if (key != self.key or s.current is not self.book or not s.matches(self.page)
                 or self.page.is_closed() or s.loading
-                or s.restore_error or s.save_error or s.need_pause
+                or s.restore_error or s.save_error or s.need_pause or s.lent() is False
                 or self.stalled and (s.link.player != self.player or s.link.held or s.sync_error)
                 or s.sleep_until and time.time() >= s.sleep_until
                 or deadline and time.time() >= deadline):
@@ -323,7 +323,7 @@ class Rescue:
                 await s.pause(page)
                 self.verify(key)
                 state = await player_state(page)
-                # The current player survives opening GO!, which clears the shelf's loan list.
+                # The current player survives a sign-in, which clears the shelf's loan list.
                 if (not before["playing"] or not s.unchanged_pause(page, state, check_library=False)
                         or not 0 < state["position"] < state["duration"] - .5):
                     raise InterruptedError

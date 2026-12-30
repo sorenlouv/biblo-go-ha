@@ -411,6 +411,30 @@ class Startup(GuardedFixture):
         self.assertEqual((self.go.opened, self.go.count("&edition=")), ([LOAN], 0))
         await self.settled()
 
+    async def test_a_refused_player_is_gone_before_the_next_tap(self):
+        self.go.eager = True
+        self.go.answers["Devices-add"] = 403
+        reply = await self.prepare()
+        await until(lambda: self.s.prepared.opening.done())
+        await asyncio.gather(*self.s.chores)
+        self.assertTrue(self.remote.browser.tab.empty)
+        self.assertIsNone(self.s.claim)
+        self.assertEqual(await self.page.locator("wdb-player-bar").count(), 0)
+        self.assertEqual(json.loads((await self.redeem(reply)).body), {"error": "refused"})
+
+    async def test_a_refusal_after_the_player_is_ready_still_counts(self):
+        reply = await self.prepare()
+        await self.s.prepared.opening
+        self.go.answers["Devices-set_active"] = 403
+        await self.page.evaluate("call('Devices-set_active')")
+        await until(lambda: self.remote.browser.tab.refused[0])
+        with patch("shelf.play_if_current") as play:
+            self.assertEqual(json.loads((await self.redeem(reply)).body), {"error": "refused"})
+            play.assert_not_called()
+        # The next tap asks GO! again.
+        self.assertEqual((await self.start()).status, 200)
+        self.assertEqual(self.go.opened, [LOAN, LOAN])
+
     async def refresh(self, **renewed):
         """Another phone updates the shelf. GO! may renew the login on the way."""
         if renewed:
@@ -447,7 +471,7 @@ class Startup(GuardedFixture):
         for intent in ("loan", "preview"):
             with self.subTest(intent=intent):
                 reply = await self.prepare(intent=intent)
-                page = (await self.s.prepared.opening).page
+                page = (await self.s.prepared.opening).tab.page
                 self.assertEqual(await self.played(page), [0])
                 self.assertFalse((await shelf.player_state(page))["playing"])
                 self.assertEqual((await self.redeem(reply, intent=intent)).status, 200)
@@ -502,7 +526,7 @@ class Startup(GuardedFixture):
         self.assertFalse(self.s.prepared or self.link.calls)
 
     async def test_a_loan_that_expires_in_the_player_never_goes_on(self):
-        for command in ("tap", "ticket", "quick", "speaker", "restart"):
+        for command in ("tap", "ticket", "quick", "rest", "speaker", "restart"):
             with self.subTest(command=command):
                 await self.s.library(force=True)
                 await self.paused()
@@ -517,6 +541,11 @@ class Startup(GuardedFixture):
                 elif command == "quick":
                     reply = await self.prepare(intent="resume", pausedId=self.s.timeline_id)
                     self.assertNotIn("native", reply)
+                elif command == "rest":
+                    await self.remote.sleep()
+                    ticket = await self.prepare(intent="resume", id=None)
+                    await until(lambda: self.s.prepared.opening.done())
+                    await self.refuse(dict(action="resume", output=NEST, ticket=ticket["ticket"]), 409, "ended")
                 elif command == "restart":
                     await self.refuse(dict(action="restart", id=BOOK["id"], sample=False, output=NEST), 409, "ended")
                 if command == "speaker":
@@ -528,6 +557,16 @@ class Startup(GuardedFixture):
                 if not self.s.resting:
                     self.assertEqual(await self.played(), played)
                 self.link.replace()
+
+    async def test_a_loan_that_ends_while_it_opens_never_starts(self):
+        self.hold()
+        starting = asyncio.create_task(self.start())
+        await self.asked()
+        self.s.cache[BOOK["id"]]["end"] = time.time() - 1
+        self.release()
+        answer = await starting
+        self.assertEqual((answer.status, json.loads(answer.body)), (409, {"error": "ended"}))
+        self.assertEqual((await self.playing(), await self.played()), (False, []))
 
     async def test_a_cold_start_gives_the_speaker_ticket_more_time(self):
         self.assertIsNone(self.remote.browser)

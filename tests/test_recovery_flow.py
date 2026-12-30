@@ -459,6 +459,13 @@ class Flow(PlayerFixture):
         self.assertFalse(await self.playing())
         self.assertEqual(self.saved(), 610.25)
 
+    async def test_a_loan_that_ends_during_recovery_stays_paused(self):
+        await self.setup_player()
+        with patch.object(recovery, "BACKOFF", (.1,)), patch.object(recovery, "STABLE_PLAYBACK", .05):
+            await self.failure()
+            self.s.cache[BOOK["id"]]["end"] = time.time() - 1
+            await self.assert_held()
+
     async def outage(self):
         self.link.state("idle")
         await self.event("playing", "away", self.player)

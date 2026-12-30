@@ -64,13 +64,18 @@ class BookmarkTest(unittest.TestCase):
                 now.return_value += 60
                 self.assertTrue(self.store.save(before, dict(POINT, position=position)))
                 self.assertEqual(self.store.load(after)["position"], position)
-        # Finishing the book under one of its names finishes it.
-        self.assertTrue(self.store.save(LOAN, POINT))
-        self.assertTrue(self.store.clear(LACKING))
-        self.assertIsNone(self.store.load(LACKING))
-        self.assertTrue(self.store.save(LACKING, POINT))
-        self.assertTrue(self.store.clear(LOAN))
-        self.assertIsNone(self.store.load(LACKING) or self.store.load(LOAN))
+
+    def test_a_finished_book_is_finished_under_every_name(self):
+        names = [LOAN, LACKING, MOVED]
+        for started in names:
+            for finished in names:
+                with self.subTest(started=started["id"], finished=finished["id"]):
+                    self.assertTrue(self.store.save(started, POINT))
+                    self.assertTrue(self.store.clear(finished))
+                    self.assertFalse([book for book in names if self.store.load(book, strict=True)])
+        # The next listen starts a new place.
+        self.assertTrue(self.store.save(LACKING, dict(POINT, position=0)))
+        self.assertEqual([self.store.load(book)["position"] for book in names], [0, 0, 0])
 
     def test_a_place_from_an_earlier_version_is_kept_and_an_earlier_version_can_read_a_new_one(self):
         # Until 2.1 the work and edition were the only name.
@@ -79,6 +84,8 @@ class BookmarkTest(unittest.TestCase):
         later = dict(POINT, position=8000)
         self.assertTrue(self.store.save(LOAN, later))
         self.assertEqual((self.store.load(BOOK), self.rows()), (later, 2))
+        self.assertTrue(self.store.clear(LOAN))
+        self.assertIsNone(self.store.load(BOOK))
 
     def test_private_file_and_numeric_fields_only(self):
         point = dict(POINT, title="Forbidden title", session="Fake token", user=12345)

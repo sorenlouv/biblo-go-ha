@@ -67,7 +67,7 @@ class Bookmarks:
                 for position, duration, saved in rows:
                     if not (_valid(position, duration) and type(saved) in (int, float) and math.isfinite(saved)):
                         raise ValueError
-                    return {"position": position, "duration": duration}
+                    return {"position": position, "duration": duration} if position < duration else None
         except (OSError, sqlite3.Error, ValueError):
             if strict:
                 # Playback must distinguish a locked store from a first listen.
@@ -86,10 +86,15 @@ class Bookmarks:
             return False
 
     def clear(self, book):
+        """Mark a recording as finished. An older place can have a name that the catalogue no longer gives."""
         try:
-            keys = _keys(book)
+            *names, recording = _keys(book)
             if self.path.exists():
-                self._query(f"DELETE FROM bookmarks WHERE key IN ({', '.join('?' * len(keys))})", *keys)
+                self._query("INSERT OR REPLACE INTO bookmarks (key, position, duration, saved) VALUES (?, 1, 1, ?)",
+                            recording, time.time())
+                # Version 2.0 only looks for the first name, and does not know the mark.
+                for name in names:
+                    self._query("DELETE FROM bookmarks WHERE key = ?", name)
             return True
         except (OSError, sqlite3.Error, ValueError):
             return False

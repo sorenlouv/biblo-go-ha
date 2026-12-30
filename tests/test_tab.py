@@ -1,10 +1,12 @@
 """How GO!'s page opens books, in a real tab against the offline GO!."""
+from contextlib import nullcontext
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from playwright.async_api import Error as BrowserError
 
+from go import SDK
 from player import BOOK, LOAN, OTHER, OTHER_LOAN, PlayerFixture
 from browser import FRESH, SLOW, WAITING, Tab
 from catalogue import work_url
@@ -105,6 +107,15 @@ class Opening(TabFixture):
         self.go.answers = {"Devices-add": 403}
         await self.fails("refused")
         self.assertEqual((await self.page.locator("wdb-player-bar").count(), self.loads[1]), (1, 0))
+
+    async def test_a_login_that_ends_does_not_undo_a_refusal(self):
+        await self.open()
+        for status, refused in ((401, False), (403, True), (401, True)):
+            self.tab.answer(Mock(status=status, url=f"https://{SDK}/Devices-set_active?device=1"))
+            with self.assertRaises(ShelfError) if refused else nullcontext():
+                self.tab.stop(ready=True)
+        self.assertEqual(set(line for line in self.log if "refused" in line),
+                         {"GO! refused to play here (Devices-set_active)."})
 
     async def test_a_question_from_go_ends_the_attempt(self):
         self.go.answers["checkoutId="] = 409

@@ -234,7 +234,7 @@ class Trouble(FirefoxFixture):
             tending = asyncio.create_task(self.remote.tend())
             await asyncio.sleep(.05)
             # Before the app can look after the crash, somebody signs out and the next one comes.
-            await self.s.leave()
+            await self.remote.sleep(forget=True)
             second = self.remote.wake()
             await second.ready()
         await tending
@@ -501,7 +501,7 @@ class Processes(FirefoxFixture):
             player = self.open()
             await player.ready()
             await player.close()
-            # GO! must still know the device, or each sign-out would use up one of the listener's six.
+            # GO! must still know the device, or each sign-out would use up one of the few a listener can have.
             self.assertEqual(self.found, everything if signed_in else ["ls"])
         self.assertEqual(self.logins(), ["ls"])
 

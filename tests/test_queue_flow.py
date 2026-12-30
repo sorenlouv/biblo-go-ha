@@ -586,6 +586,37 @@ class QueueFlow(GuardedFixture):
         self.assertIsNone(self.s.rescue.key)
         self.assertEqual((self.go.opened, self.link.calls), ([LOAN], []))
 
+    async def test_a_loan_that_is_replaced_during_the_handoff_never_plays(self):
+        await self.edit()
+        await self.finish()
+        self.hold()
+        ticking = asyncio.create_task(self.s.check_timer())
+        await self.asked(2)
+        # Returned and borrowed again, or borrowed by the listener who has just signed in.
+        self.go.loans[1]["id"] = "loan-2002"
+        self.go.recordings["loan-2002"] = self.go.recordings[OTHER_LOAN]
+        await self.s.library(force=True)
+        self.release()
+        await ticking
+        self.assertTrue(self.s.queue.failed and self.s.resting)
+        self.assertEqual((self.go.opened, self.link.calls), ([LOAN, OTHER_LOAN], []))
+        retry = dict(action="loan", output=NEST, id=OTHER["id"], fromTimeline=self.s.timeline_id)
+        self.assertEqual((await self.s.play(retry)).status, 200)
+        self.assertEqual((self.go.opened[-1], await self.played()), ("loan-2002", [0]))
+
+    async def test_a_loan_that_ends_during_the_handoff_never_plays(self):
+        await self.edit()
+        await self.finish()
+        self.hold()
+        ticking = asyncio.create_task(self.s.check_timer())
+        await self.asked(2)
+        self.s.cache[OTHER["id"]]["end"] = time.time() - 1
+        self.release()
+        await ticking
+        self.assertTrue(self.s.queue.failed and self.s.resting)
+        self.assertEqual((self.go.opened, self.link.calls), ([LOAN, OTHER_LOAN], []))
+        self.assertFalse(await self.playing())
+
     async def test_a_loan_that_has_ended_never_opens_from_the_queue(self):
         await self.edit()
         await self.finish()

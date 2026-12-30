@@ -159,13 +159,13 @@ class SignIn:
             if shelf.loading:
                 shelf.cancelled = True
             result = {"state":"unknown"}
+            # Firefox ends with the story, also if that takes longer than anybody waits for it.
+            leaving = shelf.later(shelf.leave())
             try:
-                async with asyncio.timeout(60), self.remote.lock:
-                    if not await shelf.checkpoint():
+                async with asyncio.timeout(60):
+                    if not await asyncio.shield(leaving):
                         result["saveError"] = True
-                    # Firefox ends with the story. The next one starts as a guest.
-                    await shelf.leave()
-                    result.update(state="signed-out", stopped=True)
+                result.update(state="signed-out", stopped=True)
             except TimeoutError:
                 pass
             finally:

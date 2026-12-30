@@ -377,6 +377,18 @@ class SigningOut(SignInFixture):
         self.assertFalse(self.go.patrons)
         self.assertTrue(await self.playing())
 
+    async def test_the_story_ends_even_if_nobody_waits_for_it(self):
+        self.assertEqual((await self.start()).status, 200)
+        await self.move(175)
+        logins, real = self.leave_logins(), asyncio.timeout
+        async with self.remote.lock:
+            with patch("signin.asyncio.timeout", lambda seconds: real(seconds and seconds / 200)):
+                self.assertEqual(await self.call(action="logout"), {"state": "unknown"})
+            self.assertEqual((self.account, await self.playing()), (GUEST, True))
+        await asyncio.gather(*self.s.chores)
+        self.assertIsNone(self.s.current or self.remote.browser)
+        self.assertEqual((self.saved(), logins()), (175, ["ls"]))
+
     async def test_logout_without_firefox_also_forgets_the_login_of_its_player(self):
         logins = self.leave_logins()
         self.assertIsNone(self.remote.browser)
