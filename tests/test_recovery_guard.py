@@ -9,9 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-TEST_TIMER = "timer.example"
-
-from recovery_flow import FakeLink, Guard, MINI, NEST, NATIVE, URI, pair, source, until
+from player import FakeLink, Guard, MINI, NEST, NATIVE, SOURCE, TIMER, pair, source, until
 from test_cast_watch import MSG, RECEIVER, item
 import cast_watch
 import recovery
@@ -138,13 +136,13 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.g.offline()
         self.assertNotIn("http", self.logs.getvalue())
-        self.assertNotIn(URI, self.logs.getvalue())
+        self.assertNotIn(SOURCE, self.logs.getvalue())
         self.assertNotIn(KEY, self.logs.getvalue())
 
     async def test_manual_early_finish_while_buffering_disarms_even_a_late_error(self):
         self.link.state("buffering")
         self.g.report(MINI, "buffering", self.link.url, self.link.sid)
-        self.g.timer_finished(TEST_TIMER)
+        self.g.timer_finished(TIMER)
         self.assertIsNone(self.g.session)
         self.link.error()
         self.assertFalse(self.link.calls)
@@ -165,14 +163,14 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
             self.g.message("arm", KEY, MINI)
             if fault == "mini":
                 end = datetime.fromtimestamp(time.time() + .5, timezone.utc).isoformat()
-                self.g.states[TEST_TIMER] = {"state":"active", "attributes":{"finishes_at":end}}
+                self.g.states[TIMER] = {"state":"active", "attributes":{"finishes_at":end}}
             if fault == "unknown":
-                del self.g.states[TEST_TIMER]
+                del self.g.states[TIMER]
             self.g.message("title", KEY, ["Ny lydbog", time.time() + .5 if fault == "book" else 0, None])
             self.assertFalse(self.g.session.original)
             self.assertFalse(self.g.session.title_task)
             if fault == "finished":
-                self.g.timer_finished(TEST_TIMER)
+                self.g.timer_finished(TIMER)
             if fault == "replacement":
                 self.link.sid = (2, 2)
             if fault == "group":
@@ -210,9 +208,9 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
                       {"state":"active","attributes":{"finishes_at":"2020-01-01T22:00:00+01:00"}}):
             self.init()
             if timer:
-                self.g.states[TEST_TIMER] = timer
+                self.g.states[TIMER] = timer
             else:
-                self.g.states.pop(TEST_TIMER)
+                self.g.states.pop(TIMER)
             self.link.error()
             await until(lambda: self.g.session is None)
             self.assertFalse(self.link.calls)
@@ -228,7 +226,7 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
                 self.link.error()
             if stage == "loading":
                 await until(lambda: self.link.calls)
-            self.g.update(TEST_TIMER, {"state":"idle"}, time.time())
+            self.g.update(TIMER, {"state":"idle"}, time.time())
             if stage in ("first", "idle"):
                 self.link.error()
             await until(lambda: self.g.session is None)
@@ -237,7 +235,7 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
 
     async def test_external_earliest_deadline_and_cancelled_timeout_after_commit(self):
         cutoff = time.time() + .75
-        self.g.states[TEST_TIMER] = {"state":"active","attributes":{
+        self.g.states[TIMER] = {"state":"active","attributes":{
             "finishes_at":datetime.fromtimestamp(cutoff,timezone.utc).isoformat()}}
         self.deadline = time.time()+30
         self.link.error()
@@ -255,8 +253,8 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
         for remaining in (-5, 120):
             self.init()
             cutoff = datetime.fromtimestamp(time.time()+remaining, timezone.utc).isoformat()
-            self.g.states[TEST_TIMER] = {"state":"active","attributes":{"finishes_at":cutoff}}
-            self.g.update(TEST_TIMER, {"state":"idle"}, time.time())
+            self.g.states[TIMER] = {"state":"active","attributes":{"finishes_at":cutoff}}
+            self.g.update(TIMER, {"state":"idle"}, time.time())
             if remaining < 0:
                 self.assertIsNone(self.g.session)
                 self.link.error()
@@ -284,8 +282,8 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
         self.link = FakeLink(self.g, NEST)
         self.g.message("arm", KEY, NEST)
         self.link.error()
-        self.g.timer_finished(TEST_TIMER)
-        self.g.update(TEST_TIMER, None, time.time())
+        self.g.timer_finished(TIMER)
+        self.g.update(TIMER, None, time.time())
         await until(lambda: "committed" in self.received)
         self.assertEqual([x[0] for x in self.link.calls], [NEST])
 
@@ -352,9 +350,9 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
                 service = "volume_set" if fault == "volume" else "media_" + fault
                 self.g.command(service, {NATIVE[MINI]}, False, time.time())
             elif fault == "timer":
-                self.g.update(TEST_TIMER, {"state":"idle"}, time.time())
+                self.g.update(TIMER, {"state":"idle"}, time.time())
             elif fault == "finish":
-                self.g.timer_finished(TEST_TIMER)
+                self.g.timer_finished(TIMER)
             elif fault == "offline":
                 self.g.offline()
             elif fault == "buffer":
@@ -480,9 +478,9 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
                 await until(lambda: "committed" in self.received)
                 continue
             if event == "finish":
-                self.g.timer_finished(TEST_TIMER)
+                self.g.timer_finished(TIMER)
             elif event == "timer":
-                self.g.update(TEST_TIMER, {"state": "paused"}, time.time())
+                self.g.update(TIMER, {"state": "paused"}, time.time())
             else:
                 if event == "stale":
                     row["attributes"]["media_content_id"] = old_url
@@ -1351,9 +1349,9 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
             command=lambda: self.g.command("media_stop", {MINI}, False, time.time()),
             volume=lambda: self.g.command("volume_set", {MINI}, False, time.time()),
             tap=lambda: self.g.message("cancel", KEY),
-            timer=lambda: self.g.update(TEST_TIMER, {"state": "active", "attributes": {"finishes_at": soon}},
+            timer=lambda: self.g.update(TIMER, {"state": "active", "attributes": {"finishes_at": soon}},
                                         time.time()),
-            finished=lambda: self.g.timer_finished(TEST_TIMER),
+            finished=lambda: self.g.timer_finished(TIMER),
             offline=None)
         for name in vetoes:
             with self.subTest(veto=name):

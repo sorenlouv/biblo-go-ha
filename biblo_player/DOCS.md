@@ -32,8 +32,9 @@ Vælg en anden højttaler, mens du lytter, for at flytte bogen dertil. Den
 fortsætter fra samme sted, og køen og appens sovetimer følger med.
 En bog på pause venter på den nye højttaler, til du trykker på afspil.
 
-De to profiler, I har brugt senest, er klar med det samme. De andre er et
-øjeblik om at starte, når du åbner dem.
+Appen lukker GO!s afspiller, når ingen har brugt en profil i ti minutter, og
+starter den igen, når du åbner boghylden. Vælger du en bog i de første
+sekunder derefter, er den lidt længere om at starte.
 
 ### Tilføj, omdøb eller fjern en profil
 

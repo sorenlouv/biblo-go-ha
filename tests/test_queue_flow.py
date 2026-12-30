@@ -1,4 +1,4 @@
-"""Real shelves in Firefox, fake GO! loans and an offline Cast observer."""
+"""Real shelves with GO!'s player in Firefox, and an offline Cast observer."""
 import asyncio
 from dataclasses import replace
 import json
@@ -8,22 +8,18 @@ from unittest.mock import Mock, patch
 
 from playwright.async_api import Error as BrowserError
 
-from playback import BOOK, EDITION, MINI, OTHER, OTHER_EDITION, NEST, library
-from recovery_flow import until
-from startup import LISTEN, StartupFixture
-import loans
-import main
-from bookmarks import Bookmarks
-from loans import edition_url
-from shelf import player_state, press_pause
-
-THIRD = dict(BOOK, id="work-of:870970-basis:1005", title="Tredje", edition="870970-basis:1006")
+from player import (BOOK, EDITION, GuardedFixture, LOAN, MINI, NEST, OTHER, OTHER_EDITION, OTHER_LOAN, PROFILES,
+                    THIRD, THIRD_LOAN, player_state, until)
+from browser import Tab
+from errors import ShelfError
+from shelf import press_pause
 
 
-class QueueFlow(StartupFixture):
+class QueueFlow(GuardedFixture):
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        self.s.cache[THIRD["id"]] = THIRD
+        self.go.lend(THIRD)
+        await self.s.library(force=True)
         await self.start()
         self.deadline = self.s.sleep_until = time.time() + 180
         await self.move(610)
@@ -38,7 +34,6 @@ class QueueFlow(StartupFixture):
         return json.loads(response.body)
 
     async def finish(self, end=7200):
-        self.page = self.remote.page
         await self.move(7199)
         await self.s.check_timer()
         await self.page.evaluate("toggle.click()")
@@ -63,14 +58,15 @@ class QueueFlow(StartupFixture):
         await self.edit("move", THIRD, target=1, timelineId="older", status=409)
         await self.edit("move", THIRD, target=1)
         await self.edit("remove")
-        data = json.loads((await self.remote.status(None)).body)
+        data = await self.status()
         self.assertEqual(data["queue"], [dict(id=THIRD["id"], title=THIRD["title"])])
         self.assertTrue(data["canQueue"])
         self.assertTrue(await self.playing())
         self.assertEqual(self.s.rescue.key, key)
         self.assertEqual(self.s.sleep_until, self.deadline)
-        self.assertEqual(await self.page.evaluate("played"), [0])
-        self.assertFalse(self.link.calls or self.requests)
+        self.assertEqual(await self.played(), [0])
+        self.assertFalse(self.link.calls)
+        self.assertEqual(self.go.opened, [LOAN])
         self.s.clear_library()
         self.assertFalse(self.s.queue.items)
 
@@ -79,15 +75,11 @@ class QueueFlow(StartupFixture):
         await self.edit(book=THIRD)
         await self.edit()
         await self.edit("move", target=0)
-        for book, edition, end, position in [(OTHER, OTHER_EDITION, 7200, 146), (THIRD, THIRD["edition"], 0, 0)]:
+        for book, end, position in [(OTHER, 7200, 146), (THIRD, 0, 0)]:
             old_key, old_timeline = self.s.rescue.key, self.s.timeline_id
             await self.finish(end)
             await self.s.check_timer()
-            self.assertTrue(self.page.is_closed())
-            self.page = self.remote.page
-            self.assertEqual(self.page.url, edition_url(book["id"], edition))
-            self.assertEqual(await self.page.evaluate("played"), [position])
-            self.assertEqual(len(self.remote.context.pages), 1)
+            self.assertEqual(await self.played(), [position])
             self.assertEqual(self.s.current["id"], book["id"])
             self.assertEqual(self.s.sleep_until, self.deadline)
             self.assertEqual(self.s.link.player, NEST)
@@ -102,7 +94,8 @@ class QueueFlow(StartupFixture):
         self.assertTrue(self.s.completed)
         self.assertIsNone(self.s.sleep_until)
         self.assertFalse(self.s.queue.items)
-        self.assertEqual(len(self.requests), 2)
+        # The same page has opened every book.
+        self.assertEqual((self.go.opened, self.go.count("/read?")), ([LOAN, OTHER_LOAN, THIRD_LOAN], 1))
 
     async def test_pause_keeps_queue_play_now_bypasses_it_and_stop_clears(self):
         await self.edit()
@@ -110,7 +103,7 @@ class QueueFlow(StartupFixture):
         await self.s.play(dict(action="pause"))
         await self.s.check_timer()
         self.assertEqual(len(self.s.queue.items), 2)
-        self.assertFalse(self.requests)
+        self.assertEqual(self.go.opened, [LOAN])
         await self.start(THIRD)
         self.assertEqual(self.s.current["id"], THIRD["id"])
         self.assertEqual([x["id"] for x in self.s.queue.items], [OTHER["id"]])
@@ -120,15 +113,9 @@ class QueueFlow(StartupFixture):
         await self.edit(status=409)
 
     async def test_other_profile_takes_over_a_paused_book_without_clearing_its_queue(self):
-        profile = replace(self.s.profile, id=2, name="Max", source="vban_receiver--Second://audio_source/main")
-        peer = main.Remote(await self.browser.new_context(), Mock(), profile)
+        peer = await self.new_remote(replace(PROFILES[0], id=2, name="Max",
+                                             source="vban_receiver--Second://audio_source/main"))
         self.s.peers, peer.shelf.peers = lambda: [peer.shelf], lambda: [self.s]
-        peer.input_data = self.remote.input_data
-        peer.shelf.marks = Bookmarks(self.path.with_name("second.db"))
-        peer.shelf.cache = library()
-        await peer.context.new_page()
-        await peer.context.route("**/*", lambda route: route.fulfill(content_type="text/html", body=LISTEN))
-
         await self.edit()
         await self.event("playing", "paused")
         selection = dict(id=OTHER["id"], output=NEST)
@@ -136,7 +123,7 @@ class QueueFlow(StartupFixture):
         await self.event("paused", "away")
         result = await peer.shelf.play(dict(action="loan", ticket=json.loads(reply.body)["ticket"], **selection))
         self.assertEqual(result.status, 200)
-        self.assertTrue((await player_state(peer.page))["playing"])
+        self.assertTrue(await self.playing(peer.shelf))
         self.assertFalse(await self.playing())
         self.assertIsNone(self.s.link.player)
         self.assertEqual(self.saved(), 610)
@@ -144,7 +131,7 @@ class QueueFlow(StartupFixture):
         self.assertEqual([x["id"] for x in self.s.queue.items], [OTHER["id"]])
         await self.s.play(dict(action="stop"))
         self.assertFalse(self.s.queue.items)
-        self.assertTrue((await player_state(peer.page))["playing"])
+        self.assertTrue(await self.playing(peer.shelf))
 
     async def test_takeover_that_ended_before_its_report_was_handled_keeps_the_queue(self):
         peer = Mock(prepared=None, pending=None)
@@ -159,7 +146,7 @@ class QueueFlow(StartupFixture):
         self.assertIsNone(self.s.link.player)
         self.assertEqual([x["id"] for x in self.s.queue.items], [OTHER["id"]])
 
-    async def release(self, status=200, **extra):
+    async def move_away(self, status=200, **extra):
         result = await self.s.play(dict(dict(action="release", output=NEST, timelineId=self.s.timeline_id,
                                              sleepUntil=self.s.sleep_until, playing=True), **extra))
         self.assertEqual(result.status, status)
@@ -170,7 +157,7 @@ class QueueFlow(StartupFixture):
 
     async def test_moving_to_another_speaker_keeps_queue_timer_and_place(self):
         await self.edit()
-        state = await self.release()
+        state = await self.move_away()
         self.assertFalse(await self.playing())
         self.assertIsNone(self.s.link.player)
         self.assertFalse(self.s.stopped)
@@ -181,55 +168,54 @@ class QueueFlow(StartupFixture):
         self.assertEqual(self.s.sleep_until, self.deadline)
         self.assertEqual(self.saved(), 610)
         # A second change of mind must not rewind the saved place further.
-        state = await self.release(output=MINI, playing=False)
+        state = await self.move_away(output=MINI, playing=False)
         reply = await self.follow(state)
         result = await self.s.play(dict(action="resume", output=MINI, ticket=reply["ticket"]))
         self.assertEqual(result.status, 200)
         self.assertTrue(await self.playing())
-        self.assertEqual(await self.page.evaluate("played"), [0, 605])
+        self.assertEqual(await self.played(), [0, 605])
         self.assertEqual(self.s.link.player, MINI)
         self.assertEqual(self.s.sleep_until, self.deadline)
         self.assertEqual([x["id"] for x in self.s.queue.items], [OTHER["id"]])
         self.assertEqual(self.saved(), 610)
-        self.assertFalse(self.requests)
+        self.assertEqual(self.go.opened, [LOAN])
 
     async def test_stale_move_never_touches_a_newer_listen(self):
         key = self.s.rescue.key
         for stale in (dict(output=MINI), dict(timelineId="older"), dict(timelineId=None),
                       dict(sleepUntil=None), dict(sleepUntil=self.deadline - 60)):
             with self.subTest(stale=stale):
-                self.assertEqual(await self.release(409, **stale), {"error": "changed"})
+                self.assertEqual(await self.move_away(409, **stale), {"error": "changed"})
         self.assertTrue(await self.playing())
         self.assertEqual((self.s.rescue.key, self.s.link.player), (key, NEST))
         # Another phone is opening a book on the same shelf.
-        self.ready.clear()
+        self.hold()
         starting = asyncio.create_task(self.s.play(dict(action="loan", id=OTHER["id"], output=NEST)))
-        await until(lambda: self.requests)
-        await self.release(409)
-        self.ready.set()
+        await self.asked(2)
+        await self.move_away(409)
+        self.release()
         self.assertEqual((await starting).status, 200)
         # A tap on the speaker came first. Neither carry a paused book on
         # playing nor silence one that has just been resumed.
-        self.page = self.remote.page
-        await self.release(409, playing=False)
+        await self.move_away(409, playing=False)
         await self.event("playing", "paused")
-        await self.release(409)
-        await self.release(playing=False)
+        await self.move_away(409)
+        await self.move_away(playing=False)
 
     async def test_nothing_follows_after_the_timer_or_another_phone_acts(self):
-        state = await self.release()
+        state = await self.move_away()
         self.s.sleep_until = time.time() - 1
         await self.s.check_timer()
         self.assertEqual(await self.follow(state), {"error": "changed"})
         self.assertEqual(await self.follow(dict(handoff=None)), {"error": "changed"})
         await self.start()
-        state = await self.release()
+        state = await self.move_away()
         await self.s.play(dict(action="stop"))
         self.assertEqual(await self.follow(state), {"error": "changed"})
         await self.start()
         # A Stop that arrives while the move still pauses GO! also wins.
         async with self.remote.lock:
-            moving = asyncio.create_task(self.release())
+            moving = asyncio.create_task(self.move_away())
             serial = self.s.serial
             await until(lambda: self.s.serial != serial)
             stopping = asyncio.create_task(self.s.play(dict(action="stop")))
@@ -239,7 +225,7 @@ class QueueFlow(StartupFixture):
         self.assertIsNone(state["handoff"])
         self.assertTrue(self.s.stopped)
         await self.start()
-        state = await self.release()
+        state = await self.move_away()
         other = await self.prepare(intent="resume", output=NEST, id=None)
         self.assertEqual(await self.follow(state), {"error": "changed"})
         result = await self.s.play(dict(action="resume", output=NEST, ticket=other["ticket"]))
@@ -266,7 +252,7 @@ class QueueFlow(StartupFixture):
                 await stop()
             return state
         with patch("shelf.player_state", reading):
-            await self.release(409)
+            await self.move_away(409)
         self.assertFalse(await self.playing())
         # It already waits for the browser when this move arrives.
         for first in (stop, failed_stop, tap):
@@ -275,7 +261,7 @@ class QueueFlow(StartupFixture):
                 async with self.remote.lock:
                     earlier = asyncio.create_task(first())
                     await asyncio.sleep(.05)
-                    moving = asyncio.create_task(self.release(409))
+                    moving = asyncio.create_task(self.move_away(409))
                     await asyncio.sleep(.2)
                 await asyncio.gather(earlier, moving)
                 self.assertIsNone(self.s.handoff)
@@ -285,7 +271,7 @@ class QueueFlow(StartupFixture):
     async def test_a_tap_behind_a_move_in_line_stops_it_from_playing_on(self):
         await self.edit()
         async with self.remote.lock:
-            moving = asyncio.create_task(self.release())
+            moving = asyncio.create_task(self.move_away())
             await asyncio.sleep(.2)
             tap = asyncio.create_task(self.event("playing", "paused"))
             await asyncio.sleep(.05)
@@ -303,7 +289,7 @@ class QueueFlow(StartupFixture):
             await asyncio.sleep(.05)
             await press_pause(page)
         with patch("shelf.press_pause", pausing):
-            state = await self.release()
+            state = await self.move_away()
         await asyncio.gather(*taps)
         self.assertEqual(await self.follow(state), {"error": "changed"})
         self.assertFalse(await self.playing())
@@ -311,7 +297,7 @@ class QueueFlow(StartupFixture):
     async def test_a_move_may_end_a_recovery_that_has_not_paused_yet(self):
         async with self.remote.lock:
             self.s.rescue.hold()
-            moving = asyncio.create_task(self.release())
+            moving = asyncio.create_task(self.move_away())
             await asyncio.sleep(.2)
         state = await moving
         self.assertFalse(await self.playing())
@@ -327,7 +313,7 @@ class QueueFlow(StartupFixture):
         async def busy(page):
             await asyncio.sleep(5)
         with patch("shelf.player_state", busy):
-            await self.release(409, playing=False)
+            await self.move_away(409, playing=False)
         self.assertTrue(await self.playing())
         self.assertEqual((self.s.rescue.key, self.s.link.player), (key, NEST))
 
@@ -348,49 +334,32 @@ class QueueFlow(StartupFixture):
     async def open_at_library_position(self, position, *, delayed=False):
         # GO! can restore its own listening position after the transport mounts,
         # even when the previous listen finished and the shelf has no bookmark.
+        self.go.recordings[OTHER_LOAN].update(start=position, wait=180 if delayed else 0)
         await self.edit()
         await self.finish()
-        mount = loans.open_loan
-
-        async def open_loan(page, *args, **kwargs):
-            await mount(page, *args, **kwargs)
-            await page.evaluate("""([position, delayed]) => {
-                const ready = () => {
-                    slider.setAttribute('aria-valuenow', position);
-                    toggle.disabled = false;
-                };
-                if (delayed) {
-                    toggle.disabled = true;
-                    setTimeout(ready, 180);
-                } else ready();
-            }""", [position, delayed])
-
-        with patch("loans.open_loan", side_effect=open_loan):
-            await self.s.check_timer()
+        await self.s.check_timer()
 
     async def test_queue_replays_loan_when_library_restores_the_final_seconds(self):
         await self.open_at_library_position(7197.7, delayed=True)
         self.assertEqual(self.s.current["id"], OTHER["id"])
-        self.assertEqual(await self.remote.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertFalse(self.s.queue.items or self.link.calls)
         self.assertEqual(self.s.sleep_until, self.deadline)
 
     async def test_queue_respects_library_position_mid_book(self):
         await self.open_at_library_position(5610)
-        self.assertEqual(await self.remote.page.evaluate("played"), [5610])
+        self.assertEqual(await self.played(), [5610])
 
     async def test_queue_respects_explicit_local_position_even_near_the_end(self):
         self.marks.save(OTHER["id"], OTHER_EDITION, dict(position=7198, duration=7200))
         await self.open_at_library_position(7199)
-        self.assertEqual(await self.remote.page.evaluate("played"), [7193])
+        self.assertEqual(await self.played(), [7193])
 
     async def test_queue_does_not_skip_on_failed_rewind_of_a_finished_loan(self):
         with patch("timeline.seek", return_value=False):
             await self.open_at_library_position(7200)
-        self.assertIs(self.remote.page, self.page)
-        self.assertTrue(self.s.queue.failed)
-        self.assertEqual(self.s.queue.items[0]["id"], OTHER["id"])
-        self.assertEqual(self.remote.context.pages, [self.page])
+        self.assertTrue(self.s.resting and self.s.queue.failed)
+        self.assertEqual((self.s.current["id"], self.s.queue.items[0]["id"]), (BOOK["id"], OTHER["id"]))
         self.assertFalse(self.link.calls)
 
     async def test_expired_timer_and_seek_to_end_cannot_advance(self):
@@ -398,12 +367,13 @@ class QueueFlow(StartupFixture):
         await self.finish()
         self.s.sleep_until = time.time() - 1
         await self.s.check_timer()
-        self.assertFalse(self.requests)
+        self.assertEqual(self.go.opened, [LOAN])
         await self.start()
         await self.s.play(dict(action="seek", timelineId=self.s.timeline_id, position=7200, output=NEST))
         await self.s.check_timer()
         self.assertTrue(self.s.completed)
-        self.assertFalse(self.requests or self.link.calls)
+        self.assertNotIn(OTHER_LOAN, self.go.opened)
+        self.assertFalse(self.link.calls)
 
     async def test_explicit_end_even_when_the_last_tick_was_missed(self):
         await self.edit()
@@ -417,7 +387,7 @@ class QueueFlow(StartupFixture):
         await self.edit()
         await self.page.evaluate("toggle.click()")
         await self.s.check_timer()
-        self.assertFalse(self.requests or self.link.calls)
+        self.assertEqual((self.go.opened, self.link.calls), ([LOAN], []))
         self.assertFalse(self.s.completed)
         self.assertTrue(self.s.queue.items)
 
@@ -427,7 +397,7 @@ class QueueFlow(StartupFixture):
         await self.finish()
         self.g.offline()
         await self.s.check_timer()
-        state = json.loads((await self.remote.status(None)).body)
+        state = await self.status()
         self.assertTrue(state["queueError"])
         self.assertTrue(state["finished"])
         self.assertEqual(self.s.sleep_until, self.deadline)
@@ -435,7 +405,7 @@ class QueueFlow(StartupFixture):
         self.assertEqual((await self.s.play(retry)).status, 409)
         await self.edit("remove")
         self.assertEqual((await self.s.play(dict(retry, fromTimeline="stale"))).status, 409)
-        self.assertFalse(self.requests or self.link.calls)
+        self.assertEqual((self.go.opened, self.link.calls), ([LOAN], []))
         self.assertEqual((await self.s.play(retry)).status, 200)
         self.assertEqual(self.s.current["id"], THIRD["id"])
         self.assertFalse(self.s.queue.failed or self.s.queue.items)
@@ -461,34 +431,20 @@ class QueueFlow(StartupFixture):
         reply = await self.prepare(OTHER, fromTimeline=chosen)
         self.assertIn("ticket", reply)
         self.assertFalse(self.s.rescue.key or self.g.session)
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         result = await self.s.play(dict(action="loan", id=OTHER["id"], sample=False, output=NEST,
                                         fromTimeline=chosen, ticket=reply["ticket"]))
         self.assertEqual(result.status, 200)
         self.assertEqual(self.s.current["id"], OTHER["id"])
-        self.assertEqual(await self.remote.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertEqual(self.saved(), 610)
         self.assertFalse(self.link.calls)
 
-    async def test_abandoned_open_at_its_end_with_no_saved_place_is_a_finished_book(self):
-        reply = await self.prepare(OTHER)
-        mount, later = loans.open_loan, []
-
-        async def mounted(page, *args, **kwargs):
-            await mount(page, *args, **kwargs)
-            # GO! restores its own place: the end of a loan the shelf holds no place for.
-            await page.evaluate("slider.setAttribute('aria-valuenow', 7200)")
-            serial = self.s.serial
-            later.append(asyncio.create_task(self.s.play(dict(action="stop"))))
-            await until(lambda: self.s.serial != serial)
-
-        with patch("loans.open_loan", side_effect=mounted):
-            result = await self.redeem(reply, OTHER)
-        self.assertEqual(json.loads(result.body), {"error": "changed"})
-        state = json.loads((await later[0]).body)
-        self.assertEqual((state["book"]["id"], state["playing"], state["finished"]), (OTHER["id"], False, True))
+    async def test_play_now_starts_a_loan_over_that_go_left_at_its_end(self):
+        self.go.recordings[OTHER_LOAN].update(start=7200)
         self.assertEqual((await self.redeem(await self.prepare(OTHER), OTHER)).status, 200)
-        self.assertEqual(await self.remote.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
+        self.assertFalse((await self.status())["finished"])
 
     async def test_stop_supersedes_play_now_waiting_on_the_browser(self):
         await self.edit()
@@ -502,21 +458,19 @@ class QueueFlow(StartupFixture):
         result, stopped = await asyncio.gather(play, stop)
         self.assertEqual(result.status, 409)
         self.assertEqual(stopped.status, 200)
-        self.assertFalse(self.requests or self.link.calls)
+        self.assertEqual((self.go.opened, self.link.calls), ([LOAN], []))
         self.assertFalse(await self.playing())
 
     async def test_speaker_pause_during_play_now_keeps_only_the_following_loan(self):
         await self.edit()
         await self.edit(book=THIRD)
-        mount = loans.open_loan
-
-        async def pause_on_mount(*args, **kwargs):
-            await mount(*args, **kwargs)
-            await self.event("playing", "paused")
-
-        with patch("loans.open_loan", side_effect=pause_on_mount):
-            result = await self.s.play(dict(action="loan", id=OTHER["id"], output=NEST,
-                                            fromTimeline=self.s.timeline_id))
+        self.hold()
+        starting = asyncio.create_task(self.s.play(dict(action="loan", id=OTHER["id"], output=NEST,
+                                                        fromTimeline=self.s.timeline_id)))
+        await self.asked(2)
+        await self.event("playing", "paused")
+        self.release()
+        result = await starting
         self.assertEqual(result.status, 200)
         self.assertFalse(await self.playing())
         self.assertEqual(self.s.current["id"], OTHER["id"])
@@ -541,12 +495,12 @@ class QueueFlow(StartupFixture):
         await self.edit()
         await self.edit(book=THIRD)
         version = self.s.queue.version
-        with patch("loans.get_loans", side_effect=loans.LoanError()):
-            with self.assertRaises(loans.LoanError):
+        with patch.object(self.s.go, "loans", side_effect=ShelfError()):
+            with self.assertRaises(ShelfError):
                 await self.s.library(force=True)
         self.assertEqual(self.s.queue.version, version)
-        updated = {**self.s.cache, OTHER["id"]: dict(OTHER, edition="another")}
-        with patch("loans.get_loans", return_value=updated):
+        updated = {**self.s.cache, OTHER["id"]: dict(self.s.cache[OTHER["id"]], edition="another")}
+        with patch.object(self.s.go, "loans", return_value=updated):
             await self.s.library(force=True)
         self.assertEqual(len(self.s.queue.items), 1)
         self.assertEqual(self.s.queue.items[0]["id"], THIRD["id"])
@@ -558,18 +512,17 @@ class QueueFlow(StartupFixture):
         await self.edit()
         await self.edit(book=THIRD)
         await self.finish()
-        self.ready.clear()
+        self.hold()
         ticking = asyncio.create_task(self.s.check_timer())
-        await until(lambda: self.requests)
-        updated = {key: book for key, book in self.s.cache.items() if key != OTHER["id"]}
-        with patch("loans.get_loans", return_value=updated):
-            await self.s.library(force=True)
+        await self.asked(2)
+        del self.go.loans[1]
+        await self.s.library(force=True)
         await asyncio.wait_for(ticking, 2)
-        self.ready.set()
-        self.assertEqual(self.remote.context.pages, [self.page])
+        self.release()
+        self.assertTrue(self.s.resting)
         self.assertEqual([x["id"] for x in self.s.queue.items], [THIRD["id"]])
         self.assertTrue(self.s.queue.failed)
-        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.go.opened, [LOAN, OTHER_LOAN])
         self.assertFalse(await self.playing())
 
     async def test_stop_on_speaker_ends_queue_even_if_away_report_arrives_first(self):
@@ -592,12 +545,12 @@ class QueueFlow(StartupFixture):
     async def test_new_selection_during_handoff_inherits_bedtime(self):
         await self.edit()
         await self.finish()
-        self.ready.clear()
+        self.hold(OTHER_LOAN)
         ticking = asyncio.create_task(self.s.check_timer())
-        await until(lambda: self.requests)
+        await self.asked(2)
         response = await asyncio.wait_for(self.start(THIRD), 3)
         await ticking
-        self.ready.set()
+        self.release(OTHER_LOAN)
         self.assertEqual(response.status, 200)
         self.assertEqual(self.s.current["id"], THIRD["id"])
         self.assertEqual(self.s.sleep_until, self.deadline)
@@ -616,33 +569,33 @@ class QueueFlow(StartupFixture):
         self.assertEqual(len(self.s.queue.items), 2)
         self.assertTrue(self.s.completed)
         self.assertIsNone(self.s.rescue.key)
-        self.assertFalse(self.requests or self.link.calls)
+        self.assertEqual((self.go.opened, self.link.calls), ([LOAN], []))
 
-    async def test_stop_while_opening_abandons_hidden_page(self):
+    async def test_stop_while_opening_abandons_the_next_book(self):
         await self.edit()
         await self.finish()
-        self.ready.clear()
+        self.hold()
         ticking = asyncio.create_task(self.s.check_timer())
-        await until(lambda: self.requests)
+        await self.asked(2)
         await self.edit("remove", status=409)
         stop = asyncio.create_task(self.s.play(dict(action="stop")))
         await asyncio.wait_for(asyncio.gather(ticking, stop), 2)
-        self.ready.set()
-        self.assertIs(self.remote.page, self.page)
-        self.assertEqual(len(self.remote.context.pages), 1)
+        self.release()
+        self.assertTrue(self.s.resting)
+        self.assertEqual(self.s.current["id"], BOOK["id"])
         self.assertFalse(await self.playing())
         self.assertFalse(self.s.queue.items or self.link.calls)
 
     async def test_pause_on_speaker_while_opening_cancels(self):
         await self.edit()
         await self.finish()
-        self.ready.clear()
+        self.hold()
         ticking = asyncio.create_task(self.s.check_timer())
-        await until(lambda: self.requests)
+        await self.asked(2)
         await self.event("playing", "paused")
         await asyncio.wait_for(ticking, 2)
-        self.ready.set()
-        self.assertIs(self.remote.page, self.page)
+        self.release()
+        self.assertTrue(self.s.resting)
         self.assertFalse(await self.playing())
         self.assertFalse(self.link.calls)
         self.assertFalse(self.s.queue.failed)
@@ -650,39 +603,39 @@ class QueueFlow(StartupFixture):
     async def cancelled_after_mount(self, cancel):
         await self.edit()
         await self.finish()
-        mounted = asyncio.Event()
-        mount = loans.open_loan
+        mounted, mount = asyncio.Event(), Tab.open
 
-        async def stalled(*args, **kwargs):
-            await mount(*args, **kwargs)
-            await args[0].evaluate("toggle.click()")
+        async def stalled(tab, *args):
+            await mount(tab, *args)
+            await tab.page.evaluate("toggle.click()")
             mounted.set()
             await asyncio.Event().wait()
 
-        with patch("loans.open_loan", side_effect=stalled):
+        with patch("browser.Tab.open", stalled):
             ticking = asyncio.create_task(self.s.check_timer())
             await asyncio.wait_for(mounted.wait(), 3)
             cancel()
-            await asyncio.wait_for(ticking, 1)
-        self.assertEqual(self.remote.context.pages, [self.page])
+            await asyncio.wait_for(ticking, 2)
+        self.assertTrue(self.s.resting)
+        self.assertEqual(await self.page.locator("wdb-player-bar").count(), 0)
         self.assertFalse(self.link.calls or self.s.rescue.key)
         self.assertFalse(await self.playing())
 
-    async def test_external_command_aborts_stalled_player_after_listen(self):
+    async def test_external_command_aborts_a_player_that_stalls(self):
         await self.cancelled_after_mount(lambda: self.g.command("media_stop", {NEST}, False, time.time()))
 
-    async def test_cast_error_aborts_stalled_player_after_listen(self):
+    async def test_cast_error_aborts_a_player_that_stalls(self):
         await self.cancelled_after_mount(self.link.error)
 
     async def test_bedtime_while_loading_ends_the_wait(self):
         await self.edit()
         await self.finish()
-        self.ready.clear()
+        self.hold()
         self.s.sleep_until = time.time() + 1
         await asyncio.wait_for(self.s.check_timer(), 3)
-        self.ready.set()
-        self.assertTrue(self.requests)
-        self.assertIs(self.remote.page, self.page)
+        self.release()
+        self.assertEqual(self.go.opened, [LOAN, OTHER_LOAN])
+        self.assertTrue(self.s.resting)
         self.assertIsNone(self.s.sleep_until)
         self.assertFalse(self.s.queue.failed)
         self.assertFalse(await self.playing())
@@ -698,10 +651,9 @@ class QueueFlow(StartupFixture):
             self.g.report(NEST, "playing", self.link.url, (1, 99))
         with patch("shelf.play_if_current", side_effect=change):
             await self.s.check_timer()
-        self.assertEqual(len(self.remote.context.pages), 1)
-        self.assertIs(self.remote.page, self.page)
+        self.assertTrue(self.s.resting and self.s.queue.failed)
+        self.assertEqual(await self.page.locator("wdb-player-bar").count(), 0)
         self.assertFalse(await self.playing())
-        self.assertTrue(self.s.queue.failed)
         self.assertFalse(self.link.calls)
 
 

@@ -1,0 +1,209 @@
+"""How GO!'s page opens books, in a real tab against the offline GO!."""
+import time
+import unittest
+from unittest.mock import patch
+
+from playwright.async_api import Error as BrowserError
+
+from player import BOOK, EDITION, LOAN, OTHER, OTHER_LOAN, PlayerFixture
+from browser import FRESH, SLOW, WAITING, Tab
+from catalogue import work_url
+from errors import ShelfError
+import timeline
+
+
+class TabFixture(PlayerFixture):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.tab = await self.remote.wake().ready()
+
+    async def open(self, book=BOOK, *, sample=False, fine=True):
+        async with self.tab.lock:
+            await self.tab.open((self.s.suggestions if sample else self.s.cache)[book["id"]], sample)
+            self.tab.clean = fine
+
+    async def load(self):
+        async with self.tab.lock:
+            await self.tab.load()
+
+    async def fails(self, code, book=BOOK, **options):
+        with self.assertRaises(ShelfError) as failed:
+            await self.open(book, **options)
+        self.assertEqual(failed.exception.code, code)
+        self.assertFalse(self.tab.clean)
+
+    @property
+    def loads(self):
+        """How often Firefox has loaded the waiting page, and the page of a book."""
+        return self.go.count("/read?"), self.go.count("&edition=")
+
+    async def place(self):
+        return (await timeline.read(self.page))["position"]
+
+
+class Opening(TabFixture):
+    async def test_loans_open_in_the_waiting_page_without_loading_it_again(self):
+        self.assertTrue(self.tab.empty)
+        await self.open()
+        self.assertEqual((self.page.url, self.go.opened, await self.played()), (WAITING, [LOAN], []))
+        self.assertFalse(self.tab.empty)
+        self.go.recordings[OTHER_LOAN]["start"] = 42
+        await self.open(OTHER)
+        self.assertEqual((self.go.opened, self.loads, await self.place()), ([LOAN, OTHER_LOAN], (1, 0), 42))
+        self.assertEqual(await self.page.locator("wdb-player-bar").count(), 1)
+
+    async def test_a_page_that_cannot_open_the_loan_loads_first(self):
+        # GO! keeps the player of the loan that it already has.
+        await self.open()
+        await self.open()
+        self.assertEqual((self.go.opened, self.loads), ([LOAN, LOAN], (2, 0)))
+        # Something went wrong with the last book.
+        await self.open(OTHER, fine=False)
+        await self.open()
+        self.assertEqual(self.loads, (3, 0))
+        # The login on an old page may have ended.
+        self.tab.loaded -= FRESH + 1
+        await self.open(OTHER)
+        self.assertEqual(self.loads, (4, 0))
+        # GO! has left the page.
+        await self.page.goto(work_url(BOOK["id"]))
+        await self.open()
+        self.assertEqual((self.loads, self.page.url), ((5, 0), WAITING))
+
+    async def test_a_player_that_needs_a_moment_is_only_ready_once_it_can_play(self):
+        self.go.recordings[LOAN].update(wait=600, start=77)
+        began = time.monotonic()
+        await self.open()
+        self.assertGreater(time.monotonic() - began, .55)
+        self.assertEqual(await self.place(), 77)
+
+    async def test_a_refusal_ends_the_attempt_without_trying_another_way(self):
+        for quiet in (False, True):
+            with self.subTest(quiet=quiet):
+                self.go.answers["checkoutId="] = 403
+                self.go.asked.clear()
+                if quiet:  # GO! says nothing about it.
+                    await self.load()
+                    await self.page.evaluate("ask = () => {}")
+                    self.go.asked.clear()
+                with patch("browser.QUICK_MS", 300):
+                    await self.fails("refused")
+                self.assertEqual((self.go.opened, self.loads[1], Tab.slow), ([LOAN], 0, 0))
+        # The next explicit choice asks GO! again.
+        self.go.answers.clear()
+        await self.open()
+        self.assertEqual(self.go.opened, [LOAN, LOAN])
+
+    async def test_a_question_from_go_ends_the_attempt(self):
+        self.go.answers["checkoutId="] = 409
+        await self.fails("session")
+        self.assertEqual((self.go.opened, self.loads[1], Tab.slow), ([LOAN], 0, 0))
+
+    async def test_a_guest_has_no_player(self):
+        await self.s.logout()
+        self.s.account.clear()
+        await self.load()
+        self.assertTrue(self.tab.empty)
+        with patch("browser.QUICK_MS", 300):
+            await self.fails("login")
+        self.assertEqual(self.go.opened, [])
+
+    async def test_a_book_opens_with_the_login_of_now(self):
+        async def names():
+            return {c["name"]: c["value"] for c in await self.tab.context.cookies()}
+        before = await names()
+        self.assertTrue(before["go-session.0"].startswith("known-"))
+        self.assertTrue(all(c["httpOnly"] and c["secure"] for c in await self.tab.context.cookies()))
+        await self.s.go.renew(self.s.go.renewals)
+        self.assertFalse(self.tab.empty)
+        await self.open()
+        after = await names()
+        self.assertEqual((self.go.opened, self.loads), ([LOAN], (2, 0)))
+        self.assertTrue(after["go-session.0"].startswith("known-"))
+        self.assertNotEqual(before["go-session.0"], after["go-session.0"])
+        await self.s.logout()
+        self.s.account.clear()
+        await self.load()
+        self.assertEqual(await names(), {})
+
+
+class Button(TabFixture):
+    """GO! no longer opens a loan from its address. Its own button still does."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.go.follows = False
+        await self.load()
+        self.go.asked.clear()
+        self.enterContext(patch("browser.QUICK_MS", 300))
+
+    async def test_the_button_opens_the_loan_and_the_next_ones_for_an_hour(self):
+        await self.open()
+        self.assertEqual((self.go.opened, self.loads, await self.page.evaluate("clicks")), ([LOAN], (0, 1), 1))
+        self.assertEqual(self.page.url, work_url(BOOK["id"]) + "&edition=" + EDITION.replace(":", "%3A"))
+        self.assertAlmostEqual(Tab.slow, time.monotonic() + SLOW, delta=5)
+        with patch("browser._OPEN", "() => { throw Error('not now'); }"):
+            await self.open(OTHER)
+        self.assertEqual((self.go.opened, self.loads), ([LOAN, OTHER_LOAN], (0, 2)))
+        # After an hour GO! gets another chance.
+        self.go.follows = True
+        Tab.slow = 0
+        await self.open()
+        self.assertEqual((self.page.url, self.loads), (WAITING, (1, 2)))
+
+    async def test_a_button_that_comes_late_is_pressed_once(self):
+        self.go.hydration = 700
+        await self.open()
+        self.assertEqual((self.go.opened, await self.page.evaluate("clicks")), ([LOAN], 1))
+
+    async def test_a_loan_without_a_button_or_a_login_is_unavailable(self):
+        with patch("browser.HYDRATION_MS", 300):
+            self.go.loans.clear()
+            await self.fails("unavailable")
+            self.s.account.clear()
+            await self.fails("login")
+        self.assertEqual(self.go.opened, [])
+
+    async def test_a_refusal_or_question_ends_the_attempt(self):
+        for status, code in ((403, "refused"), (409, "session")):
+            with self.subTest(code=code):
+                self.go.asked.clear()
+                self.go.answers["checkoutId="] = status
+                await self.fails(code)
+                self.assertEqual((self.go.opened, self.loads[1]), ([LOAN], 1))
+
+    async def test_a_refusal_that_go_keeps_to_itself(self):
+        self.go.answers["checkoutId="] = 403
+        self.go.silent = True
+        with patch("browser.PLAYER_MS", 300):
+            await self.fails("refused")
+        self.assertEqual((self.go.opened, self.loads[1]), ([LOAN], 1))
+
+    async def test_a_dialog_in_the_way_is_never_answered(self):
+        self.go.greeting = "Godkend vilkår"
+        await self.fails("session")
+        self.assertEqual((self.go.opened, await self.page.evaluate("clicks")), ([], 0))
+
+
+class Samples(TabFixture):
+    async def test_a_sample_opens_from_the_page_of_its_book(self):
+        self.lend_sample(seconds=400)
+        self.go.hydration = 700
+        await self.open(sample=True)
+        self.assertEqual((self.go.opened, await self.page.evaluate("clicks"), await self.played()), ([], 1, []))
+        self.assertEqual((await timeline.read(self.page))["duration"], 400)
+        # The next loan needs the waiting page again.
+        self.go.asked.clear()
+        await self.open()
+        self.assertEqual((self.go.opened, self.loads), ([LOAN], (1, 0)))
+
+    async def test_a_book_without_a_sample_fails(self):
+        self.s.suggestions[OTHER["id"]] = OTHER
+        self.tab.context.set_default_timeout(300)
+        with self.assertRaises(BrowserError):
+            await self.open(OTHER, sample=True)
+        self.assertFalse(self.tab.clean)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,11 +1,15 @@
 """A mobile Companion-shaped parent and the actual shelf. All requests stay in Playwright."""
 import json
 from pathlib import Path
+import sys
 from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
 
-APP = Path(__file__).parents[1] / "biblo_player"
+APP = Path(__file__).resolve().parents[1] / "biblo_player"
+sys.path.insert(0, str(APP))
+from main import ASSETS, rendered
+
 OPTIONS = json.loads(Path(__file__).with_name("options.json").read_text())
 PROFILE = dict(speakers=dict(origin=OPTIONS["ma_origin"], outputs=OPTIONS["speakers"]),
                profile=1, profiles=[dict(id=1, name="Alma")])
@@ -35,7 +39,23 @@ window.hass = document.querySelector("home-assistant").hass = {
 </body>"""
 
 
-def start(browser, width, states, source, theme="light", *, playback=None, on_play=None):
+def serve_page(route, **known):
+    """The page exactly as the app builds it, with what the app knows already."""
+    route.fulfill(content_type="text/html; charset=utf-8", body=rendered(known))
+
+
+def serve_asset(route):
+    """One of the page's own files, in the version that the page asked for. False for any other address."""
+    url = urlsplit(route.request.url)
+    name = url.path.removeprefix("/remote/")
+    if name not in ASSETS or url.query != "v=" + ASSETS[name]:
+        return False
+    route.fulfill(path=APP / name)
+    return True
+
+
+def start(browser, width, states, source, theme="light", *, playback=None, on_play=None, warm=True):
+    """warm: the app was already running, and the page brings the shelf along."""
     if playback is not None:
         playback.update(PROFILE)
     page = browser.new_page(viewport={"width": width, "height": 700}, is_mobile=True, has_touch=True,
@@ -52,8 +72,14 @@ def start(browser, width, states, source, theme="light", *, playback=None, on_pl
             return route.fulfill(body=PARENT, content_type="text/html")
         if path == "/remote/rooms":
             return route.fulfill(json={"rooms":[dict(PROFILE, source=source, output=None, loading=False)]})
+        shelf = dict(PROFILE, books=[BOOK], points={}, source=source)
+        status = playback or dict(PROFILE, loaded=True, playing=True, source=source,
+                                  position=100, duration=3600, book=BOOK)
+        if path == "/remote/1/":
+            accounts = [dict(id=1, name="Alma", signedIn=True, account="Liv Test")]
+            return serve_page(route, accounts=accounts, **(dict(shelf=shelf, status=status) if warm else {}))
         if path == "/remote/1/books":
-            return route.fulfill(json=dict(PROFILE, books=[BOOK], points={}, source=source))
+            return route.fulfill(json=shelf)
         if path == "/remote/1/speaker":
             keys = ("player", "cast", "ma_id", "cast_uuid")
             return route.fulfill(json={"matched": any(route.request.post_data_json == {k: s[k] for k in keys}
@@ -61,14 +87,8 @@ def start(browser, width, states, source, theme="light", *, playback=None, on_pl
         if path == "/remote/1/play" and on_play:
             return route.fulfill(json=on_play(route.request.post_data_json))
         if path == "/remote/1/status":
-            if playback:
-                return route.fulfill(json=playback)
-            return route.fulfill(json=dict(PROFILE, loaded=True, playing=True, source=source,
-                                           position=100, duration=3600, book=BOOK))
-        if path in ["/remote/1/", "/remote/1/shelf.css", "/remote/1/speakers.js",
-                    "/remote/1/volume.js", "/remote/1/rooms.js", "/remote/1/queue.js", "/remote/1/shelf.js"]:
-            return route.fulfill(path=APP / (path[10:] or "index.html"))
-        return route.abort()
+            return route.fulfill(json=status)
+        return serve_asset(route) or route.abort()
 
     page.route("**/*", local)
     page.goto(ORIGIN + PANEL)
@@ -109,11 +129,11 @@ def idle_speakers():
     }
 
 
-def before_play(browser, width, theme):
+def before_play(browser, width, theme, warm):
     playback = dict(loaded=False, source=SOURCE)
     requests = []
     page, frame, errors = start(browser, width, idle_speakers(), SOURCE, theme, playback=playback,
-                                on_play=lambda body: requests.append(body))
+                                on_play=lambda body: requests.append(body), warm=warm)
     slider = frame.locator("#level")
     level = frame.locator("#volume output")
     assert frame.locator("footer").is_hidden()
@@ -375,7 +395,7 @@ if __name__ == "__main__":
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         for size, theme in [(320, "light"), (412, "dark")]:
-            before_play(browser, size, theme)
+            before_play(browser, size, theme, warm=size == 412)
             opening(browser, size, theme)
             smoke(browser, size, theme)
         opening(browser, 980, "dark")

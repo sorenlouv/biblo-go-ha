@@ -5,7 +5,8 @@ import unittest
 from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright, expect
-from volume_ui import APP, AUDIO, BOOK, MA, MINI, OPTIONS, ORIGIN, PANEL, PARENT, ROOM, SOURCE, speakers
+from volume_ui import (AUDIO, BOOK, MA, MINI, OPTIONS, ORIGIN, PANEL, PARENT, ROOM, SOURCE, serve_asset, serve_page,
+                       speakers)
 
 SECOND = "vban_receiver--Second://audio_source/main"
 
@@ -23,6 +24,7 @@ class ProfilesUI(unittest.TestCase):
 
     def setUp(self):
         self.errors, self.actions, self.rooms = [], [], []
+        self.warm = True  # The app was running, and the page brings the shelf along.
         self.handoff = "move"
         a, b = speakers(), speakers(ROOM)
         b[MA]["attributes"].update(source="Biblo GO! 2", media_content_id=SECOND)
@@ -87,9 +89,11 @@ class ProfilesUI(unittest.TestCase):
         path = url.path.removeprefix("/remote/")
         if path == "rooms":
             return route.fulfill(json={"rooms":self.rooms})
+        accounts = [dict(p, signedIn=p["id"] in self.names, account=self.names.get(p["id"])) for p in self.profiles]
         if path == "accounts":
-            return route.fulfill(json={"accounts":[dict(p, signedIn=p["id"] in self.names, account=self.names.get(p["id"]))
-                                                   for p in self.profiles]})
+            return route.fulfill(json={"accounts":accounts})
+        if serve_asset(route):
+            return
         if "/" not in path:
             # Playwright cannot answer with the redirect that the app uses here.
             return route.fulfill(content_type="text/html", body="<script>location.replace('1/')</script>")
@@ -97,13 +101,15 @@ class ProfilesUI(unittest.TestCase):
         second = number == "2"
         room = self.rooms[second] if number in "12" else dict(
             self.rooms[1], profile=int(number), book=None, output=None, timelineId=None, sleepUntil=None)
-        if path in ("", "shelf.css", "speakers.js", "rooms.js", "volume.js", "queue.js", "shelf.js"):
-            return route.fulfill(path=APP / (path or "index.html"))
+        shelf = dict(room, books=[self.loans[second]], points={})
+        status = dict(room, loaded=bool(room["book"]), playing=bool(room["book"]) and not room["held"],
+                      position=95, duration=3600, listenPosition=90, queue=[])
+        if path == "":
+            return serve_page(route, accounts=accounts, **(dict(shelf=shelf, status=status) if self.warm else {}))
         if path == "books":
-            return route.fulfill(json=dict(room, books=[self.loans[second]], points={}))
+            return route.fulfill(json=shelf)
         if path == "status":
-            return route.fulfill(json=dict(room, loaded=bool(room["book"]), playing=bool(room["book"]) and not room["held"],
-                                           position=95, duration=3600, listenPosition=90, queue=[]))
+            return route.fulfill(json=status)
         if path == "speaker":
             return route.fulfill(json={"matched":any(route.request.post_data_json ==
                 {k:pair[k] for k in ("player", "cast", "ma_id", "cast_uuid")} for pair in OPTIONS["speakers"])})
@@ -566,7 +572,7 @@ class ProfilesUI(unittest.TestCase):
     def test_an_opened_profile_waits_for_its_loans(self):
         room = self.rooms[1]
         room.update(book=None, output=None, timelineId=None, sleepUntil=None)
-        delayed = []
+        delayed, self.warm = [], False
         self.page.route("**/2/books", delayed.append)
         with self.page.expect_request("**/2/books"):
             self.profile("Max")
@@ -576,6 +582,7 @@ class ProfilesUI(unittest.TestCase):
         self.assertFalse(self.actions)
 
     def test_the_others_are_within_reach_when_a_profile_cannot_start(self):
+        self.warm = False
         self.page.route("**/1/status", lambda route: route.fulfill(status=503, json={"ok":False}))
         self.page.route("**/1/books", lambda route: route.fulfill(status=503, json={"ok":False}))
         self.page.reload()

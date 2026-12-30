@@ -3,7 +3,8 @@ import time
 from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
-from volume_ui import APP, AUDIO, BOOK, MA, ORIGIN, PARENT, PANEL, PROFILE, SOURCE, speakers, start
+from volume_ui import (AUDIO, BOOK, MA, ORIGIN, PARENT, PANEL, PROFILE, SOURCE, serve_asset, serve_page, speakers,
+                       start)
 
 LIV = dict(id=1, name="Alma", signedIn=True, account="Liv Søndergaard")
 GUEST = dict(LIV, signedIn=False, account=None)
@@ -55,11 +56,12 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
                 return route.fulfill(json=dict(state="signed-out", stopped=True))
             assert data == dict(action="cancel", ticket="fixture")
             return route.fulfill(json=dict(state="cancelled"))
-        if path in ["/remote/1/", "/remote/1/shelf.css", "/remote/1/shelf.js", "/remote/1/speakers.js",
-                    "/remote/1/volume.js", "/remote/1/rooms.js", "/remote/1/queue.js"]:
-            return route.fulfill(path=APP / (path[10:] or "index.html"), headers={"Referrer-Policy":"no-referrer"})
-        errors.append(path)
-        route.abort()
+        if path == "/remote/1/":
+            return serve_page(route, accounts=[LIV if signed else GUEST],
+                              status=dict(shelf, loaded=False, playing=False))
+        if not serve_asset(route):
+            errors.append(path)
+            route.abort()
     page.route("**/*",handler)
     page.goto(origin+PANEL)
     frame=page.frame(name="shelf")
@@ -123,7 +125,7 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
 
 def login_form_retries(browser, capture=None):
     state = dict(loaded=False, playing=False, source=SOURCE)
-    page, _, errors = start(browser, 320, {}, SOURCE, playback=state)
+    page, _, errors = start(browser, 320, {}, SOURCE, playback=state, warm=False)
     responses = iter(["library", "login"])
     page.route("**/remote/1/books*",
                lambda route: route.fulfill(status=409, json={"error":next(responses)}))
@@ -226,10 +228,17 @@ def names(browser, capture=None):
     dialog, rows = frame.locator("#accounts"), frame.locator("#logins .room")
     pending = []
     page.route("**/remote/accounts", pending.append)
-    def open_list():
-        with page.expect_request("**/remote/accounts"):
-            frame.get_by_role("button", name="Profiler").tap()
+
+    def asked():
+        # The browser reports a request before it asks for the answer.
+        while not pending:
+            page.wait_for_timeout(5)
         return pending.pop()
+
+    def open_list():
+        frame.get_by_role("button", name="Profiler").tap()
+        return asked()
+
     old = open_list()
     dialog.get_by_role("button", name="Luk").tap()
     current = open_list()
@@ -246,12 +255,11 @@ def names(browser, capture=None):
         dialog.screenshot(path=capture)
     # Another phone signs this profile in as somebody else, then the connection drops.
     for change, reply in (dict(signIn=2), dict(json={"accounts":[dict(LIV, account="Bo Test")]})), (dict(signIn=3), None):
-        with page.expect_request("**/remote/accounts"):
-            frame.evaluate("update", dict(state, **change))
+        frame.evaluate("update", dict(state, **change))
         if reply:
-            pending.pop().fulfill(**reply)
+            asked().fulfill(**reply)
         else:
-            pending.pop().abort()
+            asked().abort()
         expect(rows).to_have_text(["AlmaBo TestLog ud"])
     expect(dialog.locator("#accounts-status")).to_have_text("Ingen forbindelse til Biblo GO! Prøv igen.")
     assert not errors and not page.evaluate("calls.length")
@@ -283,7 +291,7 @@ def refused_logout(browser):
 
 def other_phone(browser):
     state = dict(loaded=False, playing=False, source=SOURCE, signIn=1)
-    page, frame, errors = start(browser, 320, speakers(), SOURCE, "light", playback=state)
+    page, frame, errors = start(browser, 320, speakers(), SOURCE, "light", playback=state, warm=False)
     frame.wait_for_function("!fetching && books.length === 1")
     signed = True
     page.route("**/remote/accounts", lambda route: route.fulfill(json={"accounts":[LIV if signed else GUEST]}))

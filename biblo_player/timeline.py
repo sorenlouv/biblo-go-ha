@@ -10,12 +10,26 @@ import sys
 _SLIDER = 'input[type="range"][aria-label="Tidsskyder"]:visible'
 
 
+class Rest:
+    """A paused story after GO!'s player has closed or taken another book. It only knows its place."""
+    url = "rest"
+
+    def __init__(self, position, duration):
+        self.position, self.duration = position, duration
+
+    @staticmethod
+    def is_closed():
+        return False
+
+
 def same_duration(a, b):
     # Allow small manifest corrections while protecting against a different recording.
     return abs(a - b) <= min(5, max(1, b * .001))
 
 
 async def read(page):
+    if isinstance(page, Rest):
+        return {"position": page.position, "duration": page.duration}
     # The browser rounds .value to 1/1000 of the duration on this slider.
     # aria-valuenow reports the actual playback time, even on a long book.
     # A loan can already have a duration before GO! loads its own position.
@@ -80,6 +94,11 @@ async def seek(page, saved, rewind=5):
             or duration == 0 or position > duration):
         return False
     target = max(0, position - rewind)
+    if isinstance(page, Rest):
+        if not same_duration(page.duration, duration):
+            return False
+        page.position = target
+        return True
     try:
         # A freshly mounted player can show its transport before the time bar.
         async with asyncio.timeout(12):

@@ -8,8 +8,7 @@ from unittest.mock import patch
 
 from playwright.sync_api import sync_playwright
 
-from playback import BOOK, MINI, NEST, OTHER, PlayerFixture
-from startup import LISTEN
+from player import BOOK, FakeLink, Guard, LOAN, MINI, NATIVE, NEST, OTHER, OTHER_LOAN, PlayerFixture, pair, source, until
 from rescue import Rescue
 import volume_ui
 
@@ -20,7 +19,6 @@ class StagedBook(PlayerFixture):
         await self.start()
         await self.move(610)
         await self.s.play(dict(action="stop"))
-        self.remote.tabs = [self.page]
         self.sent = []
         self.match = True
         self.r = self.s.rescue = Rescue(self.s, self.send)
@@ -70,29 +68,22 @@ class StagedBook(PlayerFixture):
         self.assertEqual(self.sent[-1], ("title", self.r.key, [BOOK["title"], deadline, None]))
         self.assertEqual((await self.redeem(reply)).status, 409)
 
-    async def test_fresh_book_can_preload_but_never_click_before_authorization(self):
-        context = self.remote.context = await self.browser.new_context()
-        async def route(req):
-            await req.fulfill(content_type="text/html; charset=utf-8", body=LISTEN)
-        await context.route("**/*", route)
+    async def test_a_new_book_can_open_but_never_plays_before_authorization(self):
         self.s.sleep_until = deadline = time.time() + 30
         reply = await self.prepare(id=OTHER["id"])
-        key, p = reply["stage"], self.s.prepared
+        key, opening = reply["stage"], self.s.prepared.opening
         request = asyncio.create_task(self.s.play(dict(action="loan", id=OTHER["id"],
                                                        output=NEST, ticket=reply["ticket"])))
-        await p.loading
-        preload = p.page
-        await preload.locator("button:visible").wait_for()
-        self.assertEqual(await preload.evaluate("clicks"), 0)
-        self.assertFalse(await self.playing())
+        await opening
+        self.assertEqual((self.go.opened, await self.played()), ([LOAN, OTHER_LOAN], []))
         stamp = time.time()
         self.r.message("staging", key, stamp)
         await self.pause(stamp)
-        self.assertEqual(await preload.evaluate("clicks"), 0)
+        self.assertEqual(await self.played(), [])
+        self.assertFalse(request.done())
         self.r.message("started", key)
         self.assertEqual((await request).status, 200)
-        self.assertEqual(await preload.evaluate("clicks"), 1)
-        self.assertEqual(await preload.evaluate("played"), [0])
+        self.assertEqual((self.go.opened, await self.played()), ([LOAN, OTHER_LOAN], [0]))
         self.assertEqual(self.saved(), 610)
         self.assertEqual(self.s.sleep_until, deadline)
 
@@ -262,7 +253,6 @@ class StagedBook(PlayerFixture):
         from datetime import datetime, timezone
         from types import SimpleNamespace
         from channel import Channel
-        from recovery_flow import FakeLink, Guard, NATIVE, pair, source, until
 
         # macOS lacks Unix seqpacket. Keep packet boundaries there too.
         left, right = socket.socketpair(type=socket.SOCK_DGRAM if sys.platform == "darwin" else socket.SOCK_SEQPACKET)
@@ -324,7 +314,7 @@ class StagedBook(PlayerFixture):
                 await self.event("playing", "away")
                 await until(lambda: link.calls and not self.r.held)
             self.assertEqual([speaker for speaker, _ in link.calls], [NEST])
-            self.assertEqual(await self.page.evaluate("played.at(-1)"), 635)
+            self.assertEqual((await self.played())[-1], 635)
             self.assertEqual(self.s.sleep_until, deadline)
             url, sid = link.url, link.sid
             await until(lambda: len(titles) == 2)

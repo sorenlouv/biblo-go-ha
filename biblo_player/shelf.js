@@ -25,6 +25,8 @@ const errors = {
   position: "Kunne ikke flytte afspilningen. Prøv igen.",
   changed: "Afspilleren har ændret sig. Prøv igen.",
   save: "Kunne ikke gemme det nye sted. Afspilningen er sat på pause.",
+  ended: "Lånet er udløbet. Lån bogen igen på GO!",
+  refused: "GO! afviser at afspille her. Lyt i GO!s egen app.",
   offline: "Ingen forbindelse til Biblo GO! Prøv igen.",
 };
 let points = {}, books = [], results = [], nextPage = null, searchMode = false, query = "";
@@ -426,6 +428,14 @@ async function editQueue(action, id, target) {
   }
 }
 
+// Keep the card of a book as long as the book looks the same. Its cover never loads twice.
+const cards = new Map();
+function cardFor(book, preview) {
+  const key = (preview ? "preview " : "loan ") + book.id, seen = JSON.stringify(book);
+  if (cards.get(key)?.seen !== seen) cards.set(key, {seen, card:makeCard(book, preview)});
+  return cards.get(key).card;
+}
+
 function makeCard(book, preview) {
   const card = $("#card").content.firstElementChild.cloneNode(true);
   const listen = card.querySelector(".listen");
@@ -494,8 +504,15 @@ function markPlaying() {
 function render() {
   const list = searchMode ? results : books;
   const mine = new Set(books.map(b => b.id));
-  const cards = list.map(book => makeCard(book, searchMode && !mine.has(book.id)));
-  $("#cards").replaceChildren(...cards);
+  const shown = list.map(book => cardFor(book, searchMode && !mine.has(book.id)));
+  // Do not pile up covers from every search for as long as the page is open.
+  if (cards.size > 200) {
+    const kept = new Set(shown);
+    for (const [key, {card}] of cards) if (!kept.has(card)) cards.delete(key);
+  }
+  const now = $("#cards").children;
+  if (shown.length !== now.length || shown.some((card, index) => card !== now[index]))
+    $("#cards").replaceChildren(...shown);
   markPlaying();
   showQueue();
   $("#refresh").hidden = searchMode || !$("#queue").hidden;
@@ -512,7 +529,7 @@ function render() {
   $("#library-action").hidden = !libraryError;
   $("#library-action").textContent = libraryError === "login" ? "Log ind" : "Prøv igen";
   $("#feedback").textContent = searchMode ?
-    (searching ? "Søger…" : query && !cards.length ? "Ingen lydbøger fundet." : "") :
+    (searching ? "Søger…" : query && !shown.length ? "Ingen lydbøger fundet." : "") :
     (fetching && !books.length ? "Henter dine lån…" : libraryError && books.length ? errors.library : "");
 }
 
@@ -928,7 +945,7 @@ async function run(action, book, options = {}, {next, handoff, agreed} = {}) {
       const result = await speakers.connect(async (paused, stage) => {
         const pausedId = paused && !lastState?.playing &&
           (same || ["loan","preview"].includes(action)) ? timeline : undefined;
-        const reply = await api("play", {action:"prepare", output, intent:action, id:book?.id,
+        const reply = await api("play", {action:"prepare", output, intent:action, id:book?.id, sample:!!book?.sample,
           pausedId, stage:stage || undefined, sleepUntil:lastState?.sleepUntil, fromTimeline:options.fromTimeline, handoff});
         if (!current()) throw new Error("cancel");
         if ((reply.native ? !same || !pausedId : !reply.ticket) || (reply.reuse && !pausedId))
@@ -998,9 +1015,15 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("pageshow", event => {
   if (event.persisted) { sync(); library(true); }
 });
-const initialStatus = sync();
-library();
+// The page brings what the server already knew, so the first view waits for nothing.
+const known = JSON.parse($("#known").textContent);
+if (known.shelf) {
+  configureShelf(known.shelf);
+  ({books, points} = known.shelf);
+  render();
+}
+if (known.status) update(known.status);
 // The other profiles are within reach while this one starts, or if it cannot.
-api("../accounts").then(({accounts}) => {
-  if (!profiles.length) showProfiles(accounts.map(({id, name}) => ({id, name})));
-}).catch(() => {});
+if (!profiles.length) showProfiles((known.accounts || []).map(({id, name}) => ({id, name})));
+const initialStatus = sync();
+if (!known.shelf || known.shelf.refresh) library(!!known.shelf);

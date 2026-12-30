@@ -23,8 +23,8 @@ jobs:
       - run: docker build --pull --tag biblo-player:test ./biblo_player
       - name: Check headless Firefox and the audio relay offline
         run: |
-          docker run --rm --network none -v "$PWD/tests/headless.py:/tmp/headless.py:ro" \
-            biblo-player:test python3 -B /tmp/headless.py
+          docker run --rm --network none -v "$PWD/tests:/tests:ro" \
+            biblo-player:test python3 -B /tests/headless.py
   volume:
     name: Optional Android volume controls
     runs-on: ubuntu-latest

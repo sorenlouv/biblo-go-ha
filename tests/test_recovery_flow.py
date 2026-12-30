@@ -3,87 +3,21 @@
 No HA, Cast, login or audio. A new MA stream arrives only via the fake below.
 """
 import asyncio
-import json
 from datetime import datetime, timezone
+import json
 import socket
 import sys
 import time
 import unittest
 from unittest.mock import Mock, patch
 
-TEST_TIMER = "timer.example"
-
-from playback import PlayerFixture, BOOK, EDITION, OTHER, MINI, NEST
+from player import (BOOK, EDITION, FakeLink, Guard, MINI, NATIVE, NEST, OTHER, PlayerFixture, SOURCE, TIMER, pair,
+                    source, until)
 from channel import Channel
-from main import Remote, listen
-from speaker_sync import Reports
-from rescue import Rescue
-from test_cast_watch import source
+from main import listen
 import recovery
-from recovery import Guard, NATIVE
-
-URI = "vban_receiver--Example://audio_source/main"
-
-
-def pair(player, url, state):
-    return {player: {"state": state, "attributes": {"source": "Biblo GO!", "media_content_id": URI,
-                                                     "group_members": []}},
-            NATIVE[player]: {"state": state, "attributes": {"app_name": "Music Assistant",
-                    "app_id": "C35B0678", "media_content_id": url, "media_title": "Biblo GO!",
-                    "is_volume_muted": False, "volume_level": .35}}}
-
-
-async def until(check, timeout=4):
-    async with asyncio.timeout(timeout):
-        while not check():
-            await asyncio.sleep(.01)
-
-
-class FakeLink:
-    def __init__(self, guard, player=MINI):
-        self.guard, self.player = guard, player
-        self.calls = []
-        self.answers = [True]
-        self.ready = True
-        self.url = source(player)
-        self.sid = (1, 1)
-        self.guard.online(self, {TEST_TIMER: {"state": "idle"}, **pair(player, self.url, "playing")})
-        self.guard.report(player, "playing", self.url, self.sid)
-
-    def state(self, name):
-        for entity, item in pair(self.player, self.url, name).items():
-            self.guard.update(entity, item, time.time())
-
-    def error(self):
-        self.guard.report(self.player, "error", self.url, self.sid)
-        self.state("idle")
-
-    async def identity(self, player, native, expected):
-        return player == self.player and native == NATIVE[player]
-
-    async def refresh(self):
-        return True
-
-    async def play(self, player):
-        self.calls.append((player, time.monotonic()))
-        self.guard.command("play_media", {player}, True, time.time())
-        answer = self.answers.pop(0)
-        if answer and self.ready:
-            self.replace()
-        return answer
-
-    def replace(self):
-        self.url = source(self.player, token=hex(len(self.calls)+10)[-1])
-        self.sid = (1, len(self.calls)+1)
-        self.guard.report(self.player, "buffering", self.url, self.sid)
-        self.state("playing")
-        self.guard.report(self.player, "playing", self.url, self.sid)
-
-    def cast_state(self, state):
-        # MA can still report playing throughout a Cast rebuffer.
-        native = NATIVE[self.player]
-        self.guard.report(self.player, state, self.url, self.sid)
-        self.guard.update(native, pair(self.player, self.url, state)[native], time.time())
+from rescue import Rescue
+from speaker_sync import Reports
 
 
 class Flow(PlayerFixture):
@@ -133,11 +67,11 @@ class Flow(PlayerFixture):
         await self.s.check_timer()
         self.assertFalse(await self.playing())
         self.assertEqual(self.saved(), 610.25)
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertFalse(self.s.sync_error)
 
     def set_external_timer(self, deadline):
-        self.g.states[TEST_TIMER] = {"state": "active", "attributes": {
+        self.g.states[TIMER] = {"state": "active", "attributes": {
             "finishes_at": datetime.fromtimestamp(deadline, timezone.utc).isoformat()}}
 
     async def hold_speaker(self):
@@ -172,7 +106,7 @@ class Flow(PlayerFixture):
             self.assertFalse(self.r.playout.confirmed)
             self.assertEqual(self.s.sleep_until, deadline)
             self.assertFalse(self.link.calls)
-        self.assertEqual(await self.page.evaluate("played"), [0, 610.25, 605.25])
+        self.assertEqual(await self.played(), [0, 610.25, 605.25])
 
     async def test_native_play_reuses_exact_session_then_recovers_cast_error(self):
         await self.setup_player(NEST)
@@ -196,14 +130,14 @@ class Flow(PlayerFixture):
             await self.event("paused", "playing", NEST)
             await until(lambda: self.g.session and self.g.session.original)
             self.assertEqual(self.g.session.original, (self.link.url, self.link.sid))
-            self.assertEqual(await self.page.evaluate("played"), [0] + [610.25]*(i+1))
+            self.assertEqual(await self.played(), [0] + [610.25]*(i+1))
             self.assertEqual(self.saved(), 610.25)
             self.assertEqual(self.s.sleep_until, deadline)
             self.assertEqual(self.link.calls, [])
         with patch.object(recovery, "BACKOFF", (.05,)), patch.object(recovery, "STABLE_PLAYBACK", .05):
             await self.failure()
             await until(lambda: self.link.calls and not self.r.held)
-            self.assertEqual(await self.page.evaluate("played.at(-1)"), 605.25)
+            self.assertEqual((await self.played())[-1], 605.25)
 
     async def test_speaker_play_can_await_confirmation_on_the_same_channel(self):
         await self.setup_player()
@@ -213,7 +147,7 @@ class Flow(PlayerFixture):
         self.link.cast_state("playing")
         self.reports.send(self.player, "paused", "playing", time.time())
         await until(lambda: self.g.session and self.g.session.original)
-        self.assertEqual(await self.page.evaluate("played"), [0, 610.25])
+        self.assertEqual(await self.played(), [0, 610.25])
         self.assertFalse(self.link.calls)
 
     async def test_newer_pause_invalidates_native_echo(self):
@@ -224,7 +158,7 @@ class Flow(PlayerFixture):
         self.link.state("playing")
         self.link.cast_state("playing")
         await self.event("paused", "playing", MINI)
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertEqual(self.saved(), 610.25)
 
     async def test_stop_during_native_player_read_prevents_click(self):
@@ -248,7 +182,7 @@ class Flow(PlayerFixture):
             await until(lambda: self.s.serial != serial)
             release.set()
             await asyncio.gather(echo, stop)
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertFalse(await self.playing())
 
     async def test_unconfirmed_play_only_reconnects_on_another_explicit_request(self):
@@ -278,7 +212,7 @@ class Flow(PlayerFixture):
         real = shelf.play_if_current
         async def late(*args):
             await real(*args)
-            self.g.timer_finished(TEST_TIMER)
+            self.g.timer_finished(TIMER)
         with patch.object(shelf, "play_if_current", late):
             await self.event("paused", "playing", MINI)
         self.assertFalse(await self.playing())
@@ -293,7 +227,7 @@ class Flow(PlayerFixture):
         self.link.state("playing")
         self.link.cast_state("playing")
         await self.event("paused", "playing", MINI)
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertFalse(self.link.calls)
 
     async def test_native_after_quick_tap_waits_for_relay_and_guard(self):
@@ -324,7 +258,7 @@ class Flow(PlayerFixture):
         play = dict(action="resume", output=MINI, ticket=ticket)
         self.assertEqual((await self.s.play(play)).status, 200)
         self.assertEqual((await self.s.play(play)).status, 409)
-        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+        self.assertEqual(await self.played(), [0, 605.25])
 
     async def test_native_rejects_stale_timeline_and_changed_position(self):
         await self.setup_player()
@@ -339,11 +273,10 @@ class Flow(PlayerFixture):
         await self.setup_player()
         self.set_external_timer(time.time() + 30)
         await self.hold_speaker()
-        self.remote.shelf, self.remote.tabs = self.s, [self.page]
-        self.assertTrue((await Remote.room(self.remote))["canResume"])
-        self.g.states[TEST_TIMER] = {"state":"idle"}
-        self.g.timer_finished(TEST_TIMER)
-        self.assertFalse((await Remote.room(self.remote))["canResume"])
+        self.assertTrue((await self.remote.room())["canResume"])
+        self.g.states[TIMER] = {"state":"idle"}
+        self.g.timer_finished(TIMER)
+        self.assertFalse((await self.remote.room())["canResume"])
         self.assertTrue(self.s.link.held)
         self.assertFalse(await self.playing())
         self.assertFalse(self.link.calls)
@@ -362,7 +295,7 @@ class Flow(PlayerFixture):
         await self.setup_player()
         original = self.s.sleep_until
         self.set_external_timer(time.time() + 30)
-        expected = recovery.timer_deadline(self.g.states[TEST_TIMER])
+        expected = recovery.timer_deadline(self.g.states[TIMER])
         with (patch.object(recovery, "BACKOFF", (.12,)),
               patch("rescue.play_if_current", wraps=rescue.play_if_current) as play):
             await self.failure()
@@ -439,7 +372,7 @@ class Flow(PlayerFixture):
         with patch.object(recovery, "BACKOFF", (.12,)), patch("rescue.play_if_current", late):
             await self.failure()
             await asyncio.wait_for(clicked.wait(), 3)
-            self.g.update(TEST_TIMER, {"state": "idle"}, time.time())
+            self.g.update(TIMER, {"state": "idle"}, time.time())
             await self.race_settled()
         self.assertEqual(self.saved(), 610.25)
         self.assertIsNone(self.s.link.player)
@@ -518,7 +451,7 @@ class Flow(PlayerFixture):
         self.assertEqual(player, MINI)
         self.assertGreaterEqual(stamp-self.failed, 1.99)
         self.assertTrue(await self.playing())
-        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+        self.assertEqual(await self.played(), [0, 605.25])
         self.assertEqual(self.saved(), 610.25)
         self.assertEqual(self.s.link.player, MINI)
         self.assertEqual(self.s.sleep_until, deadline)
@@ -557,7 +490,7 @@ class Flow(PlayerFixture):
             await until(lambda: not self.r.held and self.g.session and self.g.session.original[1] == (1, 2), 8)
         self.assertEqual(len(self.link.calls), 1)
         self.assertTrue(await self.playing())
-        self.assertEqual(await self.page.evaluate("played"), [0, 585.25])
+        self.assertEqual(await self.played(), [0, 585.25])
         self.assertEqual(self.saved(), 610.25)
         self.assertEqual(self.s.link.player, MINI)
         self.assertEqual(self.s.sleep_until, deadline)
@@ -582,7 +515,7 @@ class Flow(PlayerFixture):
         self.assertEqual(self.link.calls, [])
         self.assertFalse(await self.playing())
         self.assertEqual(self.saved(), 610.25)
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
 
     async def test_stop_during_an_outage_keeps_the_book_paused(self):
         await self.outage_vetoed(lambda: self.s.play(dict(action="stop", output=MINI)))
@@ -627,25 +560,36 @@ class Flow(PlayerFixture):
         self.assertEqual(self.saved(), 610.25)
         self.assertIsNone(self.s.link.player)
 
-    async def intervention_after_the_click(self, outage):
-        for delay in (.9, 1.5, 2.4):
-            for action in ("stop", "pause", "speaker"):
-                with self.subTest(delay=delay, action=action):
-                    await self.slow_go(outage, delay)
-                    await self.clicked()
-                    if action == "speaker":
-                        self.link.state("paused")
-                        self.link.cast_state("paused")
-                        self.reports.send(self.player, "playing", "paused", time.time())
-                    else:
-                        await self.accepted(action)
-                    await self.assert_paused_once_go_reacts()
+    async def intervention_after_the_click(self, outage, delay):
+        for action in ("stop", "pause", "speaker"):
+            with self.subTest(action=action):
+                await self.slow_go(outage, delay)
+                await self.clicked()
+                if action == "speaker":
+                    self.link.state("paused")
+                    self.link.cast_state("paused")
+                    self.reports.send(self.player, "playing", "paused", time.time())
+                else:
+                    await self.accepted(action)
+                await self.assert_paused_once_go_reacts()
 
-    async def test_stop_or_pause_after_the_outage_click_pauses_a_slow_go(self):
-        await self.intervention_after_the_click(outage=True)
+    async def test_stop_or_pause_after_the_outage_click_pauses_a_go_that_takes_900_ms(self):
+        await self.intervention_after_the_click(True, .9)
 
-    async def test_stop_or_pause_after_the_cast_error_click_pauses_a_slow_go(self):
-        await self.intervention_after_the_click(outage=False)
+    async def test_stop_or_pause_after_the_outage_click_pauses_a_go_that_takes_1500_ms(self):
+        await self.intervention_after_the_click(True, 1.5)
+
+    async def test_stop_or_pause_after_the_outage_click_pauses_a_go_that_takes_2400_ms(self):
+        await self.intervention_after_the_click(True, 2.4)
+
+    async def test_stop_or_pause_after_the_cast_error_click_pauses_a_go_that_takes_900_ms(self):
+        await self.intervention_after_the_click(False, .9)
+
+    async def test_stop_or_pause_after_the_cast_error_click_pauses_a_go_that_takes_1500_ms(self):
+        await self.intervention_after_the_click(False, 1.5)
+
+    async def test_stop_or_pause_after_the_cast_error_click_pauses_a_go_that_takes_2400_ms(self):
+        await self.intervention_after_the_click(False, 2.4)
 
     async def test_stop_while_the_click_is_on_its_way_pauses_a_slow_go(self):
         import rescue
@@ -731,14 +675,14 @@ class Flow(PlayerFixture):
             self.link.cast_state("buffering")
             await asyncio.sleep(8)
             self.assertEqual(self.saved(), 610.25)
-            self.assertEqual(await self.page.evaluate("played"), [0])
+            self.assertEqual(await self.played(), [0])
             self.assertIsNone(self.s.protect_until)
             self.g.report(NEST, "playing", self.link.url, self.link.sid)
             await asyncio.sleep(.25)
             self.link.cast_state("playing")
             await until(lambda: not self.r.held and self.g.session and self.g.session.phase == "armed")
         self.assertEqual(len(self.link.calls), 1)
-        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+        self.assertEqual(await self.played(), [0, 605.25])
         self.assertEqual(self.s.sleep_until, deadline)
 
     async def test_rebuffer_during_seek_waits_once_and_preserves_bookmark(self):
@@ -759,7 +703,7 @@ class Flow(PlayerFixture):
             await until(lambda: not self.r.held and self.g.session and self.g.session.phase == "armed")
             seek_call.assert_awaited_once()
         self.assertEqual(len(self.link.calls), 1)
-        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+        self.assertEqual(await self.played(), [0, 605.25])
         self.assertEqual(self.saved(), 610.25)
 
     async def test_pause_while_rebuffering_wins_over_later_readiness(self):
@@ -780,7 +724,7 @@ class Flow(PlayerFixture):
             await until(lambda: not self.r.held and self.g.session and self.g.session.original[1] == (1, 3))
         self.assertEqual([x[0] for x in self.link.calls], [NEST, NEST])
         self.assertGreaterEqual(self.link.calls[1][1] - self.link.calls[0][1], .2)
-        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+        self.assertEqual(await self.played(), [0, 605.25])
 
     async def test_ordinary_away_and_racing_cancellation_must_pause(self):
         await self.setup_player()
@@ -824,7 +768,7 @@ class Flow(PlayerFixture):
             await until(lambda: not self.r.held and self.g.session and self.g.session.phase == "armed")
         self.assertEqual(len(self.link.calls), 1)
         self.assertTrue(await self.playing())
-        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+        self.assertEqual(await self.played(), [0, 605.25])
         self.assertEqual(self.s.sleep_until, deadline)
 
     async def test_valid_seek_during_backoff_still_cancels_recovery(self):
@@ -836,7 +780,7 @@ class Flow(PlayerFixture):
         await self.s.check_timer()
         self.assertFalse(await self.playing())
         self.assertEqual(self.saved(), 900)
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertEqual(self.link.calls, [])
 
     async def test_intervention_during_seek(self):
@@ -855,7 +799,7 @@ class Flow(PlayerFixture):
         await self.s.checkpoint()
         self.assertEqual(self.saved(), 610.25)
         self.assertEqual((await self.start(output=MINI)).status, 200)
-        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+        self.assertEqual(await self.played(), [0, 605.25])
 
     async def seek_during_recoverys_own_seek(self, hidden, position=900, slow_reading=False, then=None, queued=False):
         import shelf
@@ -914,7 +858,7 @@ class Flow(PlayerFixture):
                 await until(lambda: self.g.session is None and not self.r.held)
                 self.assertFalse(await self.playing())
                 self.assertEqual(self.saved(), 610.25)
-                self.assertEqual(await self.page.evaluate("played"), [0])
+                self.assertEqual(await self.played(), [0])
                 return
             response = await asyncio.wait_for(tapped, 5)
             if position > 7200:
@@ -924,7 +868,7 @@ class Flow(PlayerFixture):
                 release.set()
                 await until(lambda: not self.r.held and self.g.session and self.g.session.phase == "armed")
                 self.assertTrue(await self.playing())
-                self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+                self.assertEqual(await self.played(), [0, 605.25])
                 self.assertEqual(self.saved(), 610.25)
                 return
             self.assertEqual(response.status, 200)
@@ -933,7 +877,7 @@ class Flow(PlayerFixture):
         self.assertFalse(await self.playing())
         self.assertFalse(self.s.restore_error)
         self.assertEqual(self.saved(), 900)
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertEqual(len(self.link.calls), 1)
 
     async def test_seek_during_recoverys_own_seek_is_honoured_and_ends_recovery(self):
@@ -967,7 +911,7 @@ class Flow(PlayerFixture):
         # Nothing of the recovery it ended touches either book afterwards.
         await asyncio.sleep(.2)
         self.assertEqual(self.s.current["id"], OTHER["id"])
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertTrue(await self.playing())
         self.assertEqual(self.saved(), 610.25)
 
@@ -1066,7 +1010,7 @@ class Flow(PlayerFixture):
             await until(lambda: len(self.link.calls) == 2 and not self.r.held and self.g.session
                         and self.g.session.phase == "armed")
         self.assertEqual(self.saved(), 610.25)
-        self.assertEqual(await self.page.evaluate("played"), [0, 605.25, 605.25])
+        self.assertEqual(await self.played(), [0, 605.25, 605.25])
 
     async def test_pause_after_seek_while_rebuffering(self):
         await self.setup_player(NEST)
@@ -1095,7 +1039,7 @@ class Flow(PlayerFixture):
             await self.failure()
             await self.race_settled()
         self.assertEqual(self.saved(), 610.25)
-        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+        self.assertEqual(await self.played(), [0, 605.25])
 
     async def test_speaker_tap_during_startup(self):
         await self.setup_player()
@@ -1122,7 +1066,7 @@ class Flow(PlayerFixture):
         self.assertFalse(self.link.calls)
         self.assertEqual(self.s.current["id"], OTHER["id"])
         self.assertEqual(self.saved(), 610.25)
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
 
     async def test_seek_failure_retains_position(self):
         await self.setup_player()
@@ -1138,7 +1082,7 @@ class Flow(PlayerFixture):
         with self.assertRaises(InterruptedError):
             await play_if_current(self.page, time.time()-.1)
         self.assertFalse(await self.playing())
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
 
     async def test_cancel_during_inflight_play_does_not_restart_the_book(self):
         await self.setup_player()
@@ -1163,7 +1107,7 @@ class Flow(PlayerFixture):
             await until(lambda: not self.r.held)
         self.assertEqual(len(self.link.calls), 1)
         self.assertTrue(await self.playing())
-        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+        self.assertEqual(await self.played(), [0, 605.25])
 
     async def test_position_changes_between_pause_and_second_read(self):
         await self.setup_player()
@@ -1212,7 +1156,7 @@ class Flow(PlayerFixture):
             await self.failure()
             await until(lambda: not self.r.held and self.g.session and self.g.session.original[1] == (1, 3))
         self.assertEqual(self.saved(), 610.25)
-        self.assertEqual(await self.page.evaluate("played"), [0, 605.25, 605.25])
+        self.assertEqual(await self.played(), [0, 605.25, 605.25])
 
     async def test_timer_expiry_while_native_player_is_buffering(self):
         await self.setup_player()
@@ -1237,7 +1181,7 @@ class Flow(PlayerFixture):
         from types import SimpleNamespace
         import cast_watch
         import ha_link
-        from ha_link_test import Socket
+        from test_ha_link import Socket
 
         await self.setup_player()
         self.g.offline()
@@ -1263,7 +1207,7 @@ class Flow(PlayerFixture):
         sock = Socket()
         sock.queue.get_nowait()  # the test begins just after WS auth
         states = view("a","playing")
-        states[TEST_TIMER] = dict(entity_id=TEST_TIMER, state="idle", last_updated=stamp(), attributes={})
+        states[TIMER] = dict(entity_id=TIMER, state="idle", last_updated=stamp(), attributes={})
         sent = []
 
         def event(kind, data):
@@ -1308,9 +1252,9 @@ class Flow(PlayerFixture):
                 await until(lambda: self.g.session and self.g.session.original and
                             self.g.session.original[0] == source(token="b"))
                 self.assertEqual(len(sent), 1)
-                self.assertEqual(sent[0]["service_data"]["media_content_id"], URI)
+                self.assertEqual(sent[0]["service_data"]["media_content_id"], SOURCE)
                 self.assertEqual(sent[0]["service_data"]["entity_id"], MINI)
-                self.assertEqual(await self.page.evaluate("played"), [0,605.25])
+                self.assertEqual(await self.played(), [0,605.25])
         finally:
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
@@ -1324,7 +1268,7 @@ class Flow(PlayerFixture):
         self.assertEqual(len(self.link.calls), 2)
         await self.fresh()
         await self.start()
-        self.assertEqual(await self.page.evaluate("played"), [605.25])
+        self.assertEqual(await self.played(), [605.25])
 
 
 if __name__ == "__main__":

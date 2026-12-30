@@ -1,23 +1,22 @@
-"""One to ten profiles on the same ingress, started on demand, each with an isolated observer."""
+"""One to ten profiles in the same app, started on demand, each with its own folder and speaker monitor."""
 import asyncio
 from functools import partial
 import json
 import os
-import socket
-import struct
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from aiohttp.test_utils import TestClient, TestServer
-
-APP = Path(__file__).resolve().parents[1] / "biblo_player"
-sys.path.insert(0, str(APP))
+from go import NAME
+from player import BOOK, NEST, PlayerFixture, until
 import main
 import settings
+
+APP = Path(__file__).resolve().parents[1] / "biblo_player"
 
 SINGLE = json.loads(Path(__file__).with_name("options.json").read_text())
 A, B = SINGLE["speakers"]
@@ -149,34 +148,15 @@ class Homes(unittest.TestCase):
     def content(self):
         return {str(p.relative_to(self.homes)): p.read_text() for p in self.homes.rglob("*") if p.is_file()}
 
-    def test_the_two_original_profiles_keep_their_logins_and_bookmarks(self):
-        (self.homes / "profile").mkdir()
-        (self.homes / "profile/cookies").write_text("first login")
-        (self.homes / "bookmarks.sqlite3").write_text("first marks")
-        (self.homes / "second/profile").mkdir(parents=True)
-        (self.homes / "second/profile/cookies").write_text("second login")
-        (self.homes / "second/bookmarks.sqlite3").write_text("second marks")
-        expected = {"1/profile/cookies":"first login", "1/bookmarks.sqlite3":"first marks",
-                    "2/profile/cookies":"second login", "2/bookmarks.sqlite3":"second marks"}
-        for _ in range(2):
-            main.arrange(self.homes, {1, 2})
-            self.assertEqual(self.content(), expected)
-
-    def test_the_data_of_a_disabled_second_account_waits_for_profile_two(self):
-        self.fill(profile__cookies="1", second__bookmarks="2")
-        main.arrange(self.homes, {1})
-        self.assertEqual(self.content(), {"1/profile/cookies":"1", "second/bookmarks":"2"})
-        main.arrange(self.homes, {1, 2})
-        self.assertEqual(self.content(), {"1/profile/cookies":"1", "2/bookmarks":"2"})
-
-    def test_first_start_has_nothing_to_move(self):
-        main.arrange(self.homes, {1})
-        self.assertEqual(self.content(), {})
+    def test_each_profile_gets_a_private_folder(self):
+        main.arrange(self.homes, {1, 7})
+        self.assertEqual({path.name: path.stat().st_mode & 0o777 for path in self.homes.iterdir()},
+                         {"1": 0o700, "7": 0o700})
 
     def test_only_a_removed_profile_loses_its_login_and_bookmarks(self):
-        self.fill(**{"1__marks":"1", "2__marks":"2", "7__profile__cookies":"7", "other__file":"kept"})
+        self.fill(**{"1__marks":"1", "2__marks":"2", "7__profile__device":"7", "other__file":"kept"})
         main.arrange(self.homes, {1, 7})
-        self.assertEqual(self.content(), {"1/marks":"1", "7/profile/cookies":"7", "other/file":"kept"})
+        self.assertEqual(self.content(), {"1/marks":"1", "7/profile/device":"7", "other/file":"kept"})
 
 
 class OnDemand(unittest.IsolatedAsyncioTestCase):
@@ -191,10 +171,9 @@ class OnDemand(unittest.IsolatedAsyncioTestCase):
 
     async def start(self, player):
         await asyncio.sleep(0)
-        player.remote, player.resources = Mock(signin=Mock(active=False)), Mock(aclose=AsyncMock())
-        player.remote.signin.idle = AsyncMock(return_value=True)
+        player.remote, player.resources = Mock(signin=Mock(active=False), tend=AsyncMock()), Mock(aclose=AsyncMock())
+        player.remote.shelf.idle = AsyncMock(return_value=True)
         player.watching = asyncio.get_running_loop().create_future()
-        player.processes, player.closed = [Mock(returncode=None)], False
 
     def running(self):
         return [p.profile.id for p in self.players if p.remote]
@@ -228,7 +207,7 @@ class OnDemand(unittest.IsolatedAsyncioTestCase):
         for player in self.players[:3]:
             await player.open()
         first = self.players[0]
-        signin = first.remote.signin
+        shelf, signin = first.remote.shelf, first.remote.signin
 
         async def opened(**_):
             await first.open()
@@ -238,37 +217,41 @@ class OnDemand(unittest.IsolatedAsyncioTestCase):
                        dict(side_effect=TimeoutError), dict(side_effect=opened)):
             with self.subTest(change=change):
                 first.used = 0
-                signin.idle = AsyncMock(**change)
+                shelf.idle = AsyncMock(**change)
                 await main.tend(self.players)
-                signin.idle.assert_awaited_once_with(paused=True)
+                shelf.idle.assert_awaited_once_with(paused=True)
                 self.assertEqual(self.running(), [1, 2, 3])
         first.used = 0
-        signin.idle = AsyncMock(return_value=True)
+        shelf.idle = AsyncMock(return_value=True)
         signin.active = True  # Somebody is signing in.
         await main.tend(self.players)
         self.assertEqual(self.running(), [1, 2, 3])
         signin.active = False
+        async with first.door:  # Somebody opens the profile right now.
+            await main.tend(self.players)
+        self.assertEqual(self.running(), [1, 2, 3])
         await main.tend(self.players)
         self.assertEqual(self.running(), [2, 3])
 
-    async def test_a_failed_profile_closes_alone_and_starts_again_later(self):
+    async def test_every_running_profile_gets_its_firefox_tended(self):
+        for player in self.players[:4]:
+            await player.open()
+        await main.tend(self.players)
+        for player in self.players[:4]:
+            player.remote.tend.assert_awaited_once_with()
+
+    async def test_a_profile_without_its_monitor_closes_alone_and_starts_again_later(self):
         first, second = self.players[:2]
-        for reason in ("closed", "process", "watching"):
-            with self.subTest(reason=reason):
-                await asyncio.gather(first.open(), second.open())
-                resources = first.resources
-                if reason == "closed":
-                    first.lost()
-                elif reason == "process":
-                    first.processes[0].returncode = 1
-                else:
-                    first.watching.set_result(None)
-                await main.tend(self.players)
-                resources.aclose.assert_awaited_once()
-                self.assertEqual(self.running(), [2])
-                with self.assertRaises(main.BrowserError):
-                    await first.open()
-                self.now += main.RETRY
+        await asyncio.gather(first.open(), second.open())
+        remote, resources = first.remote, first.resources
+        first.watching.set_result(None)
+        await main.tend(self.players)
+        resources.aclose.assert_awaited_once()
+        remote.tend.assert_not_awaited()
+        self.assertEqual(self.running(), [2])
+        with self.assertRaises(main.BrowserError):
+            await first.open()
+        self.now += main.RETRY
         await first.open()
         self.assertEqual(self.running(), [1, 2])
 
@@ -285,33 +268,10 @@ class OnDemand(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sensitive", str(print.mock_calls))
 
 
-class Lifecycle(unittest.IsolatedAsyncioTestCase):
-    """The real start and stop with stand-ins for Firefox and the audio programs."""
+class Lifecycle(PlayerFixture):
+    """The real start and stop of a profile. Only the speaker monitor is a stand-in, at the other end of its pipe."""
 
-    async def asyncSetUp(self):
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for name in ("home", "run"):
-            (folder / name).mkdir()
-        self.enterContext(patch("settings.HOMES", folder / "home"))
-        self.enterContext(patch.object(main, "RUNTIME", folder / "run"))
-        self.enterContext(patch.object(Path, "is_socket", return_value=True))
-        self.enterContext(patch.object(main.shelf.Shelf, "warm", AsyncMock()))
-        self.enterContext(patch("builtins.print"))
-        self.commands, self.processes, self.order = [], [], []
-
-        async def spawn(*args, env, **kwargs):
-            process, ended = Mock(returncode=None), asyncio.Event()
-
-            def terminate():
-                self.order.append(args[0])
-                process.returncode = -15
-                ended.set()
-            process.terminate, process.wait = terminate, ended.wait
-            self.commands.append((args, env))
-            self.processes.append(process)
-            return process
-
-        self.enterContext(patch.object(asyncio, "create_subprocess_exec", side_effect=spawn))
+    async def fresh(self):
         self.pipes = []
 
         async def monitor(number):
@@ -321,17 +281,24 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(theirs.close)
             return ours.detach()
 
-        self.cookies = [dict(name="SSESSexample", value="secret", domain=".example.dk", path="/", expires=-1),
-                        dict(name="other", value="x", domain=".example.dk", path="/", expires=-1)]
-        page = Mock(url=main.HOME, goto=AsyncMock(), close=AsyncMock())
-        page.evaluate = AsyncMock(return_value=None)
-        self.context = Mock(pages=[page], route=AsyncMock(), add_cookies=AsyncMock(),
-                            cookies=AsyncMock(return_value=self.cookies),
-                            close=AsyncMock(side_effect=lambda: self.order.append("firefox")))
-        self.pw = Mock()
-        self.pw.firefox.launch_persistent_context = AsyncMock(return_value=self.context)
-        self.player = main.Player(settings.profiles(FAMILY)[2], self.pw, monitor)
+        self.profile = settings.profiles(FAMILY)[2]
+        main.arrange(self.homes, {7})
+        self.player = main.Player(self.profile, self.catalogue, None, monitor)
         self.addAsyncCleanup(self.player.close)
+
+    async def sign_in(self):
+        """As somebody did in an earlier run."""
+        library = main.Library(self.profile.home, self.catalogue)
+        self.go.sign_in(library.browser.jar)
+        await library.renew(0)
+        await library.close()
+
+    async def open(self):
+        self.remote = await self.player.open()
+        self.s = self.remote.shelf
+        self.marks = self.s.marks
+        self.remote.input_data = AsyncMock(side_effect=lambda body: body)
+        await until(lambda: self.s.cache or self.s.guest_at)
 
     def closed(self, pipe):
         pipe.settimeout(.2)
@@ -341,273 +308,79 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             return True
         return False
 
-    async def test_a_profile_only_uses_its_own_folders_audio_and_monitor(self):
-        remote = await self.player.open()
+    async def test_a_profile_only_uses_its_own_folder_and_monitor_and_no_firefox_yet(self):
+        await self.sign_in()
+        await self.open()
         self.assertEqual([number for number, _ in self.pipes], [7])
-        (pulse, env), (sender, same) = self.commands
-        self.assertEqual(env, same)
-        self.assertIn(env["PULSE_SERVER"].removeprefix("unix:"), " ".join(pulse))
-        self.assertTrue(env["PULSE_SERVER"].endswith("/run/7/audio"))
-        self.assertTrue(env["HOME"].endswith("/home/7"))
-        self.assertEqual((sender[-1], env["BIBLO_PROFILE"]), ("/app/sender.py", "7"))
-        launch = self.pw.firefox.launch_persistent_context.await_args
-        self.assertEqual(launch.args[0], str(self.player.profile.home / "profile"))
-        self.assertEqual(launch.kwargs["env"], env)
-        self.assertIs(remote.profile, self.player.profile)
-        self.assertFalse(self.player.broken())
-        self.assertTrue((self.player.profile.home).stat().st_mode & 0o777 == 0o700)
+        self.assertIs(self.remote.profile, self.profile)
+        self.assertEqual({path.parent for path in self.homes.rglob("*") if path.is_file()}, {self.homes / "7"})
+        self.assertIsNone(self.remote.browser)
+        self.assertFalse(self.go.count("/work/"))
 
-    async def test_closing_keeps_the_login_before_firefox_and_audio_stop(self):
-        remote = await self.player.open()
-        remote.shelf.account.save(dict(name="Liv Test", expires=None))
-        remote.shelf.checkpoint = AsyncMock()
-        self.context.add_cookies.side_effect = lambda cookies: self.order.append("login")
+    async def test_closing_keeps_the_login_and_the_place_before_firefox_ends(self):
+        await self.sign_in()
+        await self.open()
+        self.assertEqual((await self.start()).status, 200)
+        page = self.page
+        await self.move(900)
         await self.player.close()
-        remote.shelf.checkpoint.assert_awaited_once()
-        cookie, = self.context.add_cookies.await_args.args[0]
-        self.assertEqual(cookie["value"], "secret")
-        self.assertGreater(cookie["expires"], main.time.time() + 7 * 86400)
-        self.assertEqual(self.order, ["login", "firefox", "python3", "pulseaudio"])
+        self.assertTrue(page.is_closed())
         self.assertTrue(self.closed(self.pipes[0][1]))
         self.assertIsNone(self.player.remote)
-        self.assertEqual(self.player.login(), dict(signedIn=True, account="Liv Test"))
+        self.assertEqual(self.player.login(), dict(signedIn=True, account=NAME))
+        self.assertEqual(self.saved(), 900)
+        await self.open()
+        self.assertEqual(self.s.points()[BOOK["id"]]["position"], 900)
+        self.assertEqual((await self.start()).status, 200)
+        self.assertEqual(await self.played(), [895])
 
-    async def test_closing_a_guest_keeps_no_cookie_and_survives_a_dead_browser(self):
-        await self.player.open()
-        self.context.close.side_effect = main.BrowserError("closed")
+    async def test_a_guest_opens_and_closes_without_a_login(self):
+        await self.open()
+        self.assertTrue(self.s.guest_at)
         await self.player.close()
-        self.context.add_cookies.assert_not_awaited()
         self.assertEqual(self.player.login(), dict(signedIn=False, account=None))
-        self.assertTrue(all(process.returncode for process in self.processes))
+        self.assertFalse((self.profile.home / "library.json").exists())
 
-    async def test_a_firefox_that_hangs_cannot_hold_up_the_app(self):
-        await self.player.open()
-        self.context.close.side_effect = asyncio.Event().wait
+    async def test_a_page_that_hangs_cannot_hold_up_the_app(self):
+        await self.sign_in()
+        await self.open()
+        await self.start()
         real = asyncio.timeout
-        with patch.object(main.asyncio, "timeout", lambda seconds: real(seconds / 100)):
+        with (patch("shelf.player_state", lambda page: asyncio.Event().wait()),
+              patch("main.asyncio.timeout", lambda seconds: real(seconds / 100))):
             async with real(5):
                 await self.player.close()
-        self.assertTrue(all(process.returncode for process in self.processes))
+        self.assertIsNone(self.player.remote)
 
     async def test_a_failed_start_leaves_nothing_behind(self):
-        self.pw.firefox.launch_persistent_context.side_effect = main.BrowserError("sensitive")
-        with self.assertRaises(main.BrowserError):
-            await self.player.open()
+        with patch.object(main, "Remote", side_effect=RuntimeError("sensitive")):
+            with self.assertRaises(main.BrowserError):
+                await self.player.open()
         self.assertIsNone(self.player.remote)
-        self.assertEqual(self.order, ["python3", "pulseaudio"])
         self.assertTrue(self.closed(self.pipes[0][1]))
-        self.assertNotIn("sensitive", str(print.mock_calls))
+        self.assertNotIn("sensitive", str(self.log))
+        self.assertIn("GO! profile could not start (RuntimeError).", self.log)
 
     async def test_a_lost_monitor_ends_only_this_player(self):
         await self.player.open()
+        # Before the first read. The datagram pipe on macOS never wakes a reader that already waits.
         self.pipes[0][1].close()
-        self.player.remote.shelf.link.player = None
-        async with asyncio.timeout(5):
-            while not self.player.broken():
-                await asyncio.sleep(.05)
+        await until(self.player.watching.done, 5)
         await main.tend([self.player])
         self.assertIsNone(self.player.remote)
 
+    async def test_the_watch_saves_the_place_and_keeps_a_listener_from_being_closed(self):
+        await self.sign_in()
+        await self.open()
+        await self.start()
+        await self.move(900)
+        self.s.last_write = float("-inf")
+        self.player.used = self.remote.wanted = 0
+        await until(lambda: self.saved() == 900, 5)
+        self.assertEqual(self.s.link.player, NEST)
+        self.assertTrue(self.player.used and self.remote.wanted)
+        self.assertFalse(await self.player.idle(paused=True))
 
-class Ingress(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.enterContext(patch("settings.HOMES", Path(self.enterContext(tempfile.TemporaryDirectory()))))
-        family = settings.profiles(FAMILY)
-        self.enterContext(patch.object(main.shelf, "PROFILES", family))
-        self.players = [main.Player(profile) for profile in family]
-        # The third profile has not been opened since the app started.
-        for player in self.players[:2]:
-            player.remote = main.Remote(Mock(pages=[]), Mock(), player.profile)
-            player.remote.signin.idle = AsyncMock(return_value=True)
-        self.first, self.second = (player.remote for player in self.players[:2])
-        self.players[2].start = AsyncMock(side_effect=RuntimeError)
-        for player in self.players:
-            player.profile.home.mkdir()
-        self.client = await self.serve(self.players)
-        self.enterContext(patch.object(main, "authorized", side_effect=lambda ip, user, users: user in users))
-        self.headers = {"X-Remote-User-Name":"demo", "X-Biblo":"1"}
 
-    async def serve(self, players):
-        client = TestClient(TestServer(main.application(players)))
-        await client.start_server()
-        self.addAsyncCleanup(client.close)
-        return client
-
-    async def get(self, path):
-        response = await self.client.get(path, headers=self.headers, allow_redirects=False)
-        self.assertIn("no-store", response.headers["Cache-Control"])
-        return response
-
-    async def test_routes_and_ownership(self):
-        for path in ("/", "/rooms", "/1/", "/2/status", "/profiles", "/idle", "/accounts"):
-            self.assertEqual((await self.client.get(path)).status, 403)
-        front = await self.get("/")
-        self.assertEqual((front.status, front.headers["Location"]), (302, "1/"))
-        rooms = await (await self.get("/rooms")).json()
-        self.assertEqual([room["profile"] for room in rooms["rooms"]], [1, 2])
-        for room in rooms["rooms"]:
-            self.assertEqual(room["profiles"], [dict(id=1, name="Alma"), dict(id=2, name="Max"), dict(id=7, name="Bo")])
-            self.assertEqual([s["player"] for s in room["speakers"]["outputs"]], [A["player"], B["player"]])
-        self.assertNotIn("cast_uuid", str(rooms))
-        for player in self.players[:2]:
-            remote, prefix = player.remote, f"/{player.profile.id}"
-            for path in ("/", "/rooms.js", "/status"):
-                response = await self.get(prefix + path)
-                self.assertEqual(response.status, 200)
-                await response.read()
-            for item in (A, B):
-                data = {k:item[k] for k in ("player", "cast", "ma_id", "cast_uuid")}
-                result = await self.client.post(prefix+"/speaker", headers=self.headers, json=data)
-                self.assertEqual(await result.json(), {"matched":True})
-            serial = remote.shelf.serial
-            for action in ("prepare", "resume", "pause", "stop"):
-                result = await self.client.post(prefix+"/play", headers=self.headers,
-                    json=dict(action=action, intent="resume", output="media_player.unknown"))
-                self.assertEqual((await result.json())["error"], "speaker")
-                self.assertEqual(remote.shelf.serial, serial)
-
-    async def test_the_list_shows_who_is_signed_in_where_without_starting_a_profile(self):
-        self.first.shelf.account.save(dict(name="Liv Test", expires=None))
-        main.Account(self.players[2].profile.home).save(dict(name=None, expires=main.time.time() + 60))
-        expected = [dict(id=1, name="Alma", signedIn=True, account="Liv Test"),
-                    dict(id=2, name="Max", signedIn=False, account=None),
-                    dict(id=7, name="Bo", signedIn=True, account=None)]
-        self.assertEqual(await (await self.get("/accounts")).json(), {"accounts":expected})
-        # A profile that isn't running still shows the end of its login.
-        main.Account(self.players[2].profile.home).save(dict(name="Bo Test", expires=main.time.time() - 1))
-        self.assertFalse((await (await self.get("/accounts")).json())["accounts"][2]["signedIn"])
-        self.players[2].start.assert_not_awaited()
-        for path in ("/rooms", "/1/status", "/2/status"):
-            self.assertNotIn("Test", await (await self.get(path)).text())
-        self.first.shelf.clear_library()
-        self.assertFalse((await (await self.get("/accounts")).json())["accounts"][0]["signedIn"])
-
-    async def test_a_stopped_profile_starts_for_its_own_requests_only(self):
-        for path in ("/7/", "/7/shelf.js", "/rooms", "/idle", "/1/status"):
-            self.assertEqual((await self.get(path)).status, 200)
-        self.players[2].start.assert_not_awaited()
-        self.assertEqual((await self.get("/7/status")).status, 503)
-        self.players[2].start.assert_awaited_once()
-
-    async def test_separate_bookmarks_timers_login_and_queue(self):
-        a, b = self.first.shelf, self.second.shelf
-        self.assertNotEqual(a.marks.path, b.marks.path)
-        self.assertNotEqual(self.first.signin.incomplete, self.second.signin.incomplete)
-        self.assertNotEqual(a.account.path, b.account.path)
-        self.assertIsNot(a.queue, b.queue)
-        a.sleep_until = 123
-        self.assertFalse(b.sleep_until)
-        self.assertTrue((await (await self.get("/idle")).json())["idle"])
-        self.second.signin.idle.return_value = False
-        self.assertFalse((await (await self.get("/idle")).json())["idle"])
-        self.first.signin.logout = AsyncMock()
-        self.second.signin.logout = AsyncMock(return_value={"state":"signed-out"})
-        headers = {**self.headers, "X-Forwarded-Host":"test", "X-Forwarded-Proto":"https", "Origin":"https://test"}
-        response = await self.client.post("/2/login", headers=headers, json={"action":"logout"})
-        self.assertEqual(response.status, 200)
-        self.first.signin.logout.assert_not_called()
-        self.second.signin.logout.assert_awaited_once()
-
-    async def test_picker_resume_needs_unchanged_book_and_active_observer(self):
-        s = self.second.shelf
-        s.bound_url = "https://go.example.dk/playing"
-        s.bound_page = Mock(url=s.bound_url)
-        self.second.context.pages = [s.bound_page]
-        s.link.bind(B["player"])
-        s.link.held = True
-        s.current = dict(id="1", sample=True)
-        s.paused_point = (s.timeline_id, 10, 200)
-        s.rescue.confirm = AsyncMock(return_value=True)
-        state = dict(loaded=True, playing=False, position=10, duration=200)
-        self.enterContext(patch.object(main.shelf, "player_state", AsyncMock(return_value=state)))
-
-        async def can_resume():
-            return (await (await self.get("/rooms")).json())["rooms"][1]["canResume"]
-
-        for flag in ("restore_error", "save_error", "need_pause", "completed"):
-            setattr(s, flag, True)
-            self.assertFalse(await can_resume())
-            setattr(s, flag, False)
-        s.rescue.confirm.assert_not_awaited()
-        self.assertTrue(await can_resume())
-        s.rescue.confirm.assert_awaited_once_with("paused")
-        s.rescue.confirm.return_value = False
-        self.assertFalse(await can_resume())
-        self.assertTrue(s.link.held)
-
-    async def test_a_removed_profile_only_redirects_navigation(self):
-        self.assertEqual((await self.client.get("/3/")).status, 403)
-        for path in ("/3/", "/second/"):
-            result = await self.get(path)
-            self.assertEqual((result.status, result.headers["Location"]), (302, "../"))
-        for path in ("/3/status", "/second/status"):
-            self.assertEqual((await self.get(path)).status, 410)
-        for action in ("play", "login", "queue"):
-            result = await self.client.post("/3/" + action, headers=self.headers, json={"action":"stop"})
-            self.assertEqual(result.status, 410)
-
-    async def test_validate_large_speaker_list(self):
-        speakers = [dict(A, fast=False, label="A"*80, ma_id=f"p{i}", cast_uuid=f"00000000-0000-4000-8000-{i:012d}",
-                         player=f"media_player.p{i}", cast=f"media_player.c{i}") for i in range(10, 20)]
-        proposed = dict(FAMILY, speakers=[A, B, *speakers])
-        self.assertGreater(len(json.dumps(proposed)), 2048)
-        result = await self.client.post("/validate", headers=self.headers, json=proposed)
-        self.assertEqual(result.status, 200)
-
-    async def test_validate_only_existing_users(self):
-        for users, status in [(["demo"], 200), (["different"], 400)]:
-            result = await self.client.post("/validate", headers=self.headers, json=dict(FAMILY, users=users))
-            self.assertEqual(result.status, status)
-
-    # The development helper's private socket.
-    async def ask(self, *lines, uid=0):
-        reader, writer = Mock(readline=AsyncMock(side_effect=lines)), Mock(drain=AsyncMock())
-        writer.get_extra_info.return_value.getsockopt.return_value = struct.pack("3i", 1, uid, 0)
-        with patch.object(socket, "SO_PEERCRED", 17, create=True):
-            await main.local_login.serve(self.players, reader, writer)
-        writer.close.assert_called_once()
-        return [json.loads(call.args[0]) for call in writer.write.call_args_list]
-
-    async def test_helper_sees_every_profile_without_starting_any(self):
-        self.first.shelf.account.save(dict(name="Liv Test", expires=None))
-        self.second.signin.idle.return_value = False
-        status, = await self.ask(b"status\n")
-        self.assertEqual(status, dict(build=main.local_login.build(), host=settings.GO_HOST, profiles=[
-            dict(id=1, name="Alma", signedIn=True, account="Liv Test", state="idle"),
-            dict(id=2, name="Max", signedIn=False, account=None, state="busy"),
-            dict(id=7, name="Bo", signedIn=False, account=None, state="idle")]))
-        self.players[2].start.assert_not_awaited()
-        self.assertEqual(await self.ask(b"status\n", uid=501), [])
-
-    async def test_helper_signs_in_only_the_named_profile(self):
-        for login in (self.first.signin, self.second.signin):
-            login.prepare = AsyncMock(return_value=dict(state="ready", ticket="t"))
-            login.submit = AsyncMock(return_value="signed-in")
-            login.cancel = AsyncMock()
-        # A story in another profile doesn't matter.
-        self.first.signin.idle.return_value = False
-        fields = dict(user="example", pin="code")
-        ready, done = await self.ask(b"restore 2\n", json.dumps(fields).encode() + b"\n")
-        self.assertEqual((ready["state"], ready["name"], ready["build"]), ("ready", "Max", main.local_login.build()))
-        self.assertEqual(done, dict(state="signed-in", signedIn=False, account=None))
-        self.second.signin.prepare.assert_awaited_once_with("local")
-        self.second.signin.submit.assert_awaited_once_with("local", "t", fields)
-        self.first.signin.prepare.assert_not_awaited()
-        for bad in (b"restore\n", b"restore 3\n", b"restore 1 2\n", b"confirm 1\n", b"\xff\n", b""):
-            self.assertEqual(await self.ask(bad), [])
-        self.assertEqual(self.second.signin.prepare.await_count, 1)
-        # Signed in already, maybe by someone else since the helper asked for the status.
-        self.second.signin.prepare.return_value = dict(state="signed-in")
-        self.second.shelf.account.save(dict(name="Bo Test", expires=None))
-        result, = await self.ask(b"restore 2\n")
-        self.assertEqual((result["state"], result["name"], result["account"]), ("signed-in", "Max", "Bo Test"))
-
-    async def test_helper_check_leaves_a_profile_in_use_alone(self):
-        self.second.signin.account = AsyncMock(return_value="signed-in")
-        self.second.shelf.account.save(dict(name="Bo Test", expires=None))
-        result, = await self.ask(b"check 2\n")
-        self.assertEqual((result["state"], result["name"], result["account"]), ("signed-in", "Max", "Bo Test"))
-        self.second.signin.idle.return_value = False
-        result, = await self.ask(b"check 2\n")
-        self.assertEqual(result["state"], "busy")
-        self.second.signin.account.assert_awaited_once_with(fresh=True)
+if __name__ == "__main__":
+    unittest.main()

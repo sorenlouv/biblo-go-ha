@@ -80,7 +80,7 @@ class Rescue:
     def cancel(self):
         # Runs before taking the browser lock, even during a seek.
         self.revision += 1
-        self.s.cancel_queue_wait()
+        self.s.cancel_wait()
         if self.key:
             self.send("cancel", self.key)
         # A concurrent cancellation must never swallow the original away.
@@ -113,7 +113,7 @@ class Rescue:
             self.playout.output = None
             self.binding = (s.timeline_id, s.link.player, self.key)
             self.player = s.link.player
-            self.page = s.bound_page
+            self.page = s.page
             self.book = s.current
             self.progress = Progress()
             self.pending_stall = False
@@ -148,7 +148,7 @@ class Rescue:
         if timing_only and section is None:
             return
         if (key == self.key and self.tracking() and self.s.matches(page)
-                and self.s.remote.page is page and self.binding[0] == self.s.timeline_id):
+                and self.binding[0] == self.s.timeline_id):
             self.send("title", key, [title, self.s.sleep_until or 0, section])
 
     async def confirm(self, state, grace=0, *, binding=None):
@@ -237,7 +237,7 @@ class Rescue:
         # The speaker's away report and the Cast error may arrive
         # in either order. Pause exactly once. Away alone cannot trigger Play.
         if self.key and not self.held:
-            self.s.cancel_queue_wait()
+            self.s.cancel_wait()
             self.output_probe = None
             self.held = True
             self.detached = detached
@@ -250,8 +250,8 @@ class Rescue:
         s = self.s
         if key == self.key and self.stalled and s.link.expired():
             s.sync_error = True
-        if (key != self.key or s.current is not self.book or s.remote.page is not self.page
-                or not s.matches(self.page) or self.page.is_closed() or s.loading
+        if (key != self.key or s.current is not self.book or not s.matches(self.page)
+                or self.page.is_closed() or s.loading
                 or s.restore_error or s.save_error or s.need_pause
                 or self.stalled and (s.link.player != self.player or s.link.held or s.sync_error)
                 or s.sleep_until and time.time() >= s.sleep_until
@@ -300,7 +300,7 @@ class Rescue:
         page = self.page
         try:
             async with s.remote.lock:
-                if key != self.key or s.current is not self.book or s.bound_page is not page:
+                if key != self.key or s.current is not self.book or s.page is not page:
                     return
                 before = await player_state(page)
                 if self.stalled:

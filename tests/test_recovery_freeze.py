@@ -4,20 +4,17 @@ import time
 import unittest
 from unittest.mock import patch
 
-TEST_TIMER = "timer.example"
-
-import recovery_flow
-from recovery_flow import MINI, NEST, until
-from playback import PlayerFixture
+from player import MINI, NEST, PlayerFixture, TIMER, player_state, until
 import recovery
+from shelf import finished
+import test_recovery_flow
 import timeline
-from shelf import finished, player_state
 
 
 class Freeze(PlayerFixture):
-    setup_player = recovery_flow.Flow.setup_player
-    set_external_timer = recovery_flow.Flow.set_external_timer
-    race_settled = recovery_flow.Flow.race_settled
+    setup_player = test_recovery_flow.Flow.setup_player
+    set_external_timer = test_recovery_flow.Flow.set_external_timer
+    race_settled = test_recovery_flow.Flow.race_settled
 
     async def prepare(self, player=NEST):
         await self.setup_player(player)
@@ -65,7 +62,7 @@ class Freeze(PlayerFixture):
         self.assertEqual(self.s.sleep_until, self.deadline)
         self.assertEqual(self.s.link.player, NEST)
         self.assertEqual(self.saved(), 610.25)
-        self.assertEqual(await self.page.evaluate("played"), [0, 605.25])
+        self.assertEqual(await self.played(), [0, 605.25])
         self.assertFalse(self.link.calls)
         # A later real Cast error can still use the ordinary reconnect path.
         with patch.object(recovery, "BACKOFF", (.1,)), patch.object(recovery, "STABLE_PLAYBACK", .025):
@@ -104,7 +101,7 @@ class Freeze(PlayerFixture):
         self.assertEqual(self.g.session.calls, 2)
         self.assertEqual(self.s.link.player, NEST)
         self.assertTrue(await self.playing())
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertFalse(self.link.calls)
 
     async def test_late_clear_cannot_rearm_after_external_finished(self):
@@ -117,13 +114,13 @@ class Freeze(PlayerFixture):
             send(verb, key, value)
         def retire(verb, key, value=""):
             if verb == "cleared":
-                self.g.timer_finished(TEST_TIMER)
+                self.g.timer_finished(TIMER)
             reply(verb, key, value)
         self.g.send, self.r.send = healthy, retire
         await self.s.check_timer()
         await until(lambda: self.r.key is None)
         self.assertIsNone(self.g.session)
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertFalse(self.link.calls)
 
     async def test_brief_browser_lock_wait_does_not_lose_the_freeze(self):
@@ -163,7 +160,7 @@ class Freeze(PlayerFixture):
         self.assertEqual(self.saved(), 610.25)
         self.assertFalse(self.link.calls)
         await self.s.play({"action":"resume", "output":NEST})
-        self.assertEqual(await self.page.evaluate("played"), [0, 605.25, 605.25])
+        self.assertEqual(await self.played(), [0, 605.25, 605.25])
         self.assertFalse(self.s.replay_pending)
 
     async def test_tap_during_confirmation_immediately_pauses(self):
@@ -197,7 +194,7 @@ class Freeze(PlayerFixture):
             await self.freeze()
             await self.race_settled()
         self.assertTrue(self.s.sync_error)
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertEqual(self.saved(), 610.25)
 
     async def test_snap_forward_and_one_sound_without_progress_do_not_confirm(self):
@@ -214,7 +211,7 @@ class Freeze(PlayerFixture):
             self.meter.update(packets=2100, last_signal_at=now, updated_at=now)
             await self.race_settled()
         self.assertEqual(self.saved(), 610.25)
-        self.assertEqual(await self.page.evaluate("played"), [0, 605.91])
+        self.assertEqual(await self.played(), [0, 605.91])
 
     async def test_drop_during_seek_does_not_invalidate_later_sound(self):
         await self.prepare()
@@ -234,7 +231,7 @@ class Freeze(PlayerFixture):
         await self.freeze()
         await self.s.play({"action":"stop"})
         await self.race_settled()
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertFalse(self.link.calls)
 
     async def test_earlier_timer_ends_confirmation(self):
@@ -252,7 +249,7 @@ class Freeze(PlayerFixture):
         await self.freeze()
         self.g.report(NEST, "playing", self.link.url, (99, 99))
         await self.race_settled()
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertEqual(self.saved(), 610.25)
         self.assertFalse(self.link.calls)
 
@@ -261,7 +258,7 @@ class Freeze(PlayerFixture):
         self.g.attempts.extend([time.monotonic()] * recovery.BUDGET)
         await self.s.check_timer()
         await self.race_settled()
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertEqual(self.saved(), 610.25)
         self.assertFalse(self.link.calls)
 
@@ -278,7 +275,7 @@ class Freeze(PlayerFixture):
         await self.event("paused", "playing")
         self.link.error()
         self.assertFalse(self.link.calls)
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         self.assertFalse(await self.playing())
 
     async def test_reset_to_zero_completion_between_saves_cannot_resume_on_tap(self):
@@ -296,7 +293,7 @@ class Freeze(PlayerFixture):
         self.assertTrue(self.s.at_end(await player_state(self.page)))
         await self.event("playing", "paused")
         await self.event("paused", "playing")
-        self.assertEqual(await self.page.evaluate("played"), [0])
+        self.assertEqual(await self.played(), [0])
         await self.s.play({"action":"resume", "output":NEST})
         self.assertFalse(self.s.completed)
         self.assertTrue(await self.playing())

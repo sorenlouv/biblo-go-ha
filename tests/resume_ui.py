@@ -2,9 +2,10 @@
 from datetime import datetime, timezone
 
 from playwright.sync_api import sync_playwright
-from volume_ui import AUDIO, BOOK, MA, SOURCE, idle_speakers, speakers, start
+from volume_ui import AUDIO, BOOK, MA, MINI, ROOM, SOURCE, idle_speakers, speakers, start
 
 TICKET = "c" * 24
+STAGE = "d" * 24
 NATIVE = {"native": True, "sleepUntil": None}
 PLAY = ["media_player", "media_play", {"entity_id": AUDIO}]
 STOP = ["media_player", "media_stop", {"entity_id": MA}]
@@ -225,8 +226,42 @@ def connecting(browser, then):
     page.close()
 
 
+def staged(browser):
+    # On the fast output the monitor holds the new stream until the book is ready.
+    # Only MA's play_media carries the key for that.
+    playback = dict(loaded=False, source=SOURCE)
+    requests = []
+
+    def handle(body):
+        requests.append(body)
+        if body["action"] == "prepare":
+            return {"stage": STAGE, "ticket": TICKET, "sleepUntil": None}
+        playback.update(loaded=True, playing=True, book=BOOK, output=MA, timelineId="a" * 24,
+                        duration=3600, playout="waiting", position=0)
+        return playback
+
+    states = speakers()
+    states[MA]["state"], states[AUDIO]["state"] = "idle", "off"
+    page, frame, errors = start(browser, 412, states, SOURCE, playback=playback, on_play=handle)
+    frame.locator(".listen").tap()
+    frame.locator("#outputs button", has_text="Speaker A").tap()
+    page.wait_for_function("calls.length === 1")
+    assert requests[0]["stage"] is True
+    domain, service, data = LOAD
+    assert page.evaluate("calls") == [[domain, service, dict(data, extra=dict(biblo_start=STAGE))]]
+    page.evaluate("Object.values(hass.states).forEach(s => s.state = 'paused')")
+    page.wait_for_timeout(150)
+    assert len(requests) == 1 and frame.locator("#stop").is_enabled()
+    page.evaluate("Object.values(hass.states).forEach(s => s.state = 'playing')")
+    frame.locator("#toggle[aria-label=Pause]:enabled").wait_for()
+    assert [r["action"] for r in requests] == ["prepare", "loan"]
+    assert requests[1]["ticket"] == TICKET and "stage" not in requests[1]
+    assert page.evaluate("calls.length") == 1 and not errors
+    page.close()
+
+
 def change_room(browser):
-    mini, native = "media_player.music_b", "media_player.cast_b"
+    mini, native = ROOM, MINI
     states = speakers()
     states[mini] = dict(state="idle", attributes={})
     states[native] = dict(state="off", attributes={})
@@ -279,6 +314,7 @@ if __name__ == "__main__":
         interrupted(browser, stop=False)
         for then in ("late", "other", "again"):
             connecting(browser, then)
+        staged(browser)
         change_room(browser)
         browser.close()
         print("Mobile shelf passed native Play, cover tap, book switch, reconnect, Stop, late streams and stream replacement.")

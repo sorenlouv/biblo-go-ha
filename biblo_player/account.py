@@ -2,10 +2,6 @@
 import json
 import time
 
-from policy import HOME
-
-KEEP = 30 * 86400
-
 
 class Account:
     def __init__(self, home):
@@ -15,8 +11,9 @@ class Account:
         """Name and end of the latest confirmed login, either of them unknown. None for a guest."""
         try:
             login = json.loads(self.path.read_text())
-            if login["expires"] is None or login["expires"] > time.time():
-                return login
+            name, expires = login["name"], login["expires"]
+            if expires is None or expires > time.time():
+                return {"name": name, "expires": expires}
         except (OSError, ValueError, KeyError, TypeError):
             pass
         return None
@@ -34,8 +31,3 @@ class Account:
     def clear(self):
         self.path.unlink(missing_ok=True)
 
-
-async def lasting_cookies(context):
-    """The library's login cookie ends with the browser. Leave the end to the library's own session instead."""
-    return [{**cookie, "expires": time.time() + KEEP} for cookie in await context.cookies(HOME)
-            if cookie["name"].startswith("SSESS")]

@@ -1,16 +1,23 @@
-"""Navigation and ingress boundaries for the Biblo player."""
+"""Outgoing addresses and ingress boundaries for the Biblo player."""
 
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from settings import GO_HOST, LIBRARY_HOST
 
 HOME = "https://" + GO_HOST + "/"
-PROFILE_URL = HOME + "user/profile"
-SITES = {GO_HOST, LIBRARY_HOST, "login.bib.dk", "adgangsplatformen.bib.dk"}
 WIDTH, HEIGHT = 412, 740
+SITES = {GO_HOST, LIBRARY_HOST, "login.bib.dk", "adgangsplatformen.bib.dk"}
+LOCAL = ("internal", "local", "localhost", "lan", "home", "arpa")
+# Firefox asks this before every connection, also for a WebSocket. An address
+# that allowed() refuses gets a proxy that isn't there. Unlike a filter in
+# Playwright, it costs no round trip and leaves Firefox its cache.
+WALL = "data:application/x-ns-proxy-autoconfig," + quote("""function FindProxyForURL(url, host) {
+  return /^(https|wss):\\/\\/[^\\/:@]+(:443)?(\\/|$)/.test(url) && /\\.[a-z]+$/i.test(host)
+    && !/\\.(%s)$/i.test(host) ? "DIRECT" : "PROXY 127.0.0.1:9";
+}""" % "|".join(LOCAL))
 
 
-def allowed(url, top_level):
+def allowed(url, signing_in):
     try:
         parts = urlsplit(url)
         host = parts.hostname or ""
@@ -18,12 +25,11 @@ def allowed(url, top_level):
             return False
     except ValueError:
         return False
-    if top_level:
+    if signing_in:
         return host in SITES
     # The library uses multiple CDNs and audiobook hosts. No local addresses,
     # IP literals, Supervisor or single-label names such as Docker services.
-    return ("." in host and host.rsplit(".", 1)[1].isalpha()
-            and not host.endswith((".internal", ".local", ".localhost", ".lan", ".home", ".arpa")))
+    return "." in host and host.rsplit(".", 1)[1].isalpha() and not host.endswith(tuple("." + name for name in LOCAL))
 
 
 def authorized(peer, user, users):

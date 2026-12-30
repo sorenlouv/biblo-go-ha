@@ -1,4 +1,4 @@
-"""Offline checks for the dedicated browser's externally reachable interface."""
+"""Which addresses the app and its Firefox may reach, and who may reach the app."""
 import sys
 import unittest
 from pathlib import Path
@@ -15,7 +15,7 @@ class PolicyTest(unittest.TestCase):
         self.assertTrue(policy.authorized("172.30.32.2", "owner", ["owner"]))
 
     def test_go_and_library_login(self):
-        for url in [policy.HOME, policy.PROFILE_URL, "https://login.bib.dk/", "https://www.example.dk/login"]:
+        for url in [policy.HOME, policy.HOME + "user/profile", "https://login.bib.dk/", "https://www.example.dk/login"]:
             self.assertTrue(policy.allowed(url, True))
         for url in ["https://login.bib.dk.bad.org/", "https://login.bib.dk@other.net",
                     "https://example.net/", "https://www.go.example.dk:8094/"]:

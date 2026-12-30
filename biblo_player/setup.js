@@ -358,7 +358,7 @@ async function setup() {
       status("Genstarter Biblo GO!…");
       await checkIdle();
       await supervisor("restart", {});
-      // The restarted player may still be starting Firefox.
+      // The restarted app may not answer yet.
       for (let attempt = 0; attempt < 45; attempt++) {
         await sleep(2000);
         const ready = await fetch("accounts", {cache:"no-store"}).catch(() => null);

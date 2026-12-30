@@ -1,12 +1,8 @@
-"""Isolated Firefox tests."""
-
-from pathlib import Path
-import sys
+"""Reading and moving the time bar of GO!'s player, in a real Firefox."""
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "biblo_player"))
-from playwright.async_api import async_playwright
-from timeline import read, seek
+from player import Shared
+from timeline import Rest, read, seek
 
 # The loan UI seeks to whole-book offsets, including when a chapter is selected.
 # This two-hour timeline intentionally rounds the HTML value every 7.2 seconds.
@@ -30,16 +26,12 @@ PLAYER = """
 """
 
 
-class Timeline(unittest.IsolatedAsyncioTestCase):
+class Timeline(Shared):
     async def asyncSetUp(self):
-        pw = await async_playwright().start()
-        self.addAsyncCleanup(pw.stop)
-        browser = await pw.firefox.launch(headless=True, firefox_user_prefs={
-            "media.volume_scale": "0.0", "media.peerconnection.enabled": False,
-        })
-        self.addAsyncCleanup(browser.close)
-        self.page = await browser.new_page(locale="da-DK", viewport={"width": 412, "height": 740},
-                                           service_workers="block")
+        await self.start_firefox()
+        self.page = await self.firefox.new_page(locale="da-DK", viewport={"width": 412, "height": 740},
+                                                service_workers="block")
+        self.addAsyncCleanup(self.page.close)
         await self.page.set_content(PLAYER)
 
     async def test_exact_time_and_context_across_hour_boundary(self):
@@ -92,6 +84,18 @@ class Timeline(unittest.IsolatedAsyncioTestCase):
         await self.page.evaluate("ignore = true")
         self.assertFalse(await seek(self.page, {"position": 700, "duration": 7200}))
         self.assertEqual((await read(self.page))["position"], 3603.5)
+
+    async def test_a_story_without_its_player_can_still_be_read_and_moved(self):
+        story = Rest(3603.5, 7200)
+        self.assertEqual(await read(story), {"position": 3603.5, "duration": 7200})
+        self.assertTrue(await seek(story, {"position": 700, "duration": 7203}))
+        self.assertEqual(await read(story), {"position": 695, "duration": 7200})
+        self.assertTrue(await seek(story, {"position": 3, "duration": 7200}))
+        for point in (None, {}, {"duration": 7200, "position": 8000}, {"duration": 7300, "position": 3},
+                      {"duration": 7200, "position": float("nan")}):
+            self.assertFalse(await seek(story, point))
+        self.assertEqual((await read(story))["position"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

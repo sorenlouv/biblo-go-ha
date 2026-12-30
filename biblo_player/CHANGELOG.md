@@ -1,3 +1,12 @@
+## 2.1.0
+
+- Boghylden vises med det samme, når du åbner den.
+- En bog starter hurtigere. Den åbner nu, mens højttaleren forbinder.
+- Appen bruger langt mindre hukommelse, når ingen lytter. Den skjulte browser starter, når du åbner boghylden, og lukker, når den ikke har været brugt i ti minutter.
+- En bog på pause bliver på hylden og fortsætter fra sit sted, også når browseren har været lukket.
+- Appen siger til, hvis dit lån er udløbet, eller hvis GO! afviser at afspille bogen.
+- Dit login og dine bogmærker følger med opdateringen.
+
 ## 2.0.1
 
 - En lydprøve starter nu også, når bogens side er længe om at blive klar.
