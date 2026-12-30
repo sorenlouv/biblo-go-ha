@@ -301,8 +301,9 @@ async def test():
                 await start(1)
                 await expect(440, 880)
                 # Opening any other profile starts it next to them.
-                await start(3)
+                assert [b["id"] for b in (await ask("3/books"))["books"]] == [book(3)]
                 assert monitored == [1, 2, 3]
+                await start(3)
                 await expect(440, 880, 1320)
                 while not notes("wall", 3):
                     await asyncio.sleep(.2)
