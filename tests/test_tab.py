@@ -1,4 +1,5 @@
 """How GO!'s page opens books, in a real tab against the offline GO!."""
+import asyncio
 from contextlib import nullcontext
 import time
 import unittest
@@ -7,7 +8,7 @@ from unittest.mock import Mock, patch
 from playwright.async_api import Error as BrowserError
 
 from go import SDK
-from player import BOOK, LOAN, OTHER, OTHER_LOAN, PlayerFixture
+from player import BOOK, LOAN, OTHER, OTHER_LOAN, PlayerFixture, until
 from browser import FRESH, SLOW, WAITING, Tab
 from catalogue import work_url
 from errors import ShelfError
@@ -107,6 +108,21 @@ class Opening(TabFixture):
         self.go.answers = {"Devices-add": 403}
         await self.fails("refused")
         self.assertEqual((await self.page.locator("wdb-player-bar").count(), self.loads[1]), (1, 0))
+
+    async def test_a_player_that_may_not_note_the_opening_still_plays(self):
+        self.go.answers = {"Checkouts-update_last_opened": 403}
+        gate = self.go.gates["checkoutId="] = asyncio.Event()
+        opening = asyncio.create_task(self.open())
+        await until(lambda: self.tab.refused[0])
+        gate.set()
+        await opening
+        self.tab.stop(ready=True)
+        self.assertEqual((self.go.opened, self.loads, Tab.slow), ([LOAN], (1, 0), 0))
+        # Without a player it may be the reason, so do not try another way.
+        gate.clear()
+        with patch("browser.QUICK_MS", 300):
+            await self.fails("refused", OTHER)
+        self.assertEqual((self.loads, Tab.slow), ((1, 0), 0))
 
     async def test_a_login_that_ends_does_not_undo_a_refusal(self):
         await self.open()

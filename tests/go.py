@@ -84,6 +84,7 @@ async function open_loan(loan) {
     state.loan = loan;
     const device = localStorage["@wdb/device-id"] ??= crypto.randomUUID();
     const known = await call("Devices-add?device=" + device);
+    call("Checkouts-update_last_opened").catch(() => {});  // GO!'s player goes on without it.
     const answer = known.ok || eager ? await call("Streaming-audiobook_playlist?checkoutId=" + loan) : known;
     if (!answer.ok) return ask("Du kan ikke lytte her");
     if (state.loan === loan) mount(await answer.json());
@@ -355,7 +356,7 @@ class Go:
         if self.outdated:
             self.outdated -= 1
             return web.json_response({"error": {"status": "UNAUTHENTICATED"}}, status=401)
-        if path == "/Devices-add":
+        if path in ("/Devices-add", "/Checkouts-update_last_opened"):
             return web.json_response({})
         recording = self.recordings.get(request.query.get("checkoutId"))
         return recording and web.json_response(recording)

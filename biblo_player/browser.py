@@ -78,7 +78,7 @@ class Tab:
         self.clean = False  # GO!'s page is loaded, and nothing has gone wrong on it since.
         self.loaded = 0
         self.login = self.loan = None
-        self.refused = 0, ""  # The worst answer from the sound service since a book began to open, and to what.
+        self.refused = 0, ""  # 1 if the sound service has said no since a book began to open, 2 if that is final. And to what.
         context.set_default_timeout(6000)
         self.page.on("response", self.answer)
 
@@ -86,8 +86,12 @@ class Tab:
         url = urlsplit(response.url)
         # The sound service gives these answers when it will not serve this Firefox or this login.
         if response.status in (401, 403) and (url.hostname or "").endswith(".cloudfunctions.net"):
+            service = url.path.strip("/").partition("/")[0]
+            # GO!'s player can renew an outdated login by itself and get through after all. It also
+            # plays without its smaller calls, such as the note of when a loan was last opened.
+            final = response.status == 403 and service.startswith(("Devices-", "Streaming-"))
             # A login that ends after a refusal does not undo it.
-            self.refused = max(self.refused, (response.status, url.path.strip("/").partition("/")[0]))
+            self.refused = max(self.refused, (1 + final, service))
 
     @property
     def empty(self):
@@ -140,9 +144,8 @@ class Tab:
 
     def stop(self, dialog=False, *, ready=False):
         """Never try another way round a refusal or a question to the listener."""
-        status, service = self.refused
-        # GO!'s player can renew an outdated login by itself and get through after all.
-        if status == 403 or status and not ready:
+        refused, service = self.refused
+        if refused == 2 or refused and not ready:
             print(f"GO! refused to play here ({service}).")
             raise ShelfError("refused")
         if dialog:
