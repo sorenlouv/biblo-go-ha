@@ -10,6 +10,7 @@ NATIVE = {"native": True, "sleepUntil": None}
 PLAY = ["media_player", "media_play", {"entity_id": AUDIO}]
 STOP = ["media_player", "media_stop", {"entity_id": MA}]
 LOAD = ["media_player", "play_media", dict(entity_id=MA, media_content_type="music", media_content_id=SOURCE)]
+HELD = [*LOAD[:2], dict(LOAD[2], extra=dict(biblo_start=STAGE))]
 
 
 def paused(browser, *, native=True, reuse=False):
@@ -26,7 +27,8 @@ def paused(browser, *, native=True, reuse=False):
         if body["action"] == "prepare":
             if reuse:
                 return {"reuse": True, "ticket": TICKET, "sleepUntil": None}
-            return NATIVE if native else {"ticket": TICKET, "sleepUntil": None}
+            assert body["stage"] is True
+            return NATIVE if native else {"ticket": TICKET, "stage": STAGE, "sleepUntil": None}
         if body["action"] == "loan":
             playback.update(book=BOOK, timelineId="b" * 24)
         playback["playing"] = body["action"] != "stop"
@@ -54,8 +56,8 @@ def resume(browser, button, *, native=True):
         # The speaker relay advances the book independently of the phone.
         playback["playing"] = True
     else:
-        assert page.evaluate("calls") == [["media_player", "play_media", dict(
-            entity_id=MA, media_content_type="music", media_content_id=SOURCE)]]
+        # The load ends the old stream by itself. The monitor holds the new one for a moment.
+        assert page.evaluate("calls") == [HELD]
     page.evaluate("Object.values(hass.states).forEach(s => s.state = 'playing')")
     frame.locator("#toggle[aria-label=Pause]:enabled").wait_for()
     assert frame.locator("#level").is_enabled()
@@ -247,8 +249,7 @@ def staged(browser):
     frame.locator("#outputs button", has_text="Speaker A").tap()
     page.wait_for_function("calls.length === 1")
     assert requests[0]["stage"] is True
-    domain, service, data = LOAD
-    assert page.evaluate("calls") == [[domain, service, dict(data, extra=dict(biblo_start=STAGE))]]
+    assert page.evaluate("calls") == [HELD]
     page.evaluate("Object.values(hass.states).forEach(s => s.state = 'paused')")
     page.wait_for_timeout(150)
     assert len(requests) == 1 and frame.locator("#stop").is_enabled()

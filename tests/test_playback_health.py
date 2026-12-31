@@ -231,6 +231,18 @@ class Source(unittest.TestCase):
         self.assertTrue(self.sample(9))
         self.assertNotIn("502", self.logs.getvalue())
 
+    def test_a_new_meter_is_silent_and_a_missing_one_unavailable(self):
+        state = dict(loaded=True, playing=True, position=500, duration=7200)
+        new = dict(updated_at=100, last_signal_at=None, packets=20, dropped=0)
+        for data, line in ((new, "silent so far"), ({}, "audio meter unavailable"),
+                           (dict(new, updated_at=90), "audio meter unavailable"),
+                           (dict(new, last_signal_at=101), "audio meter unavailable")):
+            progress = Progress()
+            for _ in range(2):
+                self.assertFalse(progress.observe(state, data, 100, 0))
+            self.assertEqual(self.logs.getvalue(), f"GO! source {line}.\n")
+            self.logs.truncate(self.logs.seek(0))
+
     def test_real_sender_meter_with_synthetic_pcm(self):
         # Exercise the actual sender's clock and atomic meter format. The
         # sink is a mock, and the samples are synthetic impulses and zeroes.

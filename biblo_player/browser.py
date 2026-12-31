@@ -318,7 +318,9 @@ class Browser:
             stack.push_async_callback(_end, process)
             self.processes.append(process)
 
+        # Nothing in this container could give it a higher priority. Each attempt only logs an error.
         await run("pulseaudio", "-n", "--daemonize=no", "--exit-idle-time=-1", "--disable-shm=yes",
+                  "--high-priority=no", "--realtime=no", "--log-level=error",
                   f"--load=module-native-protocol-unix socket={audio} auth-anonymous=1",
                   "--load=module-null-sink sink_name=biblo rate=44100 channels=2 format=s16le")
         async with asyncio.timeout(10):

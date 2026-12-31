@@ -1,4 +1,4 @@
-"""Carry a login over from version 2.0, which kept it in Firefox. Remove in the next version."""
+"""Carry a login over from version 2.0, which kept it in Firefox. Remove in version 2.2."""
 from contextlib import closing
 import shutil
 import sqlite3

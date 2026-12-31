@@ -4,6 +4,7 @@ import asyncio
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 import io
+from itertools import product
 import json
 from pathlib import Path
 import sys
@@ -439,6 +440,13 @@ class Start(CastFixture):
                 self.g.message("stage", KEY, 0)
                 self.assertIn(("skip", KEY), self.sent)
                 self.assertFalse(self.calls)
+        for state in ("buffering", "playing", "paused"):
+            # Cast knows of a stream before HA does.
+            self.reset()
+            await self.packet("buffering")
+            await self.packet(state)
+            self.g.message("stage", KEY, 0)
+            self.assertIn(("skip", KEY), self.sent, state)
 
     async def test_skip_before_acting_only(self):
         for fault in (
@@ -555,7 +563,9 @@ class Start(CastFixture):
                 self.call()
             await self.wait(lambda: not self.g.stage)
             self.assertEqual(len(self.calls), 1, fault)
-            self.assertNotIn(("started", KEY), self.sent, fault)
+            # The speaker stays paused, so the shelf must never go on as if it played.
+            self.assertIn(("cancel", KEY), self.sent, fault)
+            self.assertFalse({"started", "skip"}.intersection(msg[0] for msg in self.sent), fault)
             self.o.receiver = self.sid[:3]
             self.o.closed = False
             self.o._socket_client.app_namespaces = [self.o.namespace]
@@ -877,3 +887,356 @@ class Start(CastFixture):
             self.assertEqual(events.count(verb), 1)
             self.assertNotIn(("started", KEY), self.sent)
             self.o._socket_client.send_message = send
+
+
+class StartOverPaused(Start):
+    """All of the above holds just as well with a story of this shelf left paused on the speaker."""
+
+    test_no_eligible_target = None  # See OverPaused.
+
+    def reset(self):
+        super().reset()
+        old = source(AUDIO, "wav", token="f")
+        self.o.started_session = self.o.session = (*self.o.receiver, 71)
+        self.o.url = old
+        self.g.cast[AUDIO] = self.o.latest = "paused", old, self.o.session
+        self.ha("paused", url=old)
+        self.sent.clear()
+
+
+class OverPaused(CastFixture):
+    """How a load replaces a story left paused there.
+
+    HA's reports are as recorded from a real fast output. What Cast itself says until
+    the new stream shows is not on record, so any plausible order must do.
+    """
+
+    # The receiver's report comes from N, Music Assistant's from M. The new stream shows at the bar.
+    RECORDED = (
+        "N idle new, M idle old | M playing new, N buffering new, N playing new",
+        "N idle new, M idle old | N buffering new, N playing new, M playing new",
+        "N idle old, M idle old, M idle new, N idle new, M idle new | "
+        "N buffering new, M playing new, N playing new",
+    )
+    CAST = (
+        "",
+        "ended INTERRUPTED",
+        "loading",
+        "loading INTERRUPTED, loading INTERRUPTED",
+        "ended CANCELLED, loading CANCELLED",
+        "loading INTERRUPTED, ended INTERRUPTED",
+    )
+
+    async def story(self, shelf="Biblo GO!", media_title="En bog - Biblo GO!", seen=True):
+        """A story has played for a while, and was then paused. The monitor may have started since."""
+        self.reset()
+        self.old = source(AUDIO, "wav", token="f")
+        self.shelf, self.title = shelf, media_title
+        for title, state in ((shelf, "playing"), (media_title, "playing"), (media_title, "paused")):
+            media = dict(contentId=self.old, metadata=dict(title=title, albumName=shelf))
+            if seen:
+                await self.say(mediaSessionId=71, playerState=state.upper(), currentTime=0, media=media)
+            for entity in (NATIVE, AUDIO):
+                self.report(entity, state, "old")
+            if seen and title == shelf == "Biblo GO!":
+                # The monitor guards this shelf's own story until its pause.
+                self.g.message("arm", "c" * 24, AUDIO)
+        self.assertIsNone(self.g.session)
+
+    async def say(self, **row):
+        self.o.receive_message(MSG, {"type": "MEDIA_STATUS", "requestId": 0, "status": [row]})
+        await asyncio.sleep(0)
+
+    def report(self, entity, state, which, volume=0.06):
+        shelf = self.shelf if which == "old" else "Biblo GO!"
+        attrs = dict(source=shelf, media_content_id=URI if shelf == "Biblo GO!" else "another", group_members=[])
+        if entity == NATIVE:
+            attrs = dict(app_id=RECEIVER["app_id"], app_name="Music Assistant", volume_level=volume,
+                         is_volume_muted=False, media_content_id=self.old if which == "old" else self.url,
+                         media_title=self.title if which == "old" else shelf, media_album_name=shelf)
+        stamp = datetime.now(timezone.utc)
+        self.g.update(entity, dict(state=state, attributes=attrs, last_updated=stamp.isoformat()), stamp.timestamp())
+
+    async def replay(self, cast, recorded, cast_first=True):
+        """Replace the paused story by the new stream."""
+        ends, shows = recorded.split(" | ")
+        for hints, reports in ((cast, ends), ("BUFFERING, PLAYING", shows)):
+            for part in (hints, reports) if cast_first else (reports, hints):
+                for word in filter(None, part.split(", ")):
+                    what, *rest = word.split()
+                    if part is reports:
+                        self.report({"N": NATIVE, "M": AUDIO}[what], *rest)
+                    elif what in ("BUFFERING", "PLAYING"):
+                        await self.packet(what)
+                    else:
+                        loading = dict(extendedStatus=dict(playerState="LOADING", media=item(self.url)))
+                        await self.say(mediaSessionId=71, playerState="IDLE", **(loading if what == "loading" else {}),
+                                       **(dict(idleReason=rest[0]) if rest else {}))
+
+    async def test_the_new_stream_is_held_like_one_on_an_idle_speaker(self):
+        for shelf, cast, recorded, cast_first in product(
+                ("Biblo GO!", "Biblo GO! 2"), self.CAST, self.RECORDED, (True, False)):
+            with self.subTest(shelf=shelf, cast=cast, recorded=recorded, cast_first=cast_first):
+                await self.story(shelf)
+                self.g.message("stage", KEY, 0)
+                self.assertEqual(self.sent[-1], ("listening", KEY))
+                self.call()
+                await self.replay(cast, recorded, cast_first)
+                await self.wait(lambda: self.calls)
+                self.assertEqual(self.calls[0][2], dict(type="PAUSE", sessionId="app", mediaSessionId=72, requestId=100))
+                stamp = self.ha("paused")
+                await self.packet("paused", request=100, pos=0.21)
+                await self.wait(lambda: ("staging", KEY, stamp) in self.sent)
+                self.g.message("proceed", KEY)
+                await self.wait(lambda: len(self.calls) == 2)
+                self.assertEqual(self.calls[1][2]["type"], "PLAY")
+                self.ha("playing")
+                await self.packet("playing", pos=0.4)
+                await self.wait(lambda: ("started", KEY) in self.sent)
+                self.assertTrue(self.g.matches(KEY, "playing"))
+                self.assertEqual(self.g.cast[AUDIO], ("playing", self.url, self.sid))
+
+    async def test_which_paused_player_a_start_may_replace(self):
+        async def none():
+            pass
+
+        async def receiver(**attrs):
+            self.g.states[NATIVE]["attributes"].update(attrs)
+
+        async def ended(entity):
+            self.g.states[entity]["state"] = "idle"
+
+        async def reconnected():
+            self.o.new_connection_status(SimpleNamespace(status="CONNECTED"))
+            self.o.new_cast_status(SimpleNamespace(**RECEIVER))
+            await asyncio.sleep(0)
+
+        async def armed():
+            self.g.session = SimpleNamespace(player=MINI)
+
+        async def grouped():
+            self.g.states[AUDIO]["attributes"]["group_members"] = [AUDIO, MINI]
+
+        async def taken():
+            await self.packet("paused", mid=73, url=source(AUDIO, "wav", token="c"))
+
+        async def resumed():
+            await self.say(mediaSessionId=71, playerState="PLAYING")
+
+        for shelf in ("Biblo GO!", "Biblo GO! 2"):
+            for change, answer in (
+                (none, "listening"),
+                (reconnected, "listening"),
+                (lambda: ended(AUDIO), "skip"),
+                (lambda: ended(NATIVE), "skip"),
+                (lambda: receiver(app_id="other"), "skip"),
+                # A paused track of Music Assistant's own queue. Nobody has tried a hold after one.
+                (lambda: receiver(media_content_id="http://192.0.2.10:8097/single/a/b/c/d.flac"), "skip"),
+                (lambda: receiver(media_content_id=None), "skip"),
+                (armed, "skip"),
+                (grouped, "skip"),
+                (taken, "skip"),
+                # The other shelf's story is unknown to this observer, which HA then has to tell.
+                (resumed, "skip" if shelf == "Biblo GO!" else "listening"),
+            ):
+                await self.story(shelf)
+                await change()
+                self.g.message("stage", KEY, 0)
+                self.assertIn((answer, KEY), self.sent, (shelf, change))
+                self.assertEqual(bool(self.g.stage), answer == "listening")
+                self.g.session = None
+        self.g.offline()
+
+    async def test_the_old_story_may_still_report_until_the_load_reaches_it(self):
+        for when in ("waiting", "loading"):
+            await self.story()
+            self.g.message("stage", KEY, 0)
+            if when == "loading":
+                self.call()
+            self.report(NATIVE, "paused", "old", volume=0.1)
+            self.report(AUDIO, "paused", "old")
+            await self.say(mediaSessionId=71, playerState="PAUSED", currentTime=8)
+            self.assertEqual(self.g.stage.phase, when)
+            if when == "waiting":
+                self.call()
+            await self.replay(self.CAST[2], self.RECORDED[0])
+            await self.wait(lambda: self.calls)
+        self.g.offline()
+
+    async def test_the_old_story_is_never_held(self):
+        # It resumes close to its beginning, before it got its title.
+        for seen, loading in product((True, False), (False, True)):
+            await self.story(media_title="Biblo GO!", seen=seen)
+            self.g.message("stage", KEY, 0)
+            self.assertEqual(self.sent[-1], ("listening", KEY))
+            if loading:
+                self.call()
+            await self.say(mediaSessionId=71, playerState="PLAYING", currentTime=0.05, media=item(self.old))
+            self.report(NATIVE, "playing", "old")
+            self.report(AUDIO, "playing", "old")
+            self.assertIn(("skip", KEY), self.sent, (seen, loading))
+            self.assertIsNone(self.g.stage)
+            self.assertFalse(self.calls)
+
+    async def test_a_load_that_cannot_be_followed_goes_on_without_the_hold(self):
+        """Over a paused story it is as slow as it would have been. From an idle speaker the start ends."""
+        async def tapped():
+            await self.say(mediaSessionId=71, playerState="PLAYING", currentTime=8)
+
+        async def played():
+            self.report(NATIVE, "playing", "old")
+
+        async def lost():
+            self.g.update(NATIVE, dict(state="unavailable"), time.time())
+
+        async def late():
+            self.g.update(NATIVE, dict(state="idle"), time.time() - 4)
+
+        async def gone():
+            self.g.update(NATIVE, None, time.time())
+
+        async def ends():
+            await self.replay("", self.RECORDED[0].replace("N playing new", "M idle new"))
+
+        async def paused():
+            await self.packet("buffering")
+            await self.packet("paused")
+
+        async def shown_paused():
+            self.report(NATIVE, "buffering", "new")
+            self.report(NATIVE, "paused", "new")
+
+        async def mp3():
+            self.url = source(AUDIO, "mp3")
+            await self.packet("playing")
+
+        async def slow():
+            self.g.stage.until = time.monotonic() - 0.1
+
+        async def louder():
+            self.call("volume_set", NATIVE)
+
+        async def quieter():
+            self.call("volume_down")
+
+        async def music_elsewhere():
+            self.call(player=MINI, tag=None, uri="spotify://track/test")
+
+        async def source_elsewhere():
+            self.call("select_source", MINI)
+
+        async def disconnected():
+            self.g.offline()
+
+        async def replaced():
+            self.g.devices[AUDIO] = SimpleNamespace(connection="other", closed=False)
+
+        async def ended():
+            self.g.states[NATIVE]["state"] = "unknown"
+            self.call()
+
+        async def delayed():
+            self.g.stage.created -= 5
+            self.g.command("play_media", {AUDIO}, False, time.time() - 2, tag=KEY)
+
+        async def early():
+            self.g.command("play_media", {AUDIO}, False, time.time() - 0.5, tag=KEY)
+
+        async def twice():
+            self.call()
+
+        async def another():
+            self.g.cast.clear()
+            self.report(NATIVE, "paused", "new")
+            self.call()
+
+        async def paused_first():
+            self.report(NATIVE, "paused", "new")
+
+        async def silent_again():
+            await self.packet("buffering")
+            await self.packet("idle")
+
+        async def fail(*_):
+            raise ConnectionError
+
+        story, either = (tapped, played), (lost, late, gone, slow, louder, quieter, music_elsewhere,
+                                           source_elsewhere, disconnected, replaced)
+        before, during = (ended, delayed, early, "identity", "error"), (ends, paused, shown_paused, mp3, twice)
+        for old, loading, faults in ((True, False, (*story, *either, *before, another)),
+                                     (True, True, (*story, *either, *during)),
+                                     (False, False, (*either, *before)),
+                                     (False, True, (*either, *during, paused_first, silent_again))):
+            for fault in faults:
+                await self.story() if old else self.reset()
+                self.link.identity = AsyncMock(return_value=fault != "identity",
+                                               side_effect=fail if fault == "error" else None)
+                self.g.message("stage", KEY, 0)
+                if loading:
+                    self.call()
+                if callable(fault):
+                    await fault()
+                await self.wait(lambda: not self.g.stage)
+                answers = [verb for verb, key, *_ in self.sent if key == KEY]
+                skipped = old or fault in (slow, mp3)
+                self.assertEqual(answers, ["listening", "skip" if skipped else "cancel"], (old, loading, fault))
+                self.assertFalse(self.calls, fault)
+                self.g.devices[AUDIO] = self.o
+
+    async def test_the_book_does_not_wait_long_for_a_stream_that_never_shows(self):
+        for old, limit in ((True, 3), (False, 8)):
+            await self.story() if old else self.reset()
+            self.g.message("stage", KEY, 0)
+            self.assertAlmostEqual(self.g.stage.until - time.monotonic(), 8, delta=0.3)
+            self.call()
+            self.assertAlmostEqual(self.g.stage.until - time.monotonic(), limit, delta=0.3)
+        self.g.offline()
+
+    async def test_somebody_else_still_ends_the_start(self):
+        def grouped():
+            self.g.states[AUDIO]["attributes"]["group_members"] = [AUDIO, MINI]
+            self.report(NATIVE, "paused", "old")
+
+        def sleep():
+            self.g.stage.deadline = time.time() + 0.05
+
+        for loading, fault in product((False, True), (
+                lambda: self.call("media_stop"), lambda: self.call("media_play", NATIVE), lambda: self.call(tag=None),
+                # A group, a moved queue or an unknown target can concern this speaker too.
+                lambda: self.call("join", MINI), lambda: self.call("unjoin", MINI),
+                lambda: self.call("transfer_queue", MINI), lambda: self.call("media_stop", "all"),
+                lambda: self.call(player="all", tag=None),
+                grouped, sleep, lambda: self.g.message("arm", "b" * 24, MINI))):
+            await self.story()
+            self.g.message("stage", KEY, 0)
+            if loading:
+                self.call()
+            fault()
+            if fault == sleep:
+                await self.wait(lambda: not self.g.stage)
+            self.assertIsNone(self.g.stage)
+            self.assertIn(("cancel", KEY), self.sent)
+            self.assertNotIn(("skip", KEY), self.sent)
+            self.assertFalse(self.calls)
+
+    async def test_the_old_story_keeps_its_slow_pace_until_the_load_ends_it(self):
+        await self.story()
+        feed = self.sent[-1]
+        self.assertEqual(feed[0], "hold_pcm")
+        self.g.message("stage", KEY, 0)
+        self.g.renew_pause()
+        self.report(NATIVE, "paused", "old", volume=0.1)
+        # The phone was lost before its load.
+        self.g.stage.until = time.monotonic() - 0.1
+        await self.wait(lambda: not self.g.stage)
+        self.g.renew_pause()
+        pace = [msg for msg in self.sent if msg[0].endswith("_pcm")]
+        self.assertEqual(pace[-2:], [feed, feed])
+        self.assertNotIn(("flow_pcm", feed[1]), pace)
+        self.g.message("stage", KEY, 0)
+        self.call()
+        await self.replay(self.CAST[2], self.RECORDED[1])
+        self.assertIn(("end_pcm", feed[1]), self.sent)
+        self.assertEqual([msg[0] for msg in self.sent if msg[0].endswith("_pcm")][-1], "begin_pcm")
+        await self.wait(lambda: self.calls)
+        self.g.offline()

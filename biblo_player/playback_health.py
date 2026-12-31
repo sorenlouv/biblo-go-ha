@@ -175,7 +175,10 @@ class Progress:
             self.reset()
             return False
         if not fresh(data, now):
-            self.log("audio meter unavailable")
+            # A meter that has started with Firefox has yet to hear anything.
+            new = data.get("last_signal_at") is None and fresh(
+                dict(data, last_signal_at=data.get("updated_at")), now)
+            self.log("silent so far" if new else "audio meter unavailable")
             # Lack of evidence restarts the silence window. A gap cannot
             # erase playback already verified on this unchanged book.
             self.since = None

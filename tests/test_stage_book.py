@@ -4,12 +4,13 @@ import json
 import sys
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from playwright.sync_api import sync_playwright
 
 from player import BOOK, FakeLink, Guard, LOAN, MINI, NATIVE, NEST, OTHER, OTHER_LOAN, PlayerFixture, pair, source, until
 from rescue import Rescue
+from shelf import FAST_REUSE
 import volume_ui
 
 
@@ -234,6 +235,30 @@ class StagedBook(PlayerFixture):
         await self.s.play(dict(action="stop"))
         self.assertIsNone(self.r.binding)
 
+    async def test_stop_ends_the_wait_for_the_monitor(self):
+        self.r.send = lambda *args: self.sent.append(args)
+        request = asyncio.create_task(self.prepare())
+        await until(lambda: self.sent)
+        await self.s.play(dict(action="stop"))
+        self.assertEqual(await request, {"error": "changed"})
+
+    async def test_a_monitor_that_does_not_answer_costs_only_the_hold(self):
+        self.r.send = lambda *args: self.sent.append(args)
+        began = time.monotonic()
+        reply = await self.prepare()
+        self.assertLess(time.monotonic() - began, 2)
+        self.assertNotIn("stage", reply)
+        (_, key, _), withdrawn = self.sent
+        self.assertEqual(withdrawn, ("cancel", key))
+        # Its late answers no longer count.
+        for late in (("listening", key), ("staging", key, time.time()), ("started", key), ("cancel", key)):
+            self.r.message(*late)
+        self.assertEqual(len(self.sent), 2)
+        self.r.send = self.send
+        self.assertEqual((await self.redeem(reply)).status, 200)
+        self.assertTrue(await self.playing())
+        self.assertEqual(self.saved(), 610)
+
     async def test_resume_open_sample_after_search_has_changed(self):
         self.s.current = dict(BOOK, sample=True)
         self.s.loan = None
@@ -246,6 +271,14 @@ class StagedBook(PlayerFixture):
         self.assertEqual(result.status, 200)
         self.assertTrue(await self.playing())
         self.assertEqual(self.saved(), 610)
+
+    def show(self, g, link):
+        """What the monitor sees on the speaker before the load."""
+        g.report(NEST, "away", "", ())
+        g.online(link, {NEST: {"state": "idle"}, NATIVE[NEST]: {"state": "off"}})
+
+    def end(self, g):
+        """What the load does to that, before its own stream shows."""
 
     async def test_real_private_pipe_handoff_to_recovery(self):
         # Keep the actual shelf, timer, IPC and guard. Only the two external
@@ -275,8 +308,7 @@ class StagedBook(PlayerFixture):
         g.devices[NEST] = SimpleNamespace(transport=transmit, publish_title=publish,
                                           connection="connection", closed=False)
         link = FakeLink(g, NEST)
-        g.report(NEST, "away", "", ())
-        g.online(link, {NEST: {"state": "idle"}, NATIVE[NEST]: {"state": "off"}})
+        self.show(g, link)
         url = link.url = source(NEST, "wav")
         sid = link.sid = ("connection", "app", "transport", 8)
 
@@ -292,6 +324,7 @@ class StagedBook(PlayerFixture):
             reply = await self.prepare()
             await until(lambda: g.stage is not None)
             g.command("play_media", {NEST}, False, time.time(), tag=reply["stage"])
+            self.end(g)
             await change("away", "playing")
             redeem = asyncio.create_task(self.redeem(reply))
             await until(lambda: actions == ["PAUSE"])
@@ -348,6 +381,96 @@ class StagedBook(PlayerFixture):
         for args in (dict(stage=False), dict(output=MINI), dict(stage=1)):
             self.assertNotIn("stage", await self.prepare(**args))
         self.assertFalse(self.sent)
+
+
+class OverPausedBook(StagedBook):
+    """The same with this shelf's story left paused there, too long ago to play on in the same stream."""
+    old = source(NEST, "wav", token="b"), ("connection", "app", "transport", 7)
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        await self.s.play(dict(action="resume", output=NEST))
+        await self.move(610)
+        await self.event("playing", "paused")
+        self.s.paused_at -= FAST_REUSE
+        self.sent.clear()
+
+    def show(self, g, link):
+        g.report(NEST, "paused", *self.old)
+        g.online(link, pair(NEST, self.old[0], "paused"))
+
+    def end(self, g):
+        g.report(NEST, "idle", *self.old, reason="INTERRUPTED")
+        for name, row in pair(NEST, self.old[0], "idle").items():
+            g.update(name, row, time.time())
+
+    async def ask(self, **kw):
+        return await super().prepare(**{"pausedId": self.s.timeline_id, "sleepUntil": self.s.sleep_until, **kw})
+
+    async def prepare(self, **kw):
+        reply = await self.ask(**kw)
+        await self.event("paused", "away")
+        await self.event("away", "playing")
+        return reply
+
+    async def test_a_recent_pause_plays_on_without_a_hold(self):
+        self.s.paused_at += FAST_REUSE - 90
+        self.r.binding = self.s.timeline_id, NEST, "b"*24
+        self.s.rescue.confirm = AsyncMock(return_value=True)
+        reply = await self.ask()
+        self.assertTrue(reply["reuse"])
+        self.assertNotIn("stage", reply)
+        self.assertNotIn("stage", [verb for verb, *_ in self.sent])
+
+    async def test_only_the_end_of_the_old_story_is_expected(self):
+        for reports, status in (
+                # As recorded. The monitor may see the new stream before the shelf hears that it plays.
+                (["away", "playing"], 200),
+                (["playing"], 200),
+                (["away", "skip", "playing"], 200),
+                (["skip", "away", "playing"], 200),
+                (["away", "skip"], 409),
+                (["buffering", "away", "skip", "playing"], 409),
+                (["away", "buffering", "away", "skip", "playing"], 409),
+                (["away", "playing", "away"], 409),
+                (["away", "playing", "skip", "away"], 409),
+                (["paused", "away"], 409),
+                (["away", "playing", "paused", "away"], 409)):
+            with self.subTest(reports=reports):
+                reply, before = await self.ask(), "paused"
+                for report in reports:
+                    if report == "skip":
+                        self.r.message("skip", reply["stage"])
+                    else:
+                        await self.event(before, report)
+                        before = report
+                if "skip" not in reports and status == 200:
+                    self.r.message("skip", reply["stage"])
+                began = time.monotonic()
+                self.assertEqual((await self.redeem(reply)).status, status)
+                self.assertLess(time.monotonic() - began, 3)
+                self.assertEqual(await self.playing(), status == 200)
+                self.assertEqual(self.saved(), 610)
+                await self.play("pause")
+                await self.move(610)
+
+    async def test_no_hold_until_the_shelf_has_heard_the_new_stream(self):
+        reply = await self.ask()
+        await self.event("paused", "away")
+        self.r.message("staging", reply["stage"], time.time())
+        self.assertIsNone(self.s.prepared)
+        self.assertNotIn("proceed", [verb for verb, *_ in self.sent])
+        self.assertEqual(self.sent[-1], ("cancel", reply["stage"], ""))
+
+    async def test_the_log_tells_how_long_a_start_took(self):
+        reply = await self.prepare()
+        self.r.message("skip", reply["stage"])
+        await self.redeem(reply)
+        self.assertRegex(self.log[-1], r"^GO! plays \d\.\d s after the phone asked\. "
+                                       r"The speaker began after \d\.\d s\.$")
+        self.log.clear()
+        await self.start()
+        self.assertFalse([line for line in self.log if "asked" in line])
 
 
 class MobileStart(unittest.TestCase):

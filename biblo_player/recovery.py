@@ -112,7 +112,7 @@ class Guard:
 
     def offline(self):
         if self.stage:
-            self.stage.abort("HA disconnected")
+            self.stage.unclear("HA disconnected")
         self.invalidate_start()
         self.cancel("HA disconnected")
         self.end_feed()
@@ -458,7 +458,9 @@ class Guard:
             # MP3 needs enough PCM to emit whole encoder frames. Don't
             # change the feed for HLS or an untested receiver/codec pair.
             hold = None
-            if matches and raw == "paused" and not (self.stage and player == FAST):
+            # A staged start pauses its own stream for a moment. The story it replaces keeps its pace.
+            staged = self.stage and player == FAST and url != self.stage.old
+            if matches and raw == "paused" and not staged:
                 if player == FAST and url.endswith(".wav"):
                     hold = "hold_pcm"
                 elif url.endswith(".mp3"):

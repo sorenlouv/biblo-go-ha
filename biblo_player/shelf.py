@@ -43,6 +43,7 @@ class Preparation:
     intent: str
     book_id: str | None
     timeline: str
+    asked: float
     ticket: str = field(default_factory=lambda: secrets.token_hex(12))
     expires: float = field(default_factory=lambda: time.monotonic() + TICKET)
     last: float = field(default_factory=time.time)
@@ -73,7 +74,9 @@ class Preparation:
                     self.stage_done.is_set() and not self.binding):
                 self.expires = 0
             self.pause_at = stamp
-        elif state == "paused" or (state == "away" and (self.connected or self.binding or self.stage)):
+        elif state == "paused" or (state == "away" and (self.connected or self.binding or self.stage and (
+                # The load ends a story paused there. Any other end is that of the new stream.
+                message["before"] != "paused" or self.pause_at is not None))):
             self.expires = 0
         elif state == "away":
             self.away = True
@@ -304,7 +307,7 @@ class Shelf:
         p = self.prepared
         if not p or not p.stage or p.stage != key:
             return
-        if (self.timeline_id == p.timeline and not p.away
+        if (self.timeline_id == p.timeline
                 and time.monotonic() < p.expires and not p.stage_done.is_set()
                 and (not self.sleep_until or time.time() < self.sleep_until)):
             if verb == "listening" and not p.registered.is_set():
@@ -314,7 +317,7 @@ class Shelf:
                 p.registered.set()
                 p.stage_done.set()
                 return
-            if (verb == "staging" and p.expected_pause is None
+            if (verb == "staging" and not p.away and p.expected_pause is None
                     and type(value) in (float, int) and 0 < value <= time.time() + 2
                     and (p.pause_at == value or p.pause_at is None and p.last < value)):
                 p.expected_pause = value
@@ -567,6 +570,7 @@ class Shelf:
                 and abs(pos - state["position"]) < 1)
 
     async def prepare(self, page, data, serial):
+        asked = time.monotonic()
         output, intent = data["output"], data["intent"]
         book_id = data.get("id")
         binding = None
@@ -615,7 +619,7 @@ class Shelf:
         await self.pause(page)
         if serial != self.serial:
             return fail("changed")
-        p = self.prepared = Preparation(output, intent, book_id, self.timeline_id, binding=binding)
+        p = self.prepared = Preparation(output, intent, book_id, self.timeline_id, asked, binding=binding)
         if not browser.starting.done():
             p.expires += COLD
         p.expiry = asyncio.get_running_loop().call_at(p.expires, self.discard, p)
@@ -629,15 +633,18 @@ class Shelf:
         if book and not self.reusable(book, sample):
             p.opening = self.begin(book, sample, restart=intent == "restart")
         reply = {"ticket": p.ticket, "reuse": bool(binding), "sleepUntil": self.sleep_until}
-        if (data.get("stage") is True and output == FAST and not paused_id):
+        if data.get("stage") is True and output == FAST and not binding:
             p.stage = reply["stage"] = secrets.token_hex(12)
             self.rescue.send("stage", p.stage, self.sleep_until or 0)
             # Do not let HA's service event overtake the permission on the
-            # monitor. A missing acknowledgement cannot authorise a hold.
+            # monitor. A missing acknowledgement cannot authorise a hold, so
+            # the book starts without one.
             try:
                 await asyncio.wait_for(p.registered.wait(), .4)
             except TimeoutError:
-                self.discard(p)
+                self.rescue.send("cancel", p.stage)
+                p.stage = None
+                del reply["stage"]
             if p is not self.prepared:
                 return fail("changed")
         return web.json_response(reply)
@@ -1086,6 +1093,7 @@ class Shelf:
             if p is not self.prepared or p.away or time.monotonic() >= p.expires:
                 self.discard(p)
                 return fail("changed")
+            began = time.monotonic()
         else:
             error = await self.refusal(action, data)
             if error is not None:
@@ -1172,6 +1180,9 @@ class Shelf:
                     self.link = self.pending
                     if self.cancelled or self.link.held:
                         await self.pause(self.page)
+                    elif p:
+                        print(f"GO! plays {time.monotonic() - p.asked:.1f} s after the phone asked. "
+                              f"The speaker began after {began - p.asked:.1f} s.")
                     if self.was_playing:
                         self.queue.failed = False
                 elif action == "prepare":

@@ -1,3 +1,8 @@
+## 2.1.1
+
+- En bog starter nu også hurtigt, når højttaleren står på pause. Det gælder den højttaler, der er sat til hurtig start.
+- Loggen viser, hvor længe en bog var om at starte.
+
 ## 2.1.0
 
 - Boghylden vises med det samme, når du åbner den.

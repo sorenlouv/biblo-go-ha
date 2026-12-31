@@ -1,7 +1,7 @@
 "use strict";
 
-// The HA frontend sends the user's speaker commands. Only an explicit
-// selection of the idle fast output can request a brief hold from the Cast monitor.
+// The HA frontend sends the user's speaker commands. Only an explicit selection of
+// the fast output, with nothing playing there, can request a brief hold from the Cast monitor.
 class Speakers {
   constructor() {
     this.outputs = new Map();
@@ -151,7 +151,7 @@ class Speakers {
     return null;
   }
 
-  async waitFor(state, limit, confirmed, staged = false) {
+  async waitFor(state, limit, confirmed, staged = () => false) {
     const until = Date.now() + limit;
     let pausedAt;
     while (Date.now() < until) {
@@ -159,7 +159,7 @@ class Speakers {
       if (this.isLive(current) && current.state === state && await confirmed()) return true;
       // The guard's hold has a 1.5 s budget. An intervening pause
       // shouldn't leave the shelf waiting out the entire load timeout.
-      if (staged && this.isLive(current) && current.state === "paused") {
+      if (staged() && this.isLive(current) && current.state === "paused") {
         pausedAt ??= Date.now();
         if (Date.now() - pausedAt > 2500) return false;
       } else pausedAt = undefined;
@@ -252,7 +252,7 @@ class Speakers {
     } else if (!this.mayReplace(output, agreed)) throw new Error("cancel");
     const target = paused && this.target(16384); // PLAY
     const stage = !!fast && !document.hidden &&
-      idle(player.state) && idle(receiver?.state);
+      [player, receiver].every(({state}) => idle(state) || state === "paused");
     const start = Date.now();
     const prepared = await prepare(!!target, stage);
     const verify = () => {
@@ -283,8 +283,14 @@ class Speakers {
     // Arm the new book only once startup transients have settled. A load over
     // a paused book has shown only when the receiver plays or buffers again.
     // MA can report sooner, and a paused, idle or closed receiver may still
-    // show the old session or its end, whatever address it names.
-    const old = () => paused && !["playing", "buffering"].includes(this.hass?.states?.[cast]?.state);
+    // show the old session or its end, whatever address it names. Only the
+    // monitor's hold pauses a stream other than the one the load replaced.
+    const replaced = prepared.stage && receiver.state === "paused" && receiver.attributes.media_content_id;
+    const old = () => {
+      const now = this.hass?.states?.[cast];
+      return paused && !["playing", "buffering"].includes(now?.state) &&
+        !(replaced && now?.state === "paused" && now.attributes.media_content_id !== replaced);
+    };
     this.sent = {id:output, until:Date.now() + 15000, old};
     await this.hass.callService("media_player", "play_media", {
       entity_id: this.id, media_content_type: "music", media_content_id: this.source,
@@ -305,7 +311,7 @@ class Speakers {
         throw new Error("changed");
       return !target || !!this.target(16384);
     };
-    if (!await this.waitFor("playing", 15000, ready, !!prepared.stage)) {
+    if (!await this.waitFor("playing", 15000, ready, () => prepared.stage && !old())) {
       verify();
       if (prepared.stage) throw new Error("changed");
       if (!target) await this.stop();

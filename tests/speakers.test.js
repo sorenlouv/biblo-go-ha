@@ -459,17 +459,18 @@ test("uncertain native Play never triggers a retry, recast or cleanup Stop", asy
   }
 });
 
-test("only an idle Speaker A pair can tag one fresh MA load", async () => {
+test("Speaker A tags one fresh MA load unless something plays there", async () => {
+  // The monitor decides whether a paused player shows a story it can replace.
   for (const [room, ma, native, expected] of [
-    [id, "idle", "off", true], [id, "off", "idle", true], [id, "idle", "paused", false],
-    [id, "paused", "off", false], [mini, "idle", "off", false],
+    [id, "idle", "off", true], [id, "off", "idle", true], [id, "paused", "paused", true],
+    [id, "idle", "paused", true], [id, "paused", "off", true], [id, "idle", "playing", false],
+    [id, "buffering", "idle", false], [mini, "idle", "off", false], [mini, "paused", "paused", false],
   ]) {
     const {calls, speakers, hass} = mount({allow:true});
     speakers.id = room;
     const castId = speakers.outputs.get(room).cast;
     hass.states[room] = {state:ma, attributes:{}};
     hass.states[castId] = {state:native, attributes:{}};
-    const key = "a".repeat(24);
     hass.callService = async (domain, service, args) => {
       calls.push(service);
       assert.equal(domain, "media_player");
@@ -485,6 +486,124 @@ test("only an idle Speaker A pair can tag one fresh MA load", async () => {
       return {ticket:"book", stage:stage ? key : undefined};
     }), true);
     assert.deepEqual(calls, ["play_media"]);
+  }
+});
+
+const key = "a".repeat(24);
+
+// This shelf's own story, or another's, is paused on Speaker A. One load replaces it.
+function overPaused({other, hidden = false, skew = {ms:0}} = {}) {
+  class Clock extends Date { static now() { return Date.now() + skew.ms; } }
+  const page = {hidden};
+  const {calls, speakers, hass} = mount({globals:{Date:Clock, document:page}});
+  Object.assign(hass.states, {[id]:biblo("paused"), [castAudio]:cast("paused")});
+  if (other) {
+    hass.states[id].attributes.source = hass.states[castAudio].attributes.media_title = "Biblo GO! 2";
+  }
+  hass.callService = async (domain, service, args) => {
+    calls.push(args.extra ? [service, args.entity_id, args.extra.biblo_start] : [service, args.entity_id]);
+  };
+  const show = state => Object.assign(hass.states, {[id]:biblo(state), [castAudio]:cast(state, id, fresh)});
+  const user = {action:1};
+  const connect = (reply = {ticket:"book", stage:key}) => {
+    const start = speakers.connect(async (paused, stage) => {
+      assert.equal(stage, !page.hidden);
+      return typeof reply === "function" ? reply(page) : reply;
+    }, () => user.action === 1);
+    start.catch(() => {});
+    return start;
+  };
+  return {calls, speakers, hass, user, skew, show, connect};
+}
+
+test("one tagged load replaces a paused story, and the page waits through the hold", () =>
+  Promise.all([false, true].map(async other => {
+    const {calls, hass, skew, show, connect} = overPaused({other});
+    const start = connect();
+    assert.ok(await until(() => calls.length));
+    // The old story can show for longer than a hold may last. That is no failed hold.
+    skew.ms += 3000;
+    await ticks();
+    hass.states[castAudio] = cast("idle", id, fresh);
+    hass.states[id] = biblo("idle");
+    await ticks();
+    show("playing");
+    show("paused");
+    skew.ms += 1000;
+    await ticks();
+    show("playing");
+    assert.equal(await start, true);
+    assert.deepEqual(calls, [["play_media", id, key]]);
+  })));
+
+test("a hold over a paused story that never ends is given up early, without another command", () =>
+  Promise.all([false, true].map(async other => {
+    const {calls, skew, show, connect} = overPaused({other});
+    const start = connect();
+    assert.ok(await until(() => calls.length));
+    show("paused");
+    await ticks();
+    skew.ms = 2600;
+    await assert.rejects(start, /changed/);
+    assert.deepEqual(calls, [["play_media", id, key]]);
+  })));
+
+test("Stop during a held load over a paused story reaches the new stream at once, never the old one", () =>
+  Promise.all(["paused", "playing", "buffering"].map(async held => {
+    const {calls, speakers, hass, user, show, connect} = overPaused();
+    const start = connect();
+    assert.ok(await until(() => calls.length));
+    user.action = 2;
+    const wanted = () => user.action === 2;
+    await speakers.stop(wanted);
+    // The old story, and its end under either address, as recorded.
+    for (const [ma, receiver] of [["paused", cast("paused")], ["paused", cast("idle")],
+      ["paused", cast("idle", id, fresh)], ["idle", cast("idle", id, fresh)]]) {
+      Object.assign(hass.states, {[id]:biblo(ma), [castAudio]:receiver});
+      await ticks();
+      assert.deepEqual(calls, [["play_media", id, key]]);
+    }
+    show(held);
+    assert.ok(await until(() => calls.length > 1));
+    await ticks();
+    assert.deepEqual(calls, [["play_media", id, key], ["media_stop", id]]);
+    assert.equal(speakers.sent, null);
+    show("playing");
+    await assert.rejects(start, /cancel/);
+  })));
+
+test("without a hold from the shelf, a load over a paused story is an ordinary one", async () => {
+  for (const [options, reply] of [[{hidden:true}, {ticket:"book"}], [{}, {ticket:"book"}]]) {
+    const {calls, show, connect} = overPaused(options);
+    const start = connect(reply);
+    assert.ok(await until(() => calls.length));
+    show("playing");
+    assert.equal(await start, true);
+    assert.deepEqual(calls, [["play_media", id]]);
+  }
+});
+
+test("a paused story stays where it is when its start is refused or no longer the same", async () => {
+  for (const [reply, reason] of [
+    [{ticket:"book", stage:"x"}, /changed/],
+    [{ticket:"book", reuse:true, stage:key}, /changed/],
+    [{native:true, stage:key}, /changed/],
+    [page => { page.hidden = true; return {ticket:"book", stage:key}; }, /changed/],
+    [() => { throw new Error("changed"); }, /changed/],
+  ]) {
+    const {calls, connect} = overPaused();
+    await assert.rejects(connect(reply), reason);
+    assert.deepEqual(calls, []);
+  }
+  for (const change of [
+    ({hass}) => { hass.states[castAudio] = cast("playing"); },
+    ({hass}) => { hass.states[castAudio] = {state:"playing", attributes:{app_name:"Music Assistant", media_title:"Notice"}}; },
+    ({hass}) => { hass.states[id] = {...hass.states[id], last_changed:"later"}; },
+    ({user}) => { user.action = 2; },
+  ]) {
+    const pending = overPaused();
+    await assert.rejects(pending.connect(() => { change(pending); return {ticket:"book", stage:key}; }), /changed|cancel/);
+    assert.deepEqual(pending.calls, []);
   }
 });
 
@@ -521,6 +640,24 @@ test("an interrupted staging hold exits early without touching the paused speake
   assert.deepEqual(calls, ["play_media"]);
 });
 
+test("an ordinary start waits out a pause of any length", async () => {
+  const skew = {ms:0};
+  class Clock extends Date { static now() { return Date.now() + skew.ms; } }
+  const {calls, speakers, hass} = mount({globals:{Date:Clock}});
+  hass.callService = async (domain, service) => {
+    calls.push(service);
+    hass.states[id] = biblo("paused");
+    hass.states[castAudio] = cast("paused");
+  };
+  const start = speakers.connect(async () => ({ticket:"book"}));
+  await ticks();
+  skew.ms = 3000;
+  await ticks();
+  settled(hass);
+  assert.equal(await start, true);
+  assert.deepEqual(calls, ["play_media"]);
+});
+
 async function until(done, limit = 2000) {
   for (const end = Date.now() + limit; !done() && Date.now() < end;)
     await new Promise(resolve => setTimeout(resolve, 10));
@@ -535,12 +672,13 @@ const settled = hass => {
 
 // MA has accepted play_media. The receiver is still launching when Stop arrives.
 // With over, the load replaces a book that has been paused for a while.
-async function stopWhileConnecting({over, ...options} = {}, before) {
+async function stopWhileConnecting({over, held, ...options} = {}, before) {
   const {calls, speakers, hass} = mount(options);
   if (over) Object.assign(hass.states, {[id]:{...biblo("paused"), last_changed:"then"}, [castAudio]:over});
   hass.callService = async (domain, service, args) => { calls.push([service, args.entity_id]); };
   const user = {action:1};
-  const start = speakers.connect(async () => ({ticket:"book"}), () => user.action === 1);
+  const reply = {ticket:"book", ...(held ? {stage:key} : {})};
+  const start = speakers.connect(async () => reply, () => user.action === 1);
   start.catch(() => {});
   assert.ok(await until(() => calls.length));
   before?.(hass);
@@ -608,7 +746,7 @@ const reports = (state, receiver) => hass => {
   if (receiver) hass.states[castAudio] = receiver;
 };
 
-for (const [name, over, meanwhile, shows] of [
+for (const [name, over, meanwhile, shows, held] of [
   ["a paused book", cast("paused")],
   ["a paused book whose receiver app has closed", closed, launching],
   // Cast can drop the old session before either player reports the new one,
@@ -625,12 +763,15 @@ for (const [name, over, meanwhile, shows] of [
   ["a paused book on an idle receiver that MA reports first", cast("idle"), reports("buffering", launching)],
   // A paused session that Cast reports late is the old one.
   ["a paused book whose paused session Cast reports late", launching, cast("paused")],
+  ["a paused book that Cast reports late despite a hold", cast("idle", id, fresh), cast("paused"), null, true],
+  // Only a hold can pause the new one.
+  ["a paused book that Cast shows paused elsewhere without a hold", cast("paused"), cast("paused", id, fresh)],
   // The new stream can start to buffer while Cast still names the old address.
   ["a paused book whose new stream buffers under the old address", cast("paused"), null,
     hass => { hass.states[castAudio] = cast("buffering"); }],
   ["an idle speaker"],
 ]) test("Stop during a load over " + name + " waits for the new stream and ends it once", async () => {
-  const {calls, speakers, hass, appear, finish} = await stopWhileConnecting({over});
+  const {calls, speakers, hass, appear, finish} = await stopWhileConnecting({over, held});
   if (meanwhile) {
     if (typeof meanwhile === "function") meanwhile(hass);
     else hass.states[castAudio] = meanwhile;

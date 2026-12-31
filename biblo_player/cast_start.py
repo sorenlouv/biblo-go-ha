@@ -28,6 +28,8 @@ class Startup:
         self.phase = "waiting"
         self.device = guard.devices[FAST]
         self.link = guard.link
+        # The load itself ends this story. Until then it can still report. Never hold it.
+        self.old = self.paused(guard)
         self.url = self.first = self.sid = self.volume = self.ack = None
         self.pause = {}
         self.pause_stamp = None
@@ -38,7 +40,22 @@ class Startup:
         self.task = asyncio.create_task(self.run())
 
     @staticmethod
-    def eligible(g):
+    def paused(g):
+        """The stream of a story that any shelf left paused here. The observer knows only this shelf's own."""
+        player, receiver = (g.states.get(entity, {}) for entity in (FAST, NATIVE))
+        shown = receiver.get("attributes", {})
+        url = shown.get("media_content_id")
+        raw = g.cast.get(FAST, ("away", ""))[:2]
+        if (
+            player.get("state") == receiver.get("state") == "paused"
+            and shown.get("app_id") == MA_APP
+            and valid_url(FAST, url)
+            and (raw[0] in SILENT or raw == ("paused", url))
+        ):
+            return url
+
+    @classmethod
+    def eligible(cls, g):
         return (
             g.link
             and not g.session
@@ -47,8 +64,11 @@ class Startup:
             and g.devices[FAST].connection
             and not g.devices[FAST].closed
             and g.solo(FAST)
-            and all(g.states.get(entity, {}).get("state") in ("idle", "off") for entity in (FAST, NATIVE))
-            and g.cast.get(FAST, ("away",))[0] in SILENT
+            and (
+                all(g.states.get(entity, {}).get("state") in ("idle", "off") for entity in (FAST, NATIVE))
+                and g.cast.get(FAST, ("away",))[0] in SILENT
+                or cls.paused(g)
+            )
         )
 
     def finish(self, result, why=""):
@@ -71,23 +91,38 @@ class Startup:
         if self.guard.feed and self.guard.feed[0] == FAST:
             self.guard.observe(FAST)
 
+    def unclear(self, why):
+        # Over a paused story the hold is an extra. Until our own pause, a start goes on without it.
+        if self.old and self.phase in ("waiting", "loading"):
+            self.finish("skip", why)
+        else:
+            self.abort(why)
+
     def command(self, service, targets, at, tag):
-        if (
-            self.phase == "waiting"
-            and tag == self.key
-            and service == "play_media"
-            and targets == {FAST}
-            and abs(at - time.time()) < 1
-            and at >= self.created - 0.3
-            and self.eligible(self.guard)
-        ):
-            self.phase = "loading"
+        if tag == self.key and service == "play_media" and targets == {FAST}:
+            if (
+                self.phase == "waiting"
+                and abs(at - time.time()) < 1
+                and at >= self.created - 0.3
+                and self.eligible(self.guard)
+                and self.paused(self.guard) == self.old
+            ):
+                self.phase = "loading"
+                if self.old:
+                    # The Cast app is open, so the new stream shows within 1.5 s. The book waits for the answer.
+                    self.until = time.monotonic() + 3
+            else:
+                self.unclear("unexpected load")
         elif (
             not targets
             or targets.intersection((FAST, NATIVE))
             or service in ("join", "unjoin", "select_source", "play_media", "transfer_queue")
         ):
-            self.abort("intervention")
+            elsewhere = targets and not targets.intersection((FAST, NATIVE))
+            if service.startswith("volume_") or elsewhere and service in ("select_source", "play_media"):
+                self.unclear("another command")
+            else:
+                self.abort("intervention")
 
     def change(self, entity, state, at):
         if not self.guard.solo(FAST):
@@ -96,14 +131,14 @@ class Startup:
         if entity not in (FAST, NATIVE):
             return
         if not state or abs(time.time() - at) > 2:
-            self.abort("stale state")
+            self.unclear("stale state")
             return
         status = state.get("state")
         attrs = state.get("attributes", {})
         if self.phase in ("waiting", "loading"):
-            if status in ("idle", "off"):
+            if status in ("idle", "off") or status == "paused" and self.old:
                 if entity in self.active:
-                    self.abort("inactive during load")
+                    self.unclear("inactive during load")
                 return
             self.active.add(entity)
             if (
@@ -122,7 +157,7 @@ class Startup:
                 or entity == FAST
                 and attrs.get("source") != SOURCE_NAME
             ):
-                self.abort("different load")
+                self.unclear("different load")
             return
         # State and attribute updates from HA can straddle the Cast
         # response. Once an entity makes its transition, never let it revert.
@@ -152,22 +187,24 @@ class Startup:
             self.abort("speaker changed")
 
     def packet(self, state, url, sid, start, request):
+        silent = state in SILENT or (state, url) == ("paused", self.old)
         if self.phase == "waiting":
-            if state not in SILENT:
-                self.abort("early stream")
+            if not silent:
+                self.unclear("early stream")
             return
         if self.phase == "loading":
-            if not self.url and state in SILENT:
+            if silent and (self.old or not self.url):
                 return
             if (
                 state not in ("playing", "buffering")
                 or not valid_url(FAST, url)
+                or url == self.old
                 or self.url
                 and self.url != url
                 or self.sid
                 and self.sid != sid
             ):
-                self.abort("unexpected media")
+                self.unclear("unexpected media")
                 return
             if not url.endswith(".wav"):
                 self.finish("skip", "other format")
@@ -233,7 +270,7 @@ class Startup:
         try:
             async with asyncio.timeout(13):
                 if not await self.link.identity(FAST, NATIVE, TARGETS[FAST]):
-                    self.abort("identity")
+                    self.unclear("identity")
                     return
                 await self.wait(lambda: self.first is not None)
                 await self.wait(
@@ -265,16 +302,12 @@ class Startup:
                 await self.wait(lambda: self.matched("playing"))
                 self.finish("started")
         except InterruptedError:
-            if (
-                self.phase in ("loading", "waiting")
-                and g.stage is self
-                and g.link is self.link
-                and time.monotonic() >= self.until
-                and (not self.deadline or time.time() + 0.1 < self.deadline)
-            ):
+            if self.deadline and time.time() + 0.1 >= self.deadline:
+                self.abort("sleep timer")
+            elif self.phase in ("waiting", "loading") and time.monotonic() >= self.until:
                 self.finish("skip", "slow load")
             else:
-                self.abort("incomplete " + self.phase)
+                self.unclear("incomplete " + self.phase)
         except Exception:
             # Never repeat a command, or infer success from a timeout.
-            self.abort("incomplete " + self.phase)
+            self.unclear("incomplete " + self.phase)
