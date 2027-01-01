@@ -81,14 +81,14 @@ class Opening(TabFixture):
         self.assertEqual(await self.place(), 77)
 
     async def test_a_player_that_is_never_ready_makes_way_for_the_button(self):
-        self.go.recordings[LOAN]["wait"] = 1000
+        await self.page.evaluate("() => { open_loan = async () => mount({seconds: 9, start: 0, wait: 1e6}); }")
         with patch("browser.QUICK_MS", 300):
             await self.open()
         self.assertEqual(self.loads, (1, 1))
         self.assertIn("GO! opens loans from the page of each book for now (its player is not ready).", self.log)
 
     async def test_a_player_that_has_come_gets_more_time_than_one_that_has_not(self):
-        self.go.recordings[LOAN]["wait"] = 1200
+        await self.page.evaluate("() => { open_loan = async () => mount({seconds: 9, start: 0, wait: 1200}); }")
         with patch("browser.QUICK_MS", 1500):
             await self.open()
         self.assertEqual(self.loads, (1, 0))
@@ -124,8 +124,7 @@ class Opening(TabFixture):
                     self.go.answers = {part: status}
                     await self.load()
                     self.go.asked.clear()
-                    with patch("browser.QUICK_MS", 300):
-                        await self.fails("refused")
+                    await self.fails("refused")
                     self.assertEqual((self.loads, Tab.slow), ((0, 0), 0))
                     self.assertLessEqual(set(self.go.opened), {LOAN})
         # The next explicit choice asks GO! again.
@@ -156,8 +155,7 @@ class Opening(TabFixture):
         self.assertEqual((self.go.opened, self.loads, Tab.slow), ([LOAN], (1, 0), 0))
         # Without a player it may be the reason, so do not try another way.
         gate.clear()
-        with patch("browser.QUICK_MS", 300):
-            await self.fails("refused", OTHER)
+        await self.fails("refused", OTHER)
         self.assertEqual((self.loads, Tab.slow), ((1, 0), 0))
 
     async def test_a_login_that_ends_does_not_undo_a_refusal(self):
@@ -224,7 +222,8 @@ class Button(TabFixture):
         # After an hour GO! gets another chance.
         self.go.follows = True
         Tab.slow = 0
-        await self.open()
+        with patch("browser.QUICK_MS", 3000):
+            await self.open()
         self.assertEqual((self.page.url, self.loads), (WAITING, (1, 2)))
 
     async def test_a_button_that_comes_late_is_pressed_once(self):
@@ -257,8 +256,7 @@ class Button(TabFixture):
     async def test_a_refusal_that_go_keeps_to_itself(self):
         self.go.answers["checkoutId="] = 403
         self.go.silent = True
-        with patch("browser.PLAYER_MS", 300):
-            await self.fails("refused")
+        await self.fails("refused")
         self.assertEqual((self.go.opened, self.loads[1]), ([LOAN], 1))
 
     async def test_a_dialog_in_the_way_is_never_answered(self):

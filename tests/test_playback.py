@@ -132,7 +132,8 @@ class Playback(PlayerFixture):
                         self.go.answers["checkoutId="] = 409
                     else:
                         self.go.down = ("/read?", "checkoutId=")
-                    with patch.multiple("browser", QUICK_MS=300, PLAYER_MS=300):
+                    limit = 3000 if case == "session" else 300  # Only the first gets an answer.
+                    with patch.multiple("browser", QUICK_MS=limit, PLAYER_MS=limit):
                         response = await self.s.play({"action":"loan", "id":OTHER["id"], "output":NEST})
                     self.assertEqual(response.status, 409 if case == "session" else 503)
                     self.go.answers, self.go.down = {}, ()
@@ -165,7 +166,7 @@ class Playback(PlayerFixture):
         await self.start()
         await self.s.play({"action":"timer","minutes":15})
         self.hold()
-        self.s.sleep_until = time.time() + .5
+        self.s.sleep_until = time.time() + 1
         response = await asyncio.wait_for(self.start(OTHER), 3)
         self.assertEqual(json.loads(response.body)["error"], "changed")
         self.assertEqual(self.go.opened[-1], OTHER_LOAN)

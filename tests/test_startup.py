@@ -415,7 +415,7 @@ class Startup(GuardedFixture):
         self.go.eager = True
         self.go.answers["Devices-add"] = 403
         reply = await self.prepare()
-        await until(lambda: self.s.prepared.opening.done())
+        await until(lambda: not self.s.claim)
         await asyncio.gather(*self.s.chores)
         self.assertTrue(self.remote.browser.tab.empty)
         self.assertIsNone(self.s.claim)

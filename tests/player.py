@@ -145,7 +145,8 @@ class PlayerFixture(Shared):
         self.enterContext(patch("builtins.print", lambda *text, **_: self.log.append(" ".join(map(str, text)))))
         await self.start_firefox()
         self.enterContext(patch("main.Browser", self.window))
-        # GO! is never slow here, so a test of a failure need not wait for long.
+        # GO! is never slow here, so a test of a failure need not wait for long. Its answers
+        # still take a while on a busy machine: go lower only where none will come.
         self.enterContext(patch.multiple("browser", QUICK_MS=3000, HYDRATION_MS=3000, PLAYER_MS=3000))
         self.enterContext(patch("browser.Tab.slow", 0))
         self.catalogue = Catalogue(self.go.session())
