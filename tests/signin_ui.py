@@ -47,7 +47,7 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
                 assert data == {"action":"prepare"}
                 return route.fulfill(json=dict(state="ready",ticket="fixture",library="Testby Bibliotekerne"))
             if data["action"] == "submit":
-                assert data == dict(action="submit", ticket="fixture", user="test-id", pin="test-code")
+                assert data == dict(action="submit", ticket="fixture", user="test-id", pin="test-code", remember=True)
                 signed = actions.count("submit") > 1
                 return route.fulfill(json=dict(state="signed-in" if signed else "unknown"))
             if data == {"action":"logout"}:

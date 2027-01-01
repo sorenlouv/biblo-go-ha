@@ -337,7 +337,7 @@ class Shelf:
             if self.cache and (self.refresh_at >= requested or fresh):
                 return
             try:
-                async with asyncio.timeout(60 if renew else 20):
+                async with asyncio.timeout(20):
                     if renew:
                         await self.go.extend()
                     books = await self.go.loans()

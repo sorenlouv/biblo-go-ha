@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from go import NAME
+from go import NAME, PIN, USER
 from player import BOOK, NEST, PlayerFixture, until
 import main
 import settings
@@ -333,6 +333,23 @@ class Lifecycle(PlayerFixture):
         self.assertEqual(self.s.points()[BOOK["id"]]["position"], 900)
         self.assertEqual((await self.start()).status, 200)
         self.assertEqual(await self.played(), [895])
+
+    async def test_a_renewal_that_outlives_its_player_cannot_undo_a_sign_out(self):
+        await self.sign_in()
+        await self.open()
+        self.s.go.credentials.save(dict(user=USER, pin=PIN, agency="700000", worked=1, refused=0))
+        self.hold("identityProviderCallback")
+        renewing = self.s.later(self.s.stay())
+        await self.asked(1, "identityProviderCallback")
+        await self.player.close()
+        await self.open()
+        self.assertEqual((await self.remote.signin.logout("ingress:demo"))["state"], "signed-out")
+        self.release("identityProviderCallback")
+        await renewing
+        await self.player.close()
+        self.assertEqual(self.player.login(), dict(signedIn=False, account=None))
+        self.assertFalse({"library.json", "credentials.json"} & {path.name for path in self.profile.home.iterdir()})
+        self.assertEqual((self.go.logins, self.go.patrons), (1, set()))
 
     async def test_a_guest_opens_and_closes_without_a_login(self):
         await self.open()

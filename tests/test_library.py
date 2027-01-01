@@ -222,14 +222,17 @@ class SigningIn(LibraryFixture):
                 self.assertEqual(await self.code(self.library.loans()), "login")
 
     async def test_a_refused_or_lost_login_is_no_login(self):
-        for reason in ("bonfd", "bonui"):
-            login, _ = await self.login()
-            with patch.object(self.go, "reject", reason):
-                self.assertFalse(await login.submit(USER, PIN))
-            self.assertIsNone(login.credentials)
+        # Unknown, wrong, moved to another town, or something new. The page with the reason need not open.
+        for change in (*(dict(reject=reason) for reason in ("bonfd", "bonui", "bonim", "erreq", "another")),
+                       dict(reject="bonfd", answers={"error=bonfd": 503}), dict(reject="bonfd", down=("error=bonfd",))):
+            with self.subTest(change=change):
+                login, _ = await self.login()
+                with patch.multiple(self.go, **change):
+                    self.assertFalse(await login.submit(USER, PIN))
+                self.assertIsNone(login.credentials)
         # Every other answer leaves it open whether the ID and the PIN are right.
         for change, error in ((dict(lost=True), ClientError), (dict(down=("/openid-connect",)), ClientError),
-                              (dict(reject="sevua"), ShelfError), (dict(reject="erreq"), ShelfError),
+                              (dict(reject="sevua"), ShelfError),
                               (dict(answers={"identityProviderCallback": 429}), ShelfError),
                               (dict(answers={"/openid-connect": 503}), ShelfError)):
             with self.subTest(change=change):
@@ -243,12 +246,16 @@ class SigningIn(LibraryFixture):
         async def silent(request, path):
             if request.method == "POST":
                 return web.Response(status=302, headers={"Location": "/login"})
-            return await provider(request, path)
+            return web.Response(status=503) if broken else await provider(request, path)
 
         provider = self.go.provider
-        login, _ = await self.login()
-        with patch.object(self.go, "provider", silent):
-            self.assertFalse(await login.submit(USER, PIN))
+        for broken in (False, True):
+            login, _ = await self.login()
+            with patch.object(self.go, "provider", silent):
+                if broken:
+                    self.assertEqual(await self.code(login.submit(USER, PIN)), "unavailable")
+                else:
+                    self.assertFalse(await login.submit(USER, PIN))
 
     async def test_an_unfamiliar_form_is_never_filled(self):
         for old, new in (('method="post"', 'method="get"'), ('action="/login/', 'action="https://other.invalid/login/'),
@@ -407,8 +414,7 @@ class StayingSignedIn(LibraryFixture):
         """Everything short of a refusal, before or after the login has been sent."""
         return (dict(down=(LIBRARY,)), dict(down=("login.bib.dk",)), dict(answers={"login.bib.dk": 503}),
                 dict(form="Vent lidt"), dict(lost=True), dict(answers={"identityProviderCallback": 429}),
-                dict(answers={"identityProviderCallback": 502}), dict(reject="sevua"), dict(reject="erreq"),
-                dict(reject="unknown_error"), dict(reject="bonfd", answers={"error=bonfd": 503}),
+                dict(answers={"identityProviderCallback": 502}), dict(reject="sevua"),
                 dict(down=("/openid-connect",)), dict(answers={"/openid-connect": 500}))
 
     async def test_no_trouble_at_the_library_makes_the_app_forget_it(self):
@@ -484,6 +490,21 @@ class StayingSignedIn(LibraryFixture):
                 self.assertEqual(await self.code(self.library.loans()), "login")
                 await self.library.adopt(await self.by_hand())
 
+    async def test_nothing_of_a_closed_profile_undoes_a_sign_out(self):
+        """The app closes a profile that nobody uses. Somebody can open it again before its renewal has ended."""
+        for part in ("login.bib.dk/login?", "identityProviderCallback", "/auth/callback"):
+            with self.subTest(part=part):
+                renewing = await self.held(part)
+                await self.library.close()
+                self.library = self.fresh()
+                session = self.library.part()
+                self.library.account.clear()
+                self.go.gates.pop(part).set()
+                self.assertEqual(await self.code(renewing), "refresh")
+                await self.library.end(session)
+                self.assertEqual((list(self.home.iterdir()), self.go.patrons), ([], set()))
+                await self.library.adopt(await self.by_hand())
+
     async def test_a_sign_out_also_finds_what_an_interrupted_write_has_left(self):
         with patch.object(Path, "replace", side_effect=OSError):
             await self.library.adopt(await self.by_hand())
@@ -532,11 +553,20 @@ class StayingSignedIn(LibraryFixture):
                 self.file.write_text(text)
                 self.assertFalse(self.library.due)
                 self.assertFalse(await self.returns())
-        self.file.unlink()
+        self.file.write_text(json.dumps(good))
         with patch("account._replace", side_effect=OSError):
             await self.library.adopt(await self.by_hand())
+        # It can be that of somebody else, so the app does not go on with the one before.
+        self.assertFalse(self.file.exists())
         self.assertIn(BOOK["id"], await self.library.loans())
         self.assertFalse(await self.returns())
+
+    async def test_a_refusal_that_cannot_be_noted_is_final(self):
+        self.end(known=False)
+        with patch.object(self.go, "reject", "bonfd"), patch("account._replace", side_effect=OSError):
+            for _ in range(3):
+                self.assertEqual(await self.code(self.library.loans()), "login")
+        self.assertEqual(self.go.logins, 2)
 
 
 class CatalogueEntries(LibraryFixture):

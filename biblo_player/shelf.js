@@ -278,7 +278,7 @@ signin.onsubmit = async event => {
   if (!current?.ticket || loginButton.disabled || !signin.reportValidity()) return;
   const ticket = current.ticket;
   current.ticket = null;
-  const result = loginRequest(current.id, {action:"submit", ticket, user:borrower.value, pin:pin.value});
+  const result = loginRequest(current.id, {action:"submit", ticket, user:borrower.value, pin:pin.value, remember:true});
   clearLogin();
   signin.hidden = true;
   $("#branch").textContent = "Logger ind…";

@@ -210,7 +210,9 @@ class Remote:
             return web.json_response({"state":"cancelled"})
         if data.pop("action", None) != "submit":
             raise web.HTTPBadRequest()
-        return web.json_response({"state":await self.signin.submit(owner, ticket, data)})
+        # A page that was opened before version 2.2 still promises that the app does not keep the login.
+        remember = data.pop("remember", None) is True
+        return web.json_response({"state":await self.signin.submit(owner, ticket, data, remember)})
 
     async def speaker(self, request):
         """Check the live registry pair without publishing configured device IDs."""
@@ -387,8 +389,8 @@ class Player:
     def login(self):
         """The name is only for the list of profiles, never for shared room listings or status updates."""
         login, saved = Account(self.profile.home).load(), Credentials(self.profile.home).load()
-        # One that the library has ended is renewed for the next visitor, unless the library refuses it.
-        return dict(signedIn=bool(login or saved and not saved["refused"]), account=login and login["name"])
+        # As long as the app can sign in by itself, somebody must be able to sign out.
+        return dict(signedIn=bool(login or saved), account=login and login["name"])
 
     async def open(self):
         self.used = time.monotonic()

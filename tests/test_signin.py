@@ -319,14 +319,41 @@ class StayingSignedIn(SignInFixture):
             self.assertEqual(self.account, {"signedIn": True, "account": None})
         self.assertEqual(await self.login.prepare(OWNER), {"state": "signed-in"})
         self.assertEqual(self.account, SIGNED_IN)
-        # Only a refusal is for a person to sort out.
+
+    async def refused(self):
+        """The library has ended the login, and does not let the app in again."""
         self.end()
         self.s.account.clear()
         with patch.object(self.go, "reject", "bonfd"):
-            await self.login.cancel(OWNER, await self.ready())
-        self.assertEqual(self.account, GUEST)
+            self.assertEqual(await self.login.account(fresh=True), "guest")
+        self.assertTrue(self.remembered())
+
+    async def test_after_a_refusal_somebody_can_sign_in_or_out(self):
+        await self.by_hand()
+        await self.refused()
+        # The app tries once more later, so this is not yet a guest.
+        self.assertEqual(self.account, {"signedIn": True, "account": None})
+        # The helper may have the login that the library has just refused.
+        self.s.guest_at = 0
+        self.assertEqual(await self.login.prepare("local"), {"state": "manual"})
+        self.assertEqual(self.go.logins, 2)
         self.assertEqual(await self.login.submit(OWNER, await self.ready(), fields()), "signed-in")
         self.assertEqual(self.account, SIGNED_IN)
+        await self.refused()
+        self.assertEqual((await self.login.logout(OWNER))["state"], "signed-out")
+        self.assertEqual((self.account, self.remembered()), (GUEST, False))
+
+    async def test_a_page_that_promises_not_to_keep_the_login_is_taken_at_its_word(self):
+        """One that was opened before version 2.2 can stay open during the update."""
+        for more in ({}, dict(remember="true"), dict(remember=True)):
+            with self.subTest(more=more):
+                await self.by_hand()
+                await self.refused()
+                ticket = (await self.call(action="prepare"))["ticket"]
+                reply = await self.call(action="submit", ticket=ticket, **fields(), **more)
+                self.assertEqual((reply, self.account), ({"state": "signed-in"}, SIGNED_IN))
+                # Nor does the app go on with the one it had before.
+                self.assertEqual(self.remembered(), more == dict(remember=True))
 
     async def test_signing_out_ends_it_for_good(self):
         await self.by_hand()

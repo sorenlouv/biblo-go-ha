@@ -24,8 +24,8 @@ from policy import HOME, allowed
 PROVIDER = URL("https://login.bib.dk/login")
 CALLBACK = "auth/callback/adgangsplatformen"
 SIGNED_IN, GUEST = "/user/profile", "/error/login-failed-ap"
-# The login page's codes for an ID or a PIN that the library does not know. Any other is about the service.
-REFUSED = ("bonfd", "bonui")
+# The login page's code while it cannot reach the library. That says nothing about the ID and the PIN.
+AWAY = "sevua"
 # The library ends a login after about 34 hours. Renew it well before that, so that it
 # does not end during a story, and half a day is left if the library is away.
 RENEWAL = 22 * 3600
@@ -47,7 +47,8 @@ class Browser:
     async def walk(self, url, *, data=None):
         """Follow a sign-in or sign-out to its end. Return the last address and its status and text.
 
-        Stop at GO!'s first ordinary page. Only the first request can carry a form.
+        Stop at GO!'s first ordinary page, and as soon as the address of the login page tells
+        what went wrong. Only the first request can carry a form.
         """
         for _ in range(12):
             if not allowed(str(url), True):
@@ -60,7 +61,8 @@ class Browser:
                     raise ShelfError()  # Never send a form anywhere but where it was checked.
                 target = url.join(URL(response.headers.get("Location", ""), encoded=True))
             url, data = target, None
-            if url.host == URL(HOME).host and not url.path.startswith("/auth/"):
+            if (url.host == URL(HOME).host and not url.path.startswith("/auth/")
+                    or url.with_query(None) == PROVIDER and "error" in url.query):
                 return url, 0, ""
         raise ShelfError()
 
@@ -146,9 +148,8 @@ class Login:
         if url.with_query(None) == URL(HOME).with_path(SIGNED_IN):
             self.credentials = dict(user=user, pin=pin, agency=self.branch["agency"], worked=time.time(), refused=0)
             return True
-        # The login page comes back and tells why. Without a reason it may be a refusal too.
-        if (url.with_query(None) == PROVIDER and status == 200
-                and url.query.get("error", REFUSED[0]) in REFUSED):
+        # The login page is back. Every reason it gives, or none, can mean a refusal, except this one.
+        if url.with_query(None) == PROVIDER and status in (0, 200) and url.query.get("error") != AWAY:
             return False
         raise ShelfError()
 
@@ -194,6 +195,9 @@ class Library:
             self.browser.jar.clear()
 
     async def close(self):
+        # The profile can be opened again, and signed out there. Nothing still under way may write after that.
+        closed, self.browser = self.browser, Browser()
+        await closed.close()
         await self.browser.close()
 
     def keep(self, browser):
@@ -206,7 +210,7 @@ class Library:
                 print("GO! login could not be saved.")
 
     async def adopt(self, login):
-        """Replace the listener's cookies with those of a completed login, and remember how to renew it."""
+        """Replace the listener's cookies with those of a completed login, and what renews it."""
         browser, login.browser = login.browser, None
         # Late replies to the previous login update its own cookies only.
         previous, self.browser = self.browser, browser

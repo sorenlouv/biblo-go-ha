@@ -28,7 +28,7 @@ class SignIn:
         self.remote = remote
         self.shelf = remote.shelf
         # A lost response after sending a PIN stops the development helper
-        # until another login succeeds, even if an earlier one still lasts.
+        # until somebody has signed in on the shelf, also while an earlier login lasts.
         self.incomplete = incomplete or remote.profile.home / "login-incomplete"
         self.lock = asyncio.Lock()
         self.pending = None
@@ -74,12 +74,15 @@ class SignIn:
                     if not await self.available(owner):
                         return {"state":"busy"}
                     state = await self.account()
-                    # The helper can also bring the login that the app needs to keep a listener signed in.
-                    lacking = owner == "local" and not self.shelf.go.credentials.load()
-                    if state != "guest" and not (state == "signed-in" and lacking):
+                    if owner == "local":
+                        remembered = self.shelf.go.credentials.load()
+                        if state == "signed-in" and not remembered:
+                            state = "guest"  # The helper brings what the app needs to keep a listener signed in.
+                        # The library has refused a login, and the helper may have the same one.
+                        if state == "guest" and (remembered or self.incomplete.exists()):
+                            return {"state":"manual"}
+                    if state != "guest":
                         return {"state":state}
-                    if owner == "local" and self.incomplete.exists():
-                        return {"state":"manual"}
                     return await self.open_form(owner)
             except TROUBLE:
                 return {"state":"unknown"}
@@ -113,7 +116,7 @@ class SignIn:
         if attempt := self.take(owner, ticket):
             await attempt.login.close()
 
-    async def submit(self, owner, ticket, fields):
+    async def submit(self, owner, ticket, fields, remember=True):
         attempt = self.take(owner, ticket)
         if not attempt:
             return "expired"
@@ -133,6 +136,8 @@ class SignIn:
                     self.incomplete.touch(exist_ok=owner.startswith("ingress:"))
                     if not await attempt.login.submit(**fields):
                         return "unknown"
+                    if not remember:
+                        attempt.login.credentials = None
                     # A catalogue outage after a confirmed login must not
                     # suppress the helper or lose the login at the next restart.
                     self.incomplete.unlink(missing_ok=True)

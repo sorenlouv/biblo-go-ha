@@ -517,7 +517,7 @@ class ProfilesUI(unittest.TestCase):
             steps.append(data["action"])
             if data == {"action":"prepare"}:
                 return route.fulfill(json=dict(state="ready", ticket="fixture", library="Testby"))
-            self.assertEqual(data, dict(action="submit", ticket="fixture", user="test-id", pin="test-code"))
+            self.assertEqual(data, dict(action="submit", ticket="fixture", user="test-id", pin="test-code", remember=True))
             self.names[2] = "Bo Test"
             return route.fulfill(json=dict(state="signed-in"))
 

@@ -58,8 +58,11 @@ class Credentials:
             return None
 
     def save(self, saved):
+        """Replace what was remembered. Never go on with an older one, also if nothing follows it."""
         try:
-            _replace(self.path, saved)
+            self.clear()
+            if saved:
+                _replace(self.path, saved)
         except OSError:
             print("GO! login could not be remembered.")
 
