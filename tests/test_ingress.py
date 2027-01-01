@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp.test_utils import TestClient, TestServer
-from go import NAME
+from go import NAME, PIN, USER
 from player import BOOK, MINI, NEST, PlayerFixture, until
 import main
 import settings
@@ -243,11 +243,12 @@ class Ingress(PlayerFixture):
     async def test_helper_sees_every_profile_without_starting_any(self):
         self.second.shelf.clear_library()
         self.second.shelf.sleep_until = 123
+        self.first.shelf.go.credentials.save(dict(user=USER, pin=PIN, agency="700000", worked=1, refused=0))
         status, = await self.ask(b"status\n")
         self.assertEqual(status, dict(build=main.local_login.build(), host=settings.GO_HOST, profiles=[
-            dict(id=1, name="Alma", signedIn=True, account=NAME, state="idle"),
-            dict(id=2, name="Max", signedIn=False, account=None, state="busy"),
-            dict(id=7, name="Bo", signedIn=False, account=None, state="idle")]))
+            dict(id=1, name="Alma", signedIn=True, account=NAME, renews=True, state="idle"),
+            dict(id=2, name="Max", signedIn=False, account=None, renews=False, state="busy"),
+            dict(id=7, name="Bo", signedIn=False, account=None, renews=False, state="idle")]))
         self.players[2].start.assert_not_awaited()
         self.assertEqual(await self.ask(b"status\n", uid=501), [])
 

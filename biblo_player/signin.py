@@ -28,7 +28,7 @@ class SignIn:
         self.remote = remote
         self.shelf = remote.shelf
         # A lost response after sending a PIN stops the development helper
-        # until somebody has signed in on the shelf.
+        # until another login succeeds, even if an earlier one still lasts.
         self.incomplete = incomplete or remote.profile.home / "login-incomplete"
         self.lock = asyncio.Lock()
         self.pending = None
@@ -56,7 +56,6 @@ class SignIn:
         # Somebody may have signed out during this read.
         if revision != self.shelf.library_revision:
             return "unknown"
-        self.incomplete.unlink(missing_ok=True)
         return "signed-in"
 
     async def dismiss_own_form(self, owner):
@@ -75,7 +74,9 @@ class SignIn:
                     if not await self.available(owner):
                         return {"state":"busy"}
                     state = await self.account()
-                    if state != "guest":
+                    # The helper can also bring the login that the app needs to keep a listener signed in.
+                    lacking = owner == "local" and not self.shelf.go.credentials.load()
+                    if state != "guest" and not (state == "signed-in" and lacking):
                         return {"state":state}
                     if owner == "local" and self.incomplete.exists():
                         return {"state":"manual"}

@@ -322,7 +322,7 @@ class Shelf:
             print("GO! shelf " + state + ".")
             self.reported = state
 
-    async def library(self, force=False):
+    async def library(self, force=False, *, renew=False):
         # Reading the shelf never pauses or takes over a story.
         requested = time.monotonic()
         revision = self.library_revision
@@ -337,7 +337,9 @@ class Shelf:
             if self.cache and (self.refresh_at >= requested or fresh):
                 return
             try:
-                async with asyncio.timeout(20):
+                async with asyncio.timeout(60 if renew else 20):
+                    if renew:
+                        await self.go.extend()
                     books = await self.go.loans()
                     known = self.account.load()
                     login = None if known and None not in known.values() else await self.go.login()
@@ -388,12 +390,17 @@ class Shelf:
         self.account.save(await self.go.login())
         self.later(self.settle())
 
-    async def warm(self):
+    async def warm(self, *, renew=False):
         """Have the loans ready before somebody opens the shelf."""
         try:
-            await self.library()
+            await self.library(renew, renew=renew)
         except Exception:
             pass  # Status already reported by library().
+
+    async def stay(self):
+        """Keep the listener signed in until they sign out."""
+        if self.go.due:
+            await self.warm(renew=True)
 
     def configuration(self):
         return dict(speakers=self.profile.display(ORIGIN), source=self.profile.source, profile=self.profile.id,

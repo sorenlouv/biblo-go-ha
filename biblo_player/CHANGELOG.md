@@ -1,3 +1,9 @@
+## 2.2.0
+
+- Du forbliver nu logget ind, til du vælger **Log ud**. Biblioteket afslutter dit login efter halvandet døgn, men appen logger selv ind igen.
+- Til det gemmer appen dit lånernummer, bruger-id eller CPR og din pinkode. De ligger ukrypteret i appens egen mappe på Home Assistant og indgår ikke i backup. **Log ud** sletter dem.
+- Log ind én gang til efter opdateringen, når boghylden beder om det. Derefter husker appen det.
+
 ## 2.1.3
 
 - Har Home Assistant travlt, netop som du trykker Afspil eller Pause, venter boghylden nu på svaret. Før kunne den melde fejl og stoppe en bog, der lige var begyndt.

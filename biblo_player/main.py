@@ -16,7 +16,7 @@ import time
 from aiohttp import ClientSession, ClientTimeout, web
 from playwright.async_api import Error as BrowserError
 
-from account import Account
+from account import Account, Credentials
 from browser import Browser, Driver, forget_login
 from catalogue import Catalogue
 from channel import Channel, PACING
@@ -52,6 +52,8 @@ AWAY = 60
 RETRY = 30
 # A shelf that is busy for this long may be waiting for a Firefox that never answers.
 STUCK = 30
+# How often to see whether a login should be renewed.
+CHECK = 3600
 
 
 def rendered(known):
@@ -85,6 +87,7 @@ class Remote:
         self.browser = None
         self.wanted, self.failed = 0, float("-inf")
         self.free = time.monotonic()  # When the lock was last seen free, or there was no Firefox.
+        self.checked = time.monotonic()
         self.shelf = Shelf(self, send, library, profile=self.profile)
         self.signin = SignIn(self)
 
@@ -113,7 +116,7 @@ class Remote:
                 forget_login(self.profile)
 
     async def tend(self):
-        """End a Firefox that has failed, or that nobody needs any more."""
+        """End a Firefox that has failed, or that nobody needs any more. Without one, look after the login."""
         browser = self.browser
         if not (browser and self.lock.locked()):
             self.free = time.monotonic()
@@ -121,6 +124,9 @@ class Remote:
             self.free = time.monotonic()
             self.shelf.later(browser.prove())
         if not browser:
+            if time.monotonic() - self.checked > CHECK:
+                self.checked = time.monotonic()
+                self.shelf.later(self.shelf.stay())
             return
         if browser.broken():
             try:
@@ -381,8 +387,9 @@ class Player:
 
     def login(self):
         """The name is only for the list of profiles, never for shared room listings or status updates."""
-        login = Account(self.profile.home).load()
-        return dict(signedIn=bool(login), account=login and login["name"])
+        login, saved = Account(self.profile.home).load(), Credentials(self.profile.home).load()
+        # One that the library has ended is renewed for the next visitor, unless the library refuses it.
+        return dict(signedIn=bool(login or saved and not saved["refused"]), account=login and login["name"])
 
     async def open(self):
         self.used = time.monotonic()

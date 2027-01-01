@@ -7,6 +7,7 @@ import socket
 import stat
 import struct
 
+from account import Credentials
 from settings import GO_HOST
 
 
@@ -59,6 +60,7 @@ async def serve(players, reader, writer):
             app = dict(build=build(), host=GO_HOST)
             if action == "status":
                 await send(**app, profiles=[dict(id=p.profile.id, name=p.profile.name, **p.login(),
+                                                 renews=bool(Credentials(p.profile.home).load()),
                                                  state="idle" if await p.idle() else "busy") for p in players])
                 return
             player, = (p for p in players if str(p.profile.id) == number)

@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from aiohttp import web
 from go import FORM, NAME, PIN, SITE, USER
-from player import BOOK, LOAN, NEST, OTHER, PlayerFixture, until
+from player import BOOK, LOAN, NEST, OTHER, OTHER_LOAN, PlayerFixture, until
 from library import Login
 import main
 from signin import SignIn
@@ -33,6 +33,7 @@ class SignInFixture(PlayerFixture):
         self.go.patrons.clear()
         self.go.sessions.clear()
         self.s.go.browser.jar.clear()
+        self.s.go.credentials.clear()
         self.s.clear_library()
         self.s.guest_at = time.monotonic()
 
@@ -187,7 +188,7 @@ class SigningIn(SignInFixture):
         self.assertTrue(await self.playing())
 
     async def test_the_helper_stops_after_one_uncertain_answer_until_a_person_signs_in(self):
-        for fault in (dict(reject=True), dict(lost=True), dict(down=("/openid-connect",))):
+        for fault in (dict(reject="bonfd"), dict(lost=True), dict(down=("/openid-connect",))):
             with self.subTest(fault=fault):
                 ticket, sent = await self.ready("local"), fields()
                 with patch.multiple(self.go, **fault):
@@ -245,6 +246,117 @@ class SigningIn(SignInFixture):
         self.go.down = ("/loans",)
         self.assertEqual(await self.login.prepare("local"), {"state": "unknown"})
         self.assertEqual(self.go.logins, 1)
+
+
+class StayingSignedIn(SignInFixture):
+    """The library ends every login after a while. Only Log ud ends it here."""
+
+    def setUp(self):
+        super().setUp()
+        self.remembered = lambda: (self.remote.profile.home / "credentials.json").exists()
+
+    async def by_hand(self):
+        await self.guest()
+        self.assertEqual(await self.login.submit(OWNER, await self.ready(), fields()), "signed-in")
+        await asyncio.gather(*self.s.chores)
+
+    def end(self):
+        self.go.patrons.clear()
+        self.go.sessions.clear()
+
+    async def test_nobody_notices_that_the_library_has_ended_the_login(self):
+        await self.by_hand()
+        self.end()
+        before = await self.status()
+        shelf = json.loads((await self.s.books(Mock(query={"refresh": "1"}))).body)
+        self.assertEqual({book["id"] for book in shelf["books"]}, {BOOK["id"], OTHER["id"]})
+        self.assertEqual(await self.status(), before)
+        self.assertEqual((self.account, self.s.guest_at, self.go.logins), (SIGNED_IN, 0, 2))
+        # The next loan opens with the new login.
+        self.assertEqual((await self.start()).status, 200)
+        self.assertTrue(await self.playing())
+
+    async def test_a_story_and_its_queue_go_on_while_the_login_is_renewed(self):
+        await self.by_hand()
+        self.assertEqual((await self.start()).status, 200)
+        page, old = self.page, set(self.go.patrons)
+        await self.move(610)
+        with patch("library.RENEWAL", 0):
+            await self.s.stay()
+        await asyncio.gather(*self.s.chores)
+        self.assertEqual(self.go.logins, 2)
+        self.assertIs(self.page, page)
+        self.assertTrue(await self.playing())
+        self.assertEqual((await self.status())["position"], 610)
+        self.go.patrons -= old
+        self.go.sessions = {session for session in self.go.sessions if session.rsplit("-", 1)[0] not in old}
+        self.assertEqual((await self.start(OTHER)).status, 200)
+        self.assertTrue(await self.playing())
+        self.assertEqual(self.go.opened, [LOAN, OTHER_LOAN])
+
+    async def test_trouble_while_it_is_renewed_changes_nothing(self):
+        await self.by_hand()
+        for trouble in (dict(reject="sevua"), dict(reject="bonfd"), dict(down=("login.bib.dk",)), dict(down=(SITE,))):
+            with self.subTest(trouble=trouble), patch("library.RENEWAL", 0), patch.multiple(self.go, **trouble):
+                before = await self.status()
+                await self.s.stay()
+                self.assertEqual(await self.status(), before)
+                self.assertEqual(self.account, SIGNED_IN)
+                self.assertTrue(self.s.cache and self.remembered())
+                self.assertEqual(self.s.reported, "unavailable" if SITE in trouble.get("down", ()) else "ready")
+
+    async def test_the_library_is_away_when_the_login_ends(self):
+        await self.by_hand()
+        self.end()
+        self.s.account.save({"name": NAME, "expires": time.time() - 1})
+        with patch.object(self.go, "reject", "sevua"):
+            with patch("library.RENEWAL", 0):
+                await self.s.stay()
+            self.assertEqual(self.go.logins, 2)
+            self.assertEqual(await self.login.prepare(OWNER), {"state": "unknown"})
+            self.assertFalse((await self.status())["guest"])
+            # Nobody has to sign in, but somebody can sign out.
+            self.assertEqual(self.account, {"signedIn": True, "account": None})
+        self.assertEqual(await self.login.prepare(OWNER), {"state": "signed-in"})
+        self.assertEqual(self.account, SIGNED_IN)
+        # Only a refusal is for a person to sort out.
+        self.end()
+        self.s.account.clear()
+        with patch.object(self.go, "reject", "bonfd"):
+            await self.login.cancel(OWNER, await self.ready())
+        self.assertEqual(self.account, GUEST)
+        self.assertEqual(await self.login.submit(OWNER, await self.ready(), fields()), "signed-in")
+        self.assertEqual(self.account, SIGNED_IN)
+
+    async def test_signing_out_ends_it_for_good(self):
+        await self.by_hand()
+        self.assertTrue(self.remembered())
+        self.assertEqual((await self.login.logout(OWNER))["state"], "signed-out")
+        self.assertFalse(self.remembered())
+        self.assertEqual(await self.login.account(fresh=True), "guest")
+        with patch("library.RENEWAL", 0):
+            await self.s.stay()
+        self.assertEqual((self.account, self.go.logins, self.go.patrons), (GUEST, 1, set()))
+
+    async def test_the_helper_hands_over_a_login_that_the_app_cannot_renew(self):
+        # Somebody signed in before the app could remember a login.
+        self.assertEqual((self.account, self.remembered()), (SIGNED_IN, False))
+        self.assertEqual(await self.login.prepare(OWNER), {"state": "signed-in"})
+        self.s.sleep_until = time.time() + 900
+        self.assertEqual(await self.login.prepare("local"), {"state": "busy"})
+        self.s.sleep_until = None
+        with patch.object(self.go, "reject", "bonfd"):
+            self.assertEqual(await self.login.submit("local", await self.ready("local"), fields()), "unknown")
+        # The login of now lasts, and nobody sends the refused one again.
+        self.assertEqual((self.account, self.remembered()), (SIGNED_IN, False))
+        for _ in range(2):
+            self.assertEqual(await self.login.account(fresh=True), "signed-in")
+            self.assertEqual(await self.login.prepare("local"), {"state": "manual"})
+        self.login.incomplete.unlink()
+        self.assertEqual(await self.login.submit("local", await self.ready("local"), fields()), "signed-in")
+        self.assertEqual((self.account, self.remembered()), (SIGNED_IN, True))
+        self.assertEqual(await self.login.prepare("local"), {"state": "signed-in"})
+        self.assertEqual(self.go.logins, 2)
 
 
 class NextListener(SignInFixture):

@@ -3,6 +3,14 @@ import json
 import time
 
 
+def _replace(path, data):
+    """Never leave half a file, nor one that another user can read."""
+    fresh = path.with_suffix(".tmp")
+    fresh.touch(mode=0o600)
+    fresh.write_text(json.dumps(data))
+    fresh.replace(path)
+
+
 class Account:
     def __init__(self, home):
         self.path = home / "account.json"
@@ -22,12 +30,39 @@ class Account:
         """Keep the known name when the library confirms a login without telling whose it is."""
         login = login or self.load() or {"name": None, "expires": None}
         try:
-            fresh = self.path.with_suffix(".tmp")
-            fresh.write_text(json.dumps(login))
-            fresh.replace(self.path)
+            _replace(self.path, login)
         except OSError:
             print("GO! account name could not be saved.")
 
     def clear(self):
         self.path.unlink(missing_ok=True)
 
+
+class Credentials:
+    """What the listener last signed in with. The app signs in again with it until they sign out.
+
+    The library needs the ID and the PIN themselves, so they lie here as plain text.
+    """
+
+    def __init__(self, home):
+        self.path = home / "credentials.json"
+
+    def load(self):
+        """Also the number of the library, when they last worked, and when it has refused them since. Or None."""
+        try:
+            saved = json.loads(self.path.read_text())
+            user, pin, agency = (str(saved[name]) for name in ("user", "pin", "agency"))
+            return dict(user=user, pin=pin, agency=agency, worked=float(saved["worked"]),
+                        refused=float(saved["refused"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def save(self, saved):
+        try:
+            _replace(self.path, saved)
+        except OSError:
+            print("GO! login could not be remembered.")
+
+    def clear(self):
+        for path in (self.path, self.path.with_suffix(".tmp")):
+            path.unlink(missing_ok=True)

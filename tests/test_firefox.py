@@ -11,9 +11,10 @@ from urllib.parse import unquote, urlsplit
 
 from playwright.async_api import Error as BrowserError
 
-from go import SITE
+from go import PIN, SITE, USER
 from player import BOOK, LOAN, NEST, OTHER, OTHER_LOAN, PlayerFixture, Shared, Window, until
 import browser
+from library import Login
 import main
 from policy import WALL, allowed
 import settings
@@ -189,6 +190,34 @@ class OnDemand(FirefoxFixture):
         self.assertTrue(second.is_closed())
         self.assertTrue(await self.playing())
         self.assertFalse(other.browser or first.is_closed())
+
+
+class RenewedLogin(FirefoxFixture):
+    async def test_the_app_looks_after_the_login_once_an_hour_while_nobody_is_there(self):
+        login = Login()
+        await login.open((await self.catalogue.site())["login"])
+        self.assertTrue(await login.submit(USER, PIN))
+        await self.s.adopt(login)
+
+        async def logins(seconds):
+            await self.unused(seconds=seconds)
+            await asyncio.gather(*self.s.chores)
+            return self.go.logins
+        self.assertEqual(await logins(main.CHECK + 1), 1)
+        with patch("library.RENEWAL", 0):
+            self.assertEqual(await logins(main.CHECK - 5), 1)
+            await self.awake()
+            self.s.sleep_until = time.time() + 900  # Somebody listens.
+            self.assertEqual(await logins(main.CHECK + 1), 1)
+            self.s.sleep_until = None
+            self.assertEqual(await logins(1), 1)
+            self.assertIsNone(self.remote.browser)
+            self.assertEqual(await logins(1), 2)
+            self.assertEqual(await logins(main.CHECK - 5), 2)
+            self.assertEqual(await logins(10), 3)
+        # Firefox gets the login of now.
+        self.assertEqual((await self.start()).status, 200)
+        self.assertTrue(await self.playing())
 
 
 class Trouble(FirefoxFixture):

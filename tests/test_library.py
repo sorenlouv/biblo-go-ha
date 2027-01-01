@@ -5,10 +5,11 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from aiohttp import ClientError, web
 from go import FORM, LIBRARY, NAME, PIN, SITE, USER, Go, edition, work
+import library
 from catalogue import Catalogue
 from errors import ShelfError
 from library import Library, Login
@@ -221,15 +222,33 @@ class SigningIn(LibraryFixture):
                 self.assertEqual(await self.code(self.library.loans()), "login")
 
     async def test_a_refused_or_lost_login_is_no_login(self):
-        login, _ = await self.login()
-        self.go.reject = True
-        self.assertFalse(await login.submit(USER, PIN))
-        self.go.reject = False
-        for change, error in ((dict(lost=True), ClientError), (dict(down=("/openid-connect",)), ClientError)):
+        for reason in ("bonfd", "bonui"):
             login, _ = await self.login()
-            with patch.multiple(self.go, **change), self.assertRaises(error):
-                await login.submit(USER, PIN)
+            with patch.object(self.go, "reject", reason):
+                self.assertFalse(await login.submit(USER, PIN))
+            self.assertIsNone(login.credentials)
+        # Every other answer leaves it open whether the ID and the PIN are right.
+        for change, error in ((dict(lost=True), ClientError), (dict(down=("/openid-connect",)), ClientError),
+                              (dict(reject="sevua"), ShelfError), (dict(reject="erreq"), ShelfError),
+                              (dict(answers={"identityProviderCallback": 429}), ShelfError),
+                              (dict(answers={"/openid-connect": 503}), ShelfError)):
+            with self.subTest(change=change):
+                login, _ = await self.login()
+                with patch.multiple(self.go, **change), self.assertRaises(error):
+                    await login.submit(USER, PIN)
+                self.assertIsNone(login.credentials)
         self.assertFalse(self.go.patrons)
+
+    async def test_without_a_reason_the_login_page_has_refused(self):
+        async def silent(request, path):
+            if request.method == "POST":
+                return web.Response(status=302, headers={"Location": "/login"})
+            return await provider(request, path)
+
+        provider = self.go.provider
+        login, _ = await self.login()
+        with patch.object(self.go, "provider", silent):
+            self.assertFalse(await login.submit(USER, PIN))
 
     async def test_an_unfamiliar_form_is_never_filled(self):
         for old, new in (('method="post"', 'method="get"'), ('action="/login/', 'action="https://other.invalid/login/'),
@@ -286,6 +305,238 @@ class SigningIn(LibraryFixture):
         with patch.object(self.go, "library", around):
             self.assertEqual(await self.code(self.login()), "unavailable")
         self.assertEqual(self.go.count(LIBRARY), 12)
+
+
+class StayingSignedIn(LibraryFixture):
+    """The library ends every login. The app signs in again until the listener signs out."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.ahead, self.log = 0, []
+        for module in ("library", "account"):
+            self.enterContext(patch(module + ".time", Mock(time=lambda: time.time() + self.ahead)))
+        self.enterContext(patch("builtins.print", self.log.append))
+        self.file = self.home / "credentials.json"
+        self.go.lend(BOOK)
+        await self.library.adopt(await self.by_hand())
+        self.library.account.save({"name": NAME, "expires": time.time() + 34 * 3600})
+
+    async def asyncTearDown(self):
+        for private in (USER, PIN, NAME, "700000"):
+            self.assertNotIn(private, "".join(self.log))
+
+    async def by_hand(self):
+        login = Login()
+        await login.open(LOGIN)
+        self.assertTrue(await login.submit(USER, PIN))
+        return login
+
+    def end(self, *, known=True):
+        """The library ends the login, before or after the app expects it."""
+        self.go.patrons.clear()
+        self.go.sessions.clear()
+        if not known:
+            self.library.account.clear()
+
+    async def returns(self):
+        """Whether the app gets in again by itself after the next end of the login."""
+        self.end(known=False)
+        before = self.go.logins
+        found = await self.library.renew(self.library.renewals)
+        self.assertEqual(self.go.logins - before, int(found))
+        return found
+
+    async def held(self, part):
+        """A renewal that waits for this answer."""
+        before = self.go.count(part)
+        self.go.gates[part] = asyncio.Event()
+        renewing = asyncio.create_task(self.library.extend() if part == "login?" else self.library.again())
+        async with asyncio.timeout(15):
+            while self.go.count(part) == before:
+                await asyncio.sleep(.001)
+        return renewing
+
+    async def test_a_login_that_has_ended_is_renewed_when_somebody_needs_the_loans(self):
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.library.account.save({"name": NAME, "expires": time.time() + self.ahead + 34 * 3600})
+                self.end()
+                self.ahead += 40 * 3600
+                self.assertIsNone(self.library.account.load())
+                if restart:
+                    self.library = self.fresh()
+                before = self.go.logins
+                for books in await asyncio.gather(*(self.library.loans() for _ in range(3))):
+                    self.assertIn(BOOK["id"], books)
+                self.assertEqual(self.go.logins, before + 1)
+                # Whoever reads the loans goes on to ask whose login it is, and when it ends.
+                self.assertEqual(self.library.account.load(), {"name": None, "expires": None})
+                self.assertEqual((await self.library.login())["name"], NAME)
+
+    async def test_only_what_it_takes_to_sign_in_is_kept_and_only_for_this_app(self):
+        saved = json.loads(self.file.read_text())
+        self.assertAlmostEqual(saved.pop("worked"), time.time(), delta=5)
+        self.assertEqual(saved, dict(user=USER, pin=PIN, agency="700000", refused=0))
+        self.assertEqual([path.name for path in self.home.iterdir() if PIN in path.read_text()], [self.file.name])
+        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+
+    async def test_it_is_renewed_in_good_time_and_nobody_waits_for_it(self):
+        self.ahead = 21 * 3600
+        self.assertFalse(self.library.due)
+        self.ahead = 23 * 3600
+        self.assertTrue(self.library.due)
+        old, stamp = set(self.go.patrons), self.library.stamp
+        renewing = await self.held("login?")
+        self.assertEqual(self.library.stamp, stamp)
+        self.assertIn(BOOK["id"], await self.library.loans())
+        self.go.gates.pop("login?").set()
+        await renewing
+        self.assertFalse(self.library.due)
+        # Firefox has to fetch the new one, and nobody sees a guest meanwhile.
+        self.assertNotIn(self.library.stamp, (stamp, None))
+        self.assertEqual(self.library.account.load(), {"name": NAME, "expires": None})
+        # A story can still be playing with the old one.
+        self.assertTrue(old < self.go.patrons)
+        self.go.patrons -= old
+        self.go.sessions.clear()
+        self.assertIn(BOOK["id"], await self.library.loans())
+        self.assertEqual(self.go.logins, 2)
+
+    @staticmethod
+    def troubles():
+        """Everything short of a refusal, before or after the login has been sent."""
+        return (dict(down=(LIBRARY,)), dict(down=("login.bib.dk",)), dict(answers={"login.bib.dk": 503}),
+                dict(form="Vent lidt"), dict(lost=True), dict(answers={"identityProviderCallback": 429}),
+                dict(answers={"identityProviderCallback": 502}), dict(reject="sevua"), dict(reject="erreq"),
+                dict(reject="unknown_error"), dict(reject="bonfd", answers={"error=bonfd": 503}),
+                dict(down=("/openid-connect",)), dict(answers={"/openid-connect": 500}))
+
+    async def test_no_trouble_at_the_library_makes_the_app_forget_it(self):
+        for trouble in self.troubles():
+            with self.subTest(trouble=trouble):
+                self.ahead += library.RENEWAL + 1
+                self.library.account.save({"name": NAME, "expires": None})
+                stamp = self.library.stamp
+                with patch.multiple(self.go, **trouble):
+                    for _ in range(5):
+                        await self.library.extend()
+                        self.ahead += 3600
+                # The login of now is still good.
+                self.assertEqual(self.library.stamp, stamp)
+                self.assertTrue(self.library.due)
+                self.assertTrue(await self.returns())
+
+    async def test_nobody_is_asked_to_sign_in_because_the_library_is_away(self):
+        for known in (True, False):
+            self.end(known=known)
+            for trouble in self.troubles():
+                with (self.subTest(known=known, trouble=trouble), patch.multiple(self.go, **trouble),
+                      patch("library.asyncio.sleep")):
+                    self.assertEqual(await self.code(self.library.loans()), "unavailable")
+            self.assertIn(BOOK["id"], await self.library.loans())
+        self.end(known=False)
+        self.catalogue.settings = None
+        with patch.object(self.go, "down", ("/search",)):  # GO! does not tell where to sign in.
+            self.assertEqual(await self.code(self.library.loans()), "unavailable")
+        self.assertIn(BOOK["id"], await self.library.loans())
+
+    async def test_a_refused_login_gets_one_more_try_much_later(self):
+        self.end(known=False)
+        with patch.object(self.go, "reject", "bonfd"):
+            for _ in range(3):  # Opening the shelf again and again must not block anybody's card.
+                self.assertEqual(await self.code(self.library.loans()), "login")
+            self.library = self.fresh()
+            self.assertEqual(await self.code(self.library.loans()), "login")
+        self.assertEqual(self.go.logins, 2)
+        self.ahead += library.PATIENCE + 1
+        self.assertTrue(await self.returns())
+        # After that success, it takes two more to forget it.
+        self.end(known=False)
+        with patch.object(self.go, "reject", "bonui"):
+            for sent in (4, 5, 5, 5):
+                self.assertEqual(await self.code(self.library.loans()), "login")
+                self.assertEqual(self.go.logins, sent)
+                self.ahead += library.PATIENCE + 1
+        self.assertFalse(self.file.exists())
+        self.assertFalse(await self.returns())
+
+    async def test_another_library_never_gets_the_pin(self):
+        self.end(known=False)
+        self.go.form = FORM.replace("700000", "710000")
+        self.assertEqual(await self.code(self.library.loans()), "login")
+        self.assertEqual(self.go.logins, 1)
+        self.assertFalse(self.file.exists())
+
+    async def test_a_sign_out_during_a_renewal_is_the_last_word(self):
+        for part, sent in (("login.bib.dk/login?", 0), ("identityProviderCallback", 1), ("/openid-connect", 1),
+                           ("/auth/callback", 1)):
+            with self.subTest(part=part):
+                before = self.go.logins
+                renewing = await self.held(part)
+                session = self.library.part()
+                self.library.account.clear()
+                self.go.gates.pop(part).set()
+                self.assertEqual(await self.code(renewing), "refresh")
+                self.assertEqual(self.go.logins - before, sent)
+                await self.library.end(session)
+                # Nothing is left here, and nobody signed in at the library.
+                self.assertEqual((list(self.home.iterdir()), self.go.patrons), ([], set()))
+                self.assertEqual(await self.code(self.library.loans()), "login")
+                await self.library.adopt(await self.by_hand())
+
+    async def test_a_sign_out_also_finds_what_an_interrupted_write_has_left(self):
+        with patch.object(Path, "replace", side_effect=OSError):
+            await self.library.adopt(await self.by_hand())
+        self.assertTrue((self.home / "credentials.tmp").exists())
+        await self.library.end(self.library.part())
+        self.assertFalse([path for path in self.home.iterdir() if path.name.startswith("credentials")])
+
+    async def test_a_sign_out_right_after_a_renewal_finds_it(self):
+        gate, previous = asyncio.Event(), self.library.browser
+        close, cookies = previous.close, (self.home / "library.json").read_text()
+
+        async def slowly():
+            await gate.wait()
+            await close()
+        with patch.object(previous, "close", slowly):
+            renewing = asyncio.create_task(self.library.again())
+            async with asyncio.timeout(15):
+                while self.library.browser is previous:
+                    await asyncio.sleep(.001)
+            # It is already complete for the next start, should the app end here.
+            self.assertNotEqual((self.home / "library.json").read_text(), cookies)
+            session = self.library.part()
+            self.library.account.clear()
+            gate.set()
+            await renewing
+        await self.library.end(session)
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.assertEqual(await self.code(self.library.loans()), "login")
+
+    async def test_whoever_signs_in_during_a_renewal_stays(self):
+        other = await self.by_hand()
+        other.credentials["user"] = "another"
+        renewing = await self.held("identityProviderCallback")
+        await self.library.adopt(other)
+        kept = (self.home / "library.json").read_text()
+        self.go.gates.pop("identityProviderCallback").set()
+        self.assertEqual(await self.code(renewing), "refresh")
+        self.assertEqual(json.loads(self.file.read_text())["user"], "another")
+        self.assertEqual((self.home / "library.json").read_text(), kept)
+        self.assertIn(BOOK["id"], await self.library.loans())
+
+    async def test_without_a_readable_file_somebody_has_to_sign_in(self):
+        good = json.loads(self.file.read_text())
+        for text in ("", "{", "null", "[]", '{"user": "a"}', json.dumps({**good, "worked": "soon"})):
+            with self.subTest(text=text):
+                self.file.write_text(text)
+                self.assertFalse(self.library.due)
+                self.assertFalse(await self.returns())
+        self.file.unlink()
+        with patch("account._replace", side_effect=OSError):
+            await self.library.adopt(await self.by_hand())
+        self.assertIn(BOOK["id"], await self.library.loans())
+        self.assertFalse(await self.returns())
 
 
 class CatalogueEntries(LibraryFixture):

@@ -72,7 +72,7 @@ def exercise(browser, width, theme, origin=ORIGIN, capture=None, *, admin=False)
     dialog=frame.locator("#account")
     expect(dialog.locator("h2")).to_have_text("Log ind · Alma")
     privacy = dialog.locator("#privacy").inner_text()
-    assert "Bibliotekslogin" in privacy and "gemmer dem ikke" in privacy
+    assert all(part in privacy for part in ("Bibliotekslogin", "gemmer dem på Home Assistant", "sletter dem, når du logger ud"))
     assert ("ukrypteret" in privacy) == origin.startswith("http:")
     frame.wait_for_function("!loginButton.disabled")
     assert frame.url.endswith("/remote/1/") and "Testby" in dialog.inner_text()

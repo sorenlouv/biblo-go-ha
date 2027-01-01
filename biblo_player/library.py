@@ -1,7 +1,8 @@
 """One listener's login and loans at GO!, over the same addresses as its website.
 
 The library's own cookies are the whole login. GO!'s player gets a copy of them
-in its private Firefox. Read only book metadata, and the name and end of the
+in its private Firefox. The library ends every login, so the app also keeps the ID
+and the PIN to sign in again. Read only book metadata, and the name and end of the
 login. Never read, keep or log GO!'s tokens or IDs.
 """
 import asyncio
@@ -9,12 +10,13 @@ from datetime import datetime
 from html.parser import HTMLParser
 import math
 import re
+import time
 import unicodedata
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, CookieJar
 from yarl import URL
 
-from account import Account
+from account import Account, Credentials
 from catalogue import CatalogueError, ISBN, unlisted
 from errors import ShelfError
 import migrate
@@ -23,6 +25,13 @@ from policy import HOME, allowed
 PROVIDER = URL("https://login.bib.dk/login")
 CALLBACK = "auth/callback/adgangsplatformen"
 SIGNED_IN, GUEST = "/user/profile", "/error/login-failed-ap"
+# The login page's codes for an ID or a PIN that the library does not know. Any other is about the service.
+REFUSED = ("bonfd", "bonui")
+# The library ends a login after about 34 hours. Renew it well before that, so that it
+# does not end during a story, and half a day is left if the library is away.
+RENEWAL = 22 * 3600
+# After a refusal, the least time before the same ID and PIN are sent once more.
+PATIENCE = 3600
 
 
 class Browser:
@@ -121,7 +130,7 @@ class Login:
 
     def __init__(self):
         self.browser = Browser()
-        self.action = self.hidden = self.branch = None
+        self.action = self.hidden = self.branch = self.credentials = None
 
     async def open(self, url):
         """Return the name and number of the library that asks for the login."""
@@ -132,10 +141,17 @@ class Login:
         return self.branch
 
     async def submit(self, user, pin):
-        """Send the login once. True only if GO! then shows the listener's own page."""
-        url, _, _ = await self.browser.walk(self.action, data={
+        """Send the login once. True if GO! then shows the listener's own page, False if the library refuses it."""
+        url, status, _ = await self.browser.walk(self.action, data={
             **self.hidden, "loginBibDkUserId": user, "pincode": pin})
-        return url.with_query(None) == URL(HOME).with_path(SIGNED_IN)
+        if url.with_query(None) == URL(HOME).with_path(SIGNED_IN):
+            self.credentials = dict(user=user, pin=pin, agency=self.branch["agency"], worked=time.time(), refused=0)
+            return True
+        # The login page comes back and tells why. Without a reason it may be a refusal too.
+        if (url.with_query(None) == PROVIDER and status == 200
+                and url.query.get("error", REFUSED[0]) in REFUSED):
+            return False
+        raise ShelfError()
 
     async def close(self):
         if self.browser:
@@ -165,6 +181,7 @@ class Library:
     def __init__(self, home, catalogue):
         self.file = home / "library.json"
         self.account = Account(home)
+        self.credentials = Credentials(home)
         self.catalogue = catalogue
         self.door = asyncio.Lock()
         self.renewals = 0
@@ -190,13 +207,14 @@ class Library:
                 print("GO! login could not be saved.")
 
     async def adopt(self, login):
-        """Replace the listener's cookies with those of a completed login."""
+        """Replace the listener's cookies with those of a completed login, and remember how to renew it."""
         browser, login.browser = login.browser, None
         # Late replies to the previous login update its own cookies only.
         previous, self.browser = self.browser, browser
         self.renewals += 1
-        await previous.close()
+        self.credentials.save(login.credentials)
         self.keep(browser)
+        await previous.close()
 
     @staticmethod
     async def exchange(browser):
@@ -204,16 +222,20 @@ class Library:
         async with browser.http.get(HOME + CALLBACK, allow_redirects=False) as response:
             return URL(response.headers.get("Location", ""), encoded=True).path
 
+    def check(self, browser):
+        """Nothing may go on for a listener who has signed out, or after somebody has signed in."""
+        if browser is not self.browser:
+            raise ShelfError("refresh")
+
     async def renew(self, earlier):
-        """Exchange a live library login for a fresh GO! session. False for a guest."""
+        """Exchange a live library login for a fresh GO! session, or sign in again. False for a guest."""
         async with self.door:
             if self.renewals != earlier:
                 return True  # Another request has just done it.
             browser = self.browser
             for attempt in range(2):
                 path = await self.exchange(browser)
-                if browser is not self.browser:
-                    raise ShelfError("refresh")
+                self.check(browser)
                 if path == SIGNED_IN:
                     self.renewals += 1
                     self.keep(browser)
@@ -223,8 +245,61 @@ class Library:
                 # GO! also answers this way when the library's site is briefly
                 # away. Ask again before giving up a login that should still last.
                 if attempt or not self.account.load():
-                    return False
+                    return await self.again()
                 await asyncio.sleep(1)
+
+    @property
+    def due(self):
+        """Whether it is time to sign in again, long before the library ends the login."""
+        saved = self.credentials.load()
+        return bool(saved) and time.time() - saved["worked"] > RENEWAL
+
+    async def extend(self):
+        """Sign in again while the login lasts. If that does not work now, it simply goes on."""
+        async with self.door:
+            if self.account.load():
+                try:
+                    await self.again()
+                except (ClientError, TimeoutError, ShelfError):
+                    print("GO! login could not be renewed yet.")
+
+    async def again(self):
+        """Sign in with what the listener last used. False if there is nothing that the library accepts.
+
+        Any other trouble is an error. It says nothing about the ID and the PIN, so the app goes on trying.
+        """
+        saved, browser = self.credentials.load(), self.browser
+        if not saved or time.time() - saved["refused"] < PATIENCE:
+            return False
+        login = Login()
+        try:
+            branch = await login.open((await self.catalogue.site())["login"])
+            self.check(browser)
+            if branch["agency"] != saved["agency"]:
+                # The app has been set up for another library. That one must not get this PIN.
+                self.credentials.clear()
+                return False
+            accepted = await login.submit(saved["user"], saved["pin"])
+            if accepted and browser is not self.browser:
+                await self.end(login.browser)
+            self.check(browser)
+            if accepted:
+                # Whoever reads the loans next also asks when the new login ends.
+                self.account.save({"name": (self.account.load() or {}).get("name"), "expires": None})
+                await self.adopt(login)
+                print("GO! login renewed.")
+            elif saved["refused"]:
+                self.credentials.clear()
+                print("The library refused the remembered login again. Sign in on the shelf.")
+            else:
+                # The library's check of a login can fail for a while.
+                self.credentials.save({**saved, "refused": time.time()})
+                print("The library refused the remembered login. The app tries once more later.")
+            return accepted
+        except CatalogueError:
+            raise ShelfError() from None
+        finally:
+            await login.close()
 
     async def call(self, method, path, **options):
         """One reply from the services that need this listener's login."""
@@ -303,6 +378,7 @@ class Library:
         session, self.browser = self.browser, Browser()
         self.renewals += 1
         self.file.unlink(missing_ok=True)
+        self.credentials.clear()
         migrate.forget(self.file.parent)
         return session
 

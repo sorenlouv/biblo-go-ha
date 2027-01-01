@@ -122,7 +122,8 @@ class Go:
     def __init__(self):
         self.form, self.agency_page = FORM, "/login"
         self.patrons, self.sessions = set(), set()
-        self.reject = self.lost = False  # A refused login, or a reply that never arrives.
+        self.reject = ""  # Why the login page does not let anybody in, in its own code.
+        self.lost = False  # A reply to a login that never arrives.
         self.name, self.expires = NAME, "2099-01-01T00:00:00.000Z"
         self.loans, self.works = [], []
         self.recordings = {}  # What the player shows of each loan.
@@ -353,8 +354,9 @@ class Go:
                 request.transport.close()
                 return web.Response()
             assert (form.pop("agency"), form.pop("libraryName")) == ("700000", "Testby")
-            if self.reject or form != {"loginBibDkUserId": USER, "pincode": PIN}:
-                return web.Response(status=302, headers={"Location": "/login?token=abc&error=invalid&retries=4"})
+            reason = self.reject or form != {"loginBibDkUserId": USER, "pincode": PIN} and "bonfd"
+            if reason:
+                return web.Response(status=302, headers={"Location": f"/login?token=abc&error={reason}&retries=2"})
             return web.Response(status=302, headers={
                 "Location": f"https://{LIBRARY}/openid-connect/adgangsplatformen?code=1&state=2"})
 

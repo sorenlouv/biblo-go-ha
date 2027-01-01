@@ -60,14 +60,20 @@ biblioteket ikke et navn, står der **Logget ind**.
 
 Kontrollér bibliotekets navn, før du logger ind. Indtast lånernummer,
 bruger-id eller CPR og pinkode. Appen sender oplysningerne
-via Home Assistant til Bibliotekslogin og gemmer dem ikke.
+via Home Assistant til Bibliotekslogin.
 Login virker både med HTTP og HTTPS. Med HTTP sendes dit bruger-id og din
 pinkode ukrypteret fra din enhed til Home Assistant. Forbindelsen videre
 til Bibliotekslogin bruger altid HTTPS.
 
-Du forbliver logget ind, når du lukker siden, og når appen genstarter eller
-opdateres. Biblioteket bestemmer, hvor længe dit login gælder. I vores test
-var det 34 timer. Log derefter ind igen.
+Du forbliver logget ind, til du vælger **Log ud**, også når appen genstarter
+eller opdateres. Biblioteket afslutter ethvert login efter et stykke tid. I vores
+test var det 34 timer. Appen gemmer derfor det, du logger ind med, og logger selv
+ind igen. Dit lånernummer, bruger-id eller CPR og din pinkode ligger ukrypteret i
+appens egen mappe på Home Assistant, hvor en administrator af serveren kan læse
+dem. De indgår ikke i appens backup, og **Log ud** sletter dem.
+
+Afviser biblioteket dem, for eksempel fordi du har skiftet pinkode, prøver appen
+én gang til senere og sletter dem så. Log derefter ind igen på boghylden.
 
 Når du logger ud, gemmer appen din plads, stopper afspilningen og rydder
 køen og sovetimeren for profilen. Hvis appen ikke kan gemme din plads,
@@ -119,7 +125,7 @@ Tilføj andre administratorers Home Assistant-brugernavne under **Konfiguration 
 Alle med adgang til appen kan bruge alle profiler og se deres lån og bogmærker.
 
 Bogtitler kan vises på Cast-enheder og i Home Assistants historik.
-Login-sessioner og bogmærker ligger på Home Assistant, men indgår ikke i appens backup.
+Login og bogmærker ligger på Home Assistant, men indgår ikke i appens backup.
 
 ### Valgfrit login under udvikling
 
