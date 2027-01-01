@@ -81,7 +81,9 @@ def slow_resume(browser, *, plays):
     page.wait_for_function("calls.length > 0")
     asked.clear()
     page.evaluate("Object.values(hass.states).forEach(s => s.state = 'playing')")
-    while not asked:
+    for _ in range(250):
+        if asked:
+            break
         page.wait_for_timeout(20)
     page.wait_for_timeout(3200)
     assert not frame.locator("#notice").is_visible()

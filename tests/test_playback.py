@@ -8,6 +8,8 @@ import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from playwright.async_api import Error as BrowserError
+
 from player import BOOK, LOAN, MINI, NEST, OTHER, OTHER_LOAN, PROFILES, PlayerFixture, player_state, until
 from channel import Channel, MAX_PACKET
 from main import listen
@@ -431,15 +433,114 @@ class Playback(PlayerFixture):
         self.assertEqual(len(await self.played()), 2)
         self.assertTrue(await self.playing())
 
-    async def test_a_sign_out_ends_a_play_at_the_speaker_that_waits_for_firefox(self):
+    async def test_the_last_tap_at_the_speaker_counts_after_a_freeze(self):
+        # Pause comes while Firefox is busy, and Play again just then or soon after.
+        for again in (.1, .45, 1.2):
+            with self.subTest(again=again):
+                await self.fresh()
+                await self.start()
+                report, handled = self.relay()
+                report("playing", "paused")
+                await handled()
+                await self.busy(.3)
+                report("paused", "playing")
+                await asyncio.sleep(.05)
+                report("playing", "paused")
+                await asyncio.sleep(again)
+                report("paused", "playing")
+                await handled()
+                await self.s.check_timer()
+                self.assertTrue(await self.playing())
+                self.assertEqual((self.s.link.player, self.s.link.held, self.s.sync_error), (NEST, False, False))
+
+    async def test_commands_after_a_play_at_the_speaker_take_their_turn(self):
+        for command, playing in ((dict(action="timer", minutes=15), True), (dict(action="seek", position=300), True),
+                                 (dict(action="pause"), False), (dict(action="stop"), False)):
+            with self.subTest(command["action"]):
+                await self.fresh()
+                await self.start()
+                report, handled = self.relay()
+                report("playing", "paused")
+                await handled()
+                await self.busy(.5)
+                report("paused", "playing")
+                await until(self.remote.lock.locked)
+                if command["action"] == "seek":
+                    command["timelineId"] = self.s.timeline_id
+                self.assertEqual((await self.play(**command, output=NEST))[0], 200)
+                await handled()
+                await self.s.check_timer()
+                self.assertEqual(await self.playing(), playing)
+                self.assertEqual(self.s.link.player, NEST if command["action"] != "stop" else None)
+                self.assertFalse(self.s.sync_error)
+
+    async def test_a_move_does_not_start_a_story_that_has_ended_at_the_speaker(self):
+        for state in ("paused", "away"):
+            with self.subTest(state):
+                await self.fresh()
+                await self.start()
+                report, handled = self.relay()
+                async with self.remote.lock:  # Something else is under way.
+                    moving = asyncio.create_task(self.seek(300))
+                    await until(lambda: self.s.latest["action"] == "seek")
+                    report("playing", state)
+                self.assertEqual((await moving).status, 200)
+                self.assertEqual(len(await self.played()), 1)
+                await handled()
+                self.assertFalse(await self.playing())
+                self.assertEqual(self.s.link.player, NEST if state == "paused" else None)
+
+    async def test_play_at_the_speaker_during_a_move_goes_on_from_there(self):
+        await self.start()
+        report, handled = self.relay()
+        report("playing", "paused")
+        await handled()
+        await self.busy(.4)
+        moving = asyncio.create_task(self.seek(300))
+        await until(lambda: self.s.pending)
+        report("paused", "playing")
+        self.assertEqual((await moving).status, 200)
+        await handled()
+        self.assertEqual(await self.played(), [0, 300])
+        self.assertTrue(await self.playing())
+
+    async def test_play_at_the_speaker_just_after_pause_on_the_phone_counts(self):
+        await self.start()
+        report, handled = self.relay()
+        self.assertEqual((await self.play("pause", output=NEST))[0], 200)
+        # The phone now pauses the speaker too. Both reports can be in line at once.
+        report("playing", "paused")
+        report("paused", "playing")
+        await handled()
+        self.assertTrue(await self.playing())
+        self.assertFalse(self.s.link.held)
+
+    async def test_a_failed_pause_is_not_made_up_for_after_the_next_play(self):
         await self.start()
         await self.event("playing", "paused")
-        await self.busy(.5)
-        playing = asyncio.create_task(self.event("paused", "playing"))
-        await until(self.remote.lock.locked)
-        self.s.intervene()
-        await playing
-        self.assertEqual(await self.played(), [0])
+        with patch("shelf.press_pause", side_effect=BrowserError("no answer")):
+            await self.refuse(dict(action="pause", output=NEST), 503, "player")
+        await self.event("paused", "playing")
+        await self.s.check_timer()
+        self.assertTrue(await self.playing())
+        self.assertEqual(self.s.link.player, NEST)
+
+    async def test_a_failed_rewind_is_a_failure_also_if_the_speaker_has_paused(self):
+        await self.start()
+        await self.event("playing", "paused")
+        self.s.paused_at -= 90
+        report, handled = self.relay()
+
+        async def seek(*_, **__):
+            report("playing", "paused")
+            return False
+        with patch("timeline.seek", seek):
+            report("paused", "playing")
+            await handled()
+        self.assertTrue(self.s.restore_error)
+        self.assertIsNone(self.s.link.player)
+        await self.s.check_timer()
+        self.assertTrue(self.s.sync_error)
 
     async def test_only_the_latest_of_the_late_reports_can_pause_the_story(self):
         await self.start()

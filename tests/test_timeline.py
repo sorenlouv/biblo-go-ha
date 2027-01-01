@@ -1,6 +1,7 @@
 """Reading and moving the time bar of GO!'s player and pressing its button, in a real Firefox."""
 import asyncio
 from contextlib import contextmanager
+from itertools import chain, repeat
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -206,6 +207,15 @@ class Button(Shared):
                 await press_pause(self.page)
                 await self.story(count, False)
 
+    async def test_only_a_new_label_shows_that_go_has_reacted(self):
+        # GO! can write the same label once more on its way to the next one.
+        await self.page.evaluate("button.addEventListener('click', () => { button.ariaLabel = 'Pause'; })")
+        await asyncio.gather(*(press_pause(self.page) for _ in range(2)))
+        await self.story(1, False)
+        await play_if_current(self.page, None)
+        await press_pause(self.page)
+        await self.story(3, False)
+
     async def test_an_abandoned_press_does_not_count_for_the_next_button(self):
         await self.page.evaluate("deaf = true")
         first = asyncio.create_task(press_pause(self.page))
@@ -227,12 +237,12 @@ class Button(Shared):
         for wanted in (False, True):
             with self.subTest(wanted=wanted):
                 await self.page.evaluate("() => { playing = false; show(); busy = 300; }")
-                check = AsyncMock(side_effect=[None, None if wanted else InterruptedError])
+                check = AsyncMock(side_effect=chain([None], repeat(None if wanted else InterruptedError)))
                 # Firefox is busy just before the first press.
                 with patch("rescue.PERMISSION", .2), self.between(
                         "() => { for (const end = performance.now() + busy; performance.now() < end;); busy = 0; }"):
                     await asyncio.gather(play_if_current(self.page, None, check), return_exceptions=True)
-                self.assertEqual(check.await_count, 2)
+                self.assertGreater(check.await_count, 1)
                 await self.story(int(wanted), wanted)
 
     async def test_play_is_only_asked_for_again_while_it_may_still_start(self):

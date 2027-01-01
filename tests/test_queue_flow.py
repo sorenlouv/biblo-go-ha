@@ -677,13 +677,13 @@ class QueueFlow(GuardedFixture):
         self.assertFalse(self.s.queue.failed)
 
     async def test_a_pause_that_is_over_cannot_stop_the_next_book(self):
-        for over in (True, False):
-            with self.subTest(over=over):
+        for over, age in ((True, 12), (True, 1), (False, 12), (False, 1)):
+            with self.subTest(over=over, age=age):
                 await self.start()
                 await self.edit()
                 await self.finish()
                 # It had to wait for a busy Firefox, behind the tick that starts the next book.
-                pause = dict(player=NEST, before="playing", state="paused", at=time.time() - 12)
+                pause = dict(player=NEST, before="playing", state="paused", at=time.time() - age)
                 self.s.link.last = pause["at"] - 1
                 self.assertTrue(self.s.capture_speaker(pause))
                 begin = self.s.begin

@@ -221,6 +221,22 @@ class PlayerFixture(Shared):
     async def event(self, before, state, speaker=NEST, age=0, shelf=None):
         await self.speaker_event(dict(player=speaker, before=before, state=state, at=time.time() - age), shelf)
 
+    def relay(self):
+        """Pass on reports as the app does: each is noted on arrival, and handled after the one before."""
+        line = asyncio.Queue()
+
+        async def deliver():
+            while True:
+                await self.s.speaker_event(await line.get())
+                line.task_done()
+
+        def report(before, state, speaker=NEST, age=0):
+            message = dict(player=speaker, before=before, state=state, at=time.time() - age)
+            if self.s.capture_speaker(message):
+                line.put_nowait(message)
+        self.addCleanup(asyncio.create_task(deliver()).cancel)
+        return report, line.join
+
     async def status(self):
         return json.loads((await self.remote.status(None)).body)
 

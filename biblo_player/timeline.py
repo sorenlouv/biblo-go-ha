@@ -15,15 +15,18 @@ ALLOWANCE = 2.5
 LOOK = .025  # Seconds between two looks at its page.
 # GO! has one button for both, and it shows the new label a few milliseconds after a press.
 # Playwright first finds the button and then uses it, so check the label again at the press.
-# Two presses cancel out. The button therefore notes a press until its label changes, or
+# Two presses cancel out. The button therefore notes a press until it has another label, or
 # for so many looks that GO! must have ignored it. Whoever made the press can be gone by then.
 _PAUSE = """([button], looks) => {
     if (!button) return true;
     if (button.bibloPressed < looks) button.bibloPressed++;
     else if (button.isConnected && button.matches('[aria-label="Pause"]:enabled:not([aria-disabled="true"])')) {
+        if (!("bibloPressed" in button)) new MutationObserver((changes, observer) => {
+            if (button.getAttribute("aria-label") === "Pause") return;
+            delete button.bibloPressed;
+            observer.disconnect();
+        }).observe(button, {attributeFilter: ["aria-label"]});
         button.bibloPressed = 0;
-        const label = new MutationObserver(() => { delete button.bibloPressed; label.disconnect(); });
-        label.observe(button, {attributeFilter: ["aria-label"]});
         button.click();
     }
     return false;

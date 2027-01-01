@@ -81,6 +81,9 @@ class Flow(PlayerFixture):
         await self.event("playing", "paused", self.player)
         await until(lambda: not self.g.session)
 
+    def tap(self, before, state):
+        self.reports.send(self.player, before, state, time.time())
+
     async def prepare_resume(self, **fields):
         request = dict(action="prepare", intent="resume", output=self.player,
                        pausedId=self.s.timeline_id, sleepUntil=self.s.sleep_until)
@@ -254,6 +257,61 @@ class Flow(PlayerFixture):
                     await self.event("paused", "playing", MINI)
                 self.assertEqual(len(await self.played()), 1 + press)
                 self.assertEqual(await self.playing(), press)
+
+    async def test_native_play_is_never_pressed_after_its_limit(self):
+        import shelf
+        play = shelf.play_if_current
+
+        async def late(page, *args):
+            await self.busy(.6)  # Just as the press is on its way.
+            await play(page, *args)
+        await self.setup_player()
+        await self.hold_speaker()
+        self.assertTrue((await self.prepare_resume())["native"])
+        self.s.native = self.s.serial, time.monotonic() + .4
+        self.link.state("playing")
+        self.link.cast_state("playing")
+        with patch("shelf.play_if_current", late):
+            await self.event("paused", "playing", MINI)
+        self.assertEqual(len(await self.played()), 1)
+        self.assertFalse(await self.playing())
+
+    async def test_a_late_pause_does_not_take_back_play_on_the_phone(self):
+        await self.setup_player()
+        await self.hold_speaker()
+        await self.busy(.4)
+        # Two taps at the speaker, and then one on the phone.
+        self.tap("paused", "playing")
+        await until(self.remote.lock.locked)
+        self.tap("playing", "paused")
+        self.assertTrue((await self.prepare_resume())["native"])
+        self.link.state("playing")
+        self.link.cast_state("playing")
+        self.tap("paused", "playing")
+        await until(lambda: self.s.was_playing and not self.s.paused_at)
+        self.assertTrue(await self.playing())
+        self.assertEqual(self.s.link.player, MINI)
+
+    async def test_two_taps_at_the_speaker_during_a_native_play_leave_it_playing(self):
+        await self.setup_player()
+        await self.hold_speaker()
+        self.assertTrue((await self.prepare_resume())["native"])
+        self.link.state("playing")
+        self.link.cast_state("playing")
+
+        async def tapped(*_, **__):
+            # The monitor has seen the Pause in between.
+            before = self.s.link.latest
+            self.tap("playing", "paused")
+            self.tap("paused", "playing")
+            await until(lambda: self.s.link.latest["at"] > before["at"] and not self.s.link.silent())
+            return False
+        with patch.object(self.r, "confirm", tapped):
+            self.tap("paused", "playing")
+            await until(lambda: not self.s.paused_at or self.s.need_pause)
+        await self.s.check_timer()
+        self.assertTrue(await self.playing())
+        self.assertEqual((self.s.link.player, self.s.sync_error), (MINI, False))
 
     async def test_native_ignores_replacement_after_prepare(self):
         await self.setup_player()

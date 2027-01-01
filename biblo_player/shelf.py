@@ -634,7 +634,7 @@ class Shelf:
                 return fail("changed")
         return web.json_response(reply)
 
-    async def native_resume(self, page):
+    async def native_resume(self, page, check):
         (serial, until), self.native = self.native, None
         monitor = self.rescue
         if self.serial != serial:
@@ -644,24 +644,20 @@ class Shelf:
         if time.monotonic() >= until or not await monitor.confirm("playing", grace=.8):
             raise InterruptedError
 
-        def verify():
-            if (serial != self.serial or self.link.silent() or not self.unchanged_pause(page, state)
+        async def verify():
+            await check()
+            if (serial != self.serial or not self.unchanged_pause(page, state)
                     or self.sleep_until and time.time() >= self.sleep_until):
                 raise InterruptedError
 
-        async def check():
-            # Only the press has to be in time. GO! can react to it later.
-            if time.monotonic() >= until:
-                raise InterruptedError
-            verify()
-
         state = await player_state(page)
-        await check()
+        # Only the press has to be in time. GO! can react to it later.
+        deadline = min(filter(None, (self.sleep_until, time.time() + until - time.monotonic())))
         try:
-            await play_if_current(page, self.sleep_until, check)
+            await play_if_current(page, deadline, verify)
             if not await monitor.confirm("playing"):
                 raise InterruptedError
-            verify()
+            await verify()
         except (BrowserError, InterruptedError, ShelfError):
             self.cleanup_pause = True
             await undo_play(page)
@@ -1149,7 +1145,7 @@ class Shelf:
                     if not state.get("duration") or target > state["duration"]:
                         return fail("position", 400)
                     play = (state["playing"] and not self.cleanup_pause and not self.need_pause
-                            and not self.link.expired())
+                            and not self.link.silent() and not self.link.expired())
                     await self.reposition(page, target, play=play)
                 elif starting:
                     self.native = None
@@ -1249,7 +1245,10 @@ class Shelf:
                 and stamp > self.link.last):
             self.intervene()
         if self.pending:
-            self.pending.hear(message)
+            heard = self.pending.hear(message)
+            if (heard and message["state"] == "playing" and self.link.held
+                    and self.pending is self.link and not self.advancing):
+                return True  # Somebody moves a paused story. It goes on from its new place.
             event = self.pending.accept(message)
             if event == "pause":
                 self.pending.held = True
@@ -1286,8 +1285,8 @@ class Shelf:
                 elif event in ("pause", "detach"):
                     if event == "detach" and not message["taken"]:
                         self.queue.clear()
-                    if held and event == "pause" and message["before"] == "snapshot":
-                        return
+                    if held and event == "pause":
+                        return  # Somebody can have pressed Play on the phone since.
                     self.intervene()
                     if not held:
                         await self.pause(page)
@@ -1298,10 +1297,10 @@ class Shelf:
                         # The loan has ended, or somebody else has signed in. Only a tap on the shelf goes on.
                         self.link.bind(None)
                         return
-                    serial = self.serial
 
                     async def check():
-                        if serial != self.serial or self.link.silent():
+                        # A command from the phone is next in line, and sees to GO! itself.
+                        if self.link.over(message):
                             raise InterruptedError
                     state = await player_state(page)
                     if self.at_end(state):
@@ -1316,16 +1315,18 @@ class Shelf:
                                   and time.monotonic() - self.paused_at < QUICK_PAUSE
                                   and self.unchanged_pause(page, state))
                     if native:
-                        await self.native_resume(page)
+                        await self.native_resume(page, check)
                     else:
                         await self.resume(page, check)
+                    self.cleanup_pause = False  # A Pause that had failed is over.
                     self.rescue.arm(resumed=native or continuous)
                     if not (native or continuous):
                         await self.rescue.publish_title(timing_only=True)
                     print("GO! resumed with speaker.")
             except (BrowserError, TimeoutError, ShelfError, InterruptedError):
-                if event == "resume" and self.link.silent():
-                    # It has paused or gone since, and GO! only has to do the same. That report is next in line.
+                if event == "resume" and self.link.over(message) and not self.restore_error:
+                    # That is no fault. GO! only has to be paused like the speaker. Its Pause is
+                    # next in line, and perhaps another Play after it.
                     with suppress(BrowserError):
                         await self.pause(page)
                         self.link.held = True

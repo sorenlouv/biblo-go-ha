@@ -64,6 +64,7 @@ class Reports:
 
 class SpeakerLink:
     def __init__(self):
+        self.pauses = 0
         self.bind(None)
 
     def bind(self, player):
@@ -80,10 +81,16 @@ class SpeakerLink:
 
     def hear(self, data):
         """Note a report on arrival. Return whether it is about this speaker, and worth waiting for the browser."""
-        if data["player"] != self.player:
+        if data["player"] != self.player or data["at"] <= self.last:
             return False
         self.latest = data
+        self.pauses += self.silent()
+        data["pauses"] = self.pauses
         return True
+
+    def over(self, play):
+        """Whether the speaker has paused or gone since this Play, even if somebody has pressed Play once more."""
+        return play["pauses"] != self.pauses
 
     def silent(self):
         """Whether the speaker has paused or gone, by the last thing heard of it. That can still be waiting in line."""
@@ -99,6 +106,9 @@ class SpeakerLink:
         # A late report must never start audio. But GO! must not play on while the
         # last thing known of the speaker is that it has paused or gone.
         if age > 10 and not (data is self.latest and self.silent()):
+            return None
+        # Nor does a Pause count that is over, though nobody has told when the speaker played on.
+        if state == "paused" and self.latest and (self.latest["before"], self.latest["state"]) == ("snapshot", "playing"):
             return None
         # A queued snapshot uses its render time and may be slightly newer
         # than a real transition waiting behind it. Never mask that transition.
