@@ -1145,7 +1145,7 @@ class Shelf:
                     if not state.get("duration") or target > state["duration"]:
                         return fail("position", 400)
                     play = (state["playing"] and not self.cleanup_pause and not self.need_pause
-                            and not self.link.silent() and not self.link.expired())
+                            and not self.link.expired())
                     await self.reposition(page, target, play=play)
                 elif starting:
                     self.native = None

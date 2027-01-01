@@ -474,21 +474,30 @@ class Playback(PlayerFixture):
                 self.assertEqual(self.s.link.player, NEST if command["action"] != "stop" else None)
                 self.assertFalse(self.s.sync_error)
 
-    async def test_a_move_does_not_start_a_story_that_has_ended_at_the_speaker(self):
-        for state in ("paused", "away"):
-            with self.subTest(state):
+    async def test_the_last_tap_at_the_speaker_counts_behind_a_move(self):
+        seek = timeline.seek
+        for state, *then in (("paused",), ("away",), ("paused", "playing"), ("paused", "buffering", "playing")):
+            with self.subTest([state, *then]):
                 await self.fresh()
                 await self.start()
                 report, handled = self.relay()
-                async with self.remote.lock:  # Something else is under way.
-                    moving = asyncio.create_task(self.seek(300))
-                    await until(lambda: self.s.latest["action"] == "seek")
-                    report("playing", state)
-                self.assertEqual((await moving).status, 200)
-                self.assertEqual(len(await self.played()), 1)
+
+                async def meanwhile(*args, **kwargs):
+                    for change in zip([state, *then], then):
+                        report(*change)
+                    return await seek(*args, **kwargs)
+                with patch("timeline.seek", meanwhile):
+                    async with self.remote.lock:  # Something else is under way.
+                        moving = asyncio.create_task(self.seek(300))
+                        await until(lambda: self.s.latest["action"] == "seek")
+                        report("playing", state)
+                    self.assertEqual((await moving).status, 200)
                 await handled()
-                self.assertFalse(await self.playing())
+                if state == "away":
+                    await until(lambda: self.s.paused_at)
+                self.assertEqual(await self.playing(), bool(then))
                 self.assertEqual(self.s.link.player, NEST if state == "paused" else None)
+                self.assertEqual(self.s.link.held, state == "paused" and not then)
 
     async def test_play_at_the_speaker_during_a_move_goes_on_from_there(self):
         await self.start()
@@ -505,15 +514,20 @@ class Playback(PlayerFixture):
         self.assertTrue(await self.playing())
 
     async def test_play_at_the_speaker_just_after_pause_on_the_phone_counts(self):
-        await self.start()
-        report, handled = self.relay()
-        self.assertEqual((await self.play("pause", output=NEST))[0], 200)
-        # The phone now pauses the speaker too. Both reports can be in line at once.
-        report("playing", "paused")
-        report("paused", "playing")
-        await handled()
-        self.assertTrue(await self.playing())
-        self.assertFalse(self.s.link.held)
+        for snapshot in (False, True):
+            with self.subTest(snapshot=snapshot):
+                await self.fresh()
+                await self.start()
+                report, handled = self.relay()
+                self.assertEqual((await self.play("pause", output=NEST))[0], 200)
+                # The phone now pauses the speaker too. All the reports can be in line at once.
+                report("playing", "paused")
+                report("paused", "playing")
+                if snapshot:
+                    report("snapshot", "playing")
+                await handled()
+                self.assertTrue(await self.playing())
+                self.assertFalse(self.s.link.held)
 
     async def test_a_failed_pause_is_not_made_up_for_after_the_next_play(self):
         await self.start()

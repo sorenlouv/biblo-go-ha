@@ -83,6 +83,9 @@ class SpeakerLink:
         """Note a report on arrival. Return whether it is about this speaker, and worth waiting for the browser."""
         if data["player"] != self.player or data["at"] <= self.last:
             return False
+        if self.latest and self.latest["state"] == "paused" and (data["before"], data["state"]) == ("snapshot", "playing"):
+            # The speaker has played on, though nobody has told when. Its Pause can still be waiting in line.
+            self.latest["over"] = True
         self.latest = data
         self.pauses += self.silent()
         data["pauses"] = self.pauses
@@ -101,14 +104,11 @@ class SpeakerLink:
             return None
         stamp, state, before = data["at"], data["state"], data["before"]
         age = time.time() - stamp
-        if stamp <= self.last or age < -2:
+        if stamp <= self.last or age < -2 or data.get("over"):
             return None
         # A late report must never start audio. But GO! must not play on while the
         # last thing known of the speaker is that it has paused or gone.
         if age > 10 and not (data is self.latest and self.silent()):
-            return None
-        # Nor does a Pause count that is over, though nobody has told when the speaker played on.
-        if state == "paused" and self.latest and (self.latest["before"], self.latest["state"]) == ("snapshot", "playing"):
             return None
         # A queued snapshot uses its render time and may be slightly newer
         # than a real transition waiting behind it. Never mask that transition.
