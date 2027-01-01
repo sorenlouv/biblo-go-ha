@@ -29,8 +29,6 @@ OUTAGE_REWIND = 25
 QUICK_PAUSE = 60
 FAST_REUSE = 300
 STAGE_TIMEOUT = 10
-# How long a tap on Play waits for a busy Firefox. Every start is checked again after the press.
-PATIENCE = 10
 # How long the speaker may take, and how much longer while Firefox starts.
 TICKET, COLD = 20, 15
 CACHE_SECONDS = 180
@@ -647,14 +645,20 @@ class Shelf:
             raise InterruptedError
 
         def verify():
-            if (serial != self.serial or not self.unchanged_pause(page, state)
-                    or time.monotonic() >= until or self.sleep_until and time.time() >= self.sleep_until):
+            if (serial != self.serial or self.link.silent() or not self.unchanged_pause(page, state)
+                    or self.sleep_until and time.time() >= self.sleep_until):
                 raise InterruptedError
 
+        async def check():
+            # Only the press has to be in time. GO! can react to it later.
+            if time.monotonic() >= until:
+                raise InterruptedError
+            verify()
+
         state = await player_state(page)
-        verify()
+        await check()
         try:
-            await play_if_current(page, self.sleep_until, until - time.monotonic())
+            await play_if_current(page, self.sleep_until, check)
             if not await monitor.confirm("playing"):
                 raise InterruptedError
             verify()
@@ -714,13 +718,21 @@ class Shelf:
             return (self.cancelled or self.pending and self.pending.held or
                     self.sleep_until and time.time() >= self.sleep_until)
 
-        if not play or interrupted():
-            return
-        try:
-            await play_if_current(page, self.sleep_until, PATIENCE)
+        async def wanted():
             if check:
                 await check()
             if interrupted():
+                raise InterruptedError
+
+        if not play or interrupted():
+            return
+        try:
+            try:
+                await play_if_current(page, self.sleep_until, wanted)
+                await wanted()
+            except InterruptedError:
+                if not interrupted():
+                    raise
                 await press_pause(page)
                 return
         except (BrowserError, InterruptedError, ShelfError) as error:
@@ -732,16 +744,13 @@ class Shelf:
 
     async def ensure_playing(self, page, check):
         await wait_until(page.locator(f'{PAUSE}, {PLAY}:enabled:not([aria-disabled="true"])').count, 3)
-        if check:
-            await check()
         if not await page.locator(PAUSE).count():
-            await play_if_current(page, self.sleep_until, PATIENCE)
+            await play_if_current(page, self.sleep_until, check)
         if self.sleep_until and time.time() >= self.sleep_until:
             raise InterruptedError
-        if check:
-            await check()
+        await check()
 
-    async def resume(self, page, *, restart=False, check=None):
+    async def resume(self, page, check, *, restart=False):
         if self.restore_error or (self.current and not self.matches(page)):
             raise ShelfError("restore")
         if restart:
@@ -918,7 +927,7 @@ class Shelf:
         if self.reusable(book, sample):
             state = await player_state(page)
             if state["loaded"] and not await asking(page):
-                await self.resume(page, restart=restart or self.at_end(state), check=check)
+                await self.resume(page, check, restart=restart or self.at_end(state))
                 return
         await self.pause(page)
         await check()
@@ -948,7 +957,7 @@ class Shelf:
         if restart:
             await self.reposition(self.page, 0, play=True, check=check)
         else:
-            await self.resume(self.page, check=check)
+            await self.resume(self.page, check)
 
     async def refusal(self, action, data):
         """Refuse here what the locked handler would refuse, before the caller intervenes.
@@ -1182,9 +1191,7 @@ class Shelf:
                         self.queue.clear()
                         self.link.bind(None)
                         self.sleep_until = None
-                    if action != "pause":
-                        # The timer tick retries if GO! fails to pause a book nobody can hear.
-                        self.cleanup_pause = True
+                    self.cleanup_pause = True  # The timer tick tries again if GO! does not pause.
                     await self.pause(page)
                     if action == "release":
                         # Before the old speaker reports away, which would clear the queue.
@@ -1242,6 +1249,7 @@ class Shelf:
                 and stamp > self.link.last):
             self.intervene()
         if self.pending:
+            self.pending.hear(message)
             event = self.pending.accept(message)
             if event == "pause":
                 self.pending.held = True
@@ -1290,6 +1298,11 @@ class Shelf:
                         # The loan has ended, or somebody else has signed in. Only a tap on the shelf goes on.
                         self.link.bind(None)
                         return
+                    serial = self.serial
+
+                    async def check():
+                        if serial != self.serial or self.link.silent():
+                            raise InterruptedError
                     state = await player_state(page)
                     if self.at_end(state):
                         await self.record(page, state, force=True)
@@ -1305,12 +1318,18 @@ class Shelf:
                     if native:
                         await self.native_resume(page)
                     else:
-                        await self.resume(page)
+                        await self.resume(page, check)
                     self.rescue.arm(resumed=native or continuous)
                     if not (native or continuous):
                         await self.rescue.publish_title(timing_only=True)
                     print("GO! resumed with speaker.")
             except (BrowserError, TimeoutError, ShelfError, InterruptedError):
+                if event == "resume" and self.link.silent():
+                    # It has paused or gone since, and GO! only has to do the same. That report is next in line.
+                    with suppress(BrowserError):
+                        await self.pause(page)
+                        self.link.held = True
+                        return
                 self.link.bind(None)
                 self.need_pause = True
                 print("GO! speaker control unavailable.")

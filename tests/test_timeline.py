@@ -1,8 +1,9 @@
 """Reading and moving the time bar of GO!'s player and pressing its button, in a real Firefox."""
 import asyncio
 from contextlib import contextmanager
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from playwright.async_api import Error as BrowserError, Locator
 
@@ -124,9 +125,10 @@ class Button(Shared):
         self.addAsyncCleanup(self.page.close)
         await self.page.set_content("""<button aria-label="Pause">GO!</button><script>
             const button = document.querySelector("button");
-            let playing = true, presses = 0, deaf = false;
+            let playing = true, clicks = 0, presses = 0, deaf = false, busy = 0;
             const show = () => { button.ariaLabel = playing ? "Pause" : "Afspil"; };
             button.onclick = () => {
+                clicks++;
                 if (deaf || button.ariaDisabled === "true") return;
                 presses++;
                 playing = !playing;
@@ -203,6 +205,46 @@ class Button(Shared):
                 }""", off)
                 await press_pause(self.page)
                 await self.story(count, False)
+
+    async def test_an_abandoned_press_does_not_count_for_the_next_button(self):
+        await self.page.evaluate("deaf = true")
+        first = asyncio.create_task(press_pause(self.page))
+        while not await self.page.evaluate("clicks"):
+            pass
+        first.cancel()
+        # GO! shows another player, which takes a moment to be ready.
+        await self.page.evaluate("""() => {
+            const next = button.cloneNode(true);
+            next.onclick = () => { presses++; next.ariaLabel = "Afspil"; };
+            next.disabled = true;
+            setTimeout(() => { next.disabled = false; }, 200);
+            button.replaceWith(next);
+        }""")
+        await press_pause(self.page)
+        await self.story(1, True)
+
+    async def test_a_press_on_play_that_comes_late_is_only_made_if_still_wanted(self):
+        for wanted in (False, True):
+            with self.subTest(wanted=wanted):
+                await self.page.evaluate("() => { playing = false; show(); busy = 300; }")
+                check = AsyncMock(side_effect=[None, None if wanted else InterruptedError])
+                # Firefox is busy just before the first press.
+                with patch("rescue.PERMISSION", .2), self.between(
+                        "() => { for (const end = performance.now() + busy; performance.now() < end;); busy = 0; }"):
+                    await asyncio.gather(play_if_current(self.page, None, check), return_exceptions=True)
+                self.assertEqual(check.await_count, 2)
+                await self.story(int(wanted), wanted)
+
+    async def test_play_is_only_asked_for_again_while_it_may_still_start(self):
+        await self.page.evaluate("() => { playing = false; show(); }")
+        for name, check, deadline in (("nobody can tell whether it is wanted", None, None),
+                                      ("the sleep timer has run out", AsyncMock(), time.time() - 1)):
+            with self.subTest(name), patch("rescue.PERMISSION", -1), self.assertRaises(InterruptedError):
+                await asyncio.wait_for(play_if_current(self.page, deadline, check), 1)
+        with patch.multiple("rescue", PERMISSION=-1, PATIENCE=.3), self.assertRaises(InterruptedError):
+            await asyncio.wait_for(play_if_current(self.page, None, check), 2)
+        self.assertGreater(check.await_count, 2)
+        await self.story(0, False)
 
     async def test_a_press_on_pause_that_go_has_ignored_is_repeated(self):
         await self.page.evaluate("deaf = true")

@@ -6,7 +6,7 @@ import socket
 import sqlite3
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from player import BOOK, LOAN, MINI, NEST, OTHER, OTHER_LOAN, PROFILES, PlayerFixture, player_state, until
 from channel import Channel, MAX_PACKET
@@ -39,7 +39,7 @@ class ParallelPlayback(PlayerFixture):
         self.assertFalse(await self.playing(b))
         self.assertEqual(b.marks.load(OTHER)["position"], 120)
         self.assertFalse(a.marks.load(OTHER))
-        await b.speaker_event(dict(player=MINI, before="paused", state="playing", at=time.time()))
+        await self.event("paused", "playing", MINI, shelf=b)
         self.assertTrue(await self.playing(b))
         self.assertEqual(a.sleep_until, deadline)
         a.sleep_until = time.time() - 1
@@ -339,24 +339,50 @@ class Playback(PlayerFixture):
         self.assertTrue(await self.playing())
         await self.s.pause(self.page)
         await self.busy(3.2)
-        await self.s.ensure_playing(self.page, None)
+        await self.s.ensure_playing(self.page, AsyncMock())
         self.assertEqual(await self.played(), [0, 300, 300])
 
-    async def test_a_late_press_on_play_is_taken_back_after_a_stop(self):
+    async def test_a_press_on_play_that_comes_late_is_not_made_after_a_stop(self):
         import shelf
         play = shelf.play_if_current
 
         async def late(*args):
-            await self.busy(1)
+            # A Stop can also come just after the press. Then it is taken back.
+            await self.busy(1, press=pressed)
             stopping.append(asyncio.create_task(self.play("stop", output=NEST)))
             await play(*args)
-        stopping = []
-        with patch("shelf.play_if_current", late):
-            ticket = (await self.play("prepare", intent="loan", id=BOOK["id"], output=NEST))[1]["ticket"]
-            await self.refuse(dict(action="loan", id=BOOK["id"], output=NEST, ticket=ticket), 409, "changed")
-        self.assertEqual((await stopping[0])[0], 200)
-        self.assertFalse(await self.playing())
-        self.assertIsNone(self.s.link.player)
+        for pressed in (False, True):
+            with self.subTest(pressed=pressed):
+                await self.fresh()
+                stopping = []
+                with patch("shelf.play_if_current", late):
+                    ticket = (await self.play("prepare", intent="loan", id=BOOK["id"], output=NEST))[1]["ticket"]
+                    await self.refuse(dict(action="loan", id=BOOK["id"], output=NEST, ticket=ticket), 409, "changed")
+                self.assertEqual((await stopping[0])[0], 200)
+                self.assertEqual(len(await self.played()), pressed)
+                self.assertFalse(await self.playing())
+                self.assertIsNone(self.s.link.player)
+
+    async def test_a_pause_at_the_speaker_during_a_slow_move_is_no_failure(self):
+        import shelf
+        play = shelf.play_if_current
+
+        async def late(*args):
+            await self.busy(1, press=pressed)
+            asyncio.get_running_loop().call_later(.3, self.s.capture_speaker, dict(
+                player=NEST, before="playing", state="paused", at=time.time()))
+            await play(*args)
+        await self.start()
+        for pressed in (False, True):
+            with self.subTest(pressed=pressed):
+                with patch("shelf.play_if_current", late):
+                    self.assertEqual((await self.seek(300)).status, 200)
+                self.assertEqual(len(await self.played()), 1 + 2 * pressed)
+                self.assertFalse(await self.playing())
+                # The speaker still has the story.
+                await self.s.check_timer()
+                await self.event("paused", "playing")
+                self.assertTrue(await self.playing())
 
     async def test_a_press_on_pause_waits_for_a_busy_firefox(self):
         await self.start()
@@ -377,21 +403,43 @@ class Playback(PlayerFixture):
         for report in reports:
             await self.s.speaker_event(report)
 
-    async def test_a_pause_at_the_speaker_counts_after_a_play_that_had_to_wait_for_firefox(self):
+    async def behind(self, work, waits=0):
+        """Pause at the speaker while Firefox is busy with something else."""
+        await self.busy(.5)
+        working = asyncio.create_task(work)
+        await until(self.remote.lock.locked)
+        pause = dict(player=NEST, before="playing", state="paused", at=time.time())
+        self.assertTrue(self.s.capture_speaker(pause))
+        await working
+        with patch("speaker_sync.time", Mock(time=lambda: time.time() + waits, monotonic=time.monotonic)):
+            await self.s.speaker_event(pause)
+        self.assertFalse(await self.playing())
+
+    async def test_a_pause_at_the_speaker_counts_however_long_it_waits_for_firefox(self):
+        await self.start()
+        await self.behind(self.s.check_timer(), waits=12)
+        self.assertTrue(self.s.link.held)
+
+    async def test_a_pause_at_the_speaker_ends_a_play_that_waits_for_firefox(self):
+        await self.start()
+        await self.event("playing", "paused")
+        await self.behind(self.event("paused", "playing"))
+        self.assertEqual(await self.played(), [0])
+        # The speaker still has the story, and its next Play goes on with it.
+        await self.s.check_timer()
+        await self.event("paused", "playing")
+        self.assertEqual(len(await self.played()), 2)
+        self.assertTrue(await self.playing())
+
+    async def test_a_sign_out_ends_a_play_at_the_speaker_that_waits_for_firefox(self):
         await self.start()
         await self.event("playing", "paused")
         await self.busy(.5)
         playing = asyncio.create_task(self.event("paused", "playing"))
         await until(self.remote.lock.locked)
-        pause = dict(player=NEST, before="playing", state="paused", at=time.time())
-        self.assertTrue(self.s.capture_speaker(pause))
+        self.s.intervene()
         await playing
-        with patch("speaker_sync.time", Mock(time=lambda: time.time() + 12, monotonic=time.monotonic)):
-            await self.s.speaker_event(pause)
-        self.assertFalse(await self.playing())
-        # The speaker still has the story, and its next Play goes on with it.
-        await self.event("paused", "playing")
-        self.assertTrue(await self.playing())
+        self.assertEqual(await self.played(), [0])
 
     async def test_only_the_latest_of_the_late_reports_can_pause_the_story(self):
         await self.start()
@@ -417,7 +465,7 @@ class Playback(PlayerFixture):
         await self.busy(.8)
         self.s.prepared.expires = time.monotonic() + .4
         await self.refuse(dict(action="resume", output=NEST, ticket=ticket), 409, "changed")
-        self.assertFalse(await self.playing())
+        self.assertEqual(await self.played(), [0])
         self.assertEqual((await self.play("resume", output=NEST))[0], 200)
         self.assertTrue(await self.playing())
 

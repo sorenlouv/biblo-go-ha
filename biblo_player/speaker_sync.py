@@ -85,6 +85,10 @@ class SpeakerLink:
         self.latest = data
         return True
 
+    def silent(self):
+        """Whether the speaker has paused or gone, by the last thing heard of it. That can still be waiting in line."""
+        return bool(self.latest) and self.latest["state"] in ("paused", "away")
+
     def accept(self, data):
         if not self.player or data["player"] != self.player:
             return None
@@ -94,7 +98,7 @@ class SpeakerLink:
             return None
         # A late report must never start audio. But GO! must not play on while the
         # last thing known of the speaker is that it has paused or gone.
-        if age > 10 and not (data is self.latest and state in ("paused", "away")):
+        if age > 10 and not (data is self.latest and self.silent()):
             return None
         # A queued snapshot uses its render time and may be slightly newer
         # than a real transition waiting behind it. Never mask that transition.

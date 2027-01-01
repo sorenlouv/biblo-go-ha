@@ -318,7 +318,8 @@ class QueueFlow(GuardedFixture):
         self.assertEqual((self.s.rescue.key, self.s.link.player), (key, NEST))
 
     async def test_failed_pause_never_leaves_an_unheard_book_running(self):
-        for action in (dict(action="release", output=NEST, sleepUntil=self.deadline, playing=True), dict(action="stop")):
+        for action in (dict(action="release", output=NEST, sleepUntil=self.deadline, playing=True),
+                       dict(action="stop"), dict(action="pause", output=NEST)):
             with self.subTest(action=action["action"]):
                 with patch("shelf.press_pause", side_effect=BrowserError("")):
                     result = await self.s.play(dict(action, timelineId=self.s.timeline_id))
@@ -654,6 +655,48 @@ class QueueFlow(GuardedFixture):
         self.assertFalse(await self.playing())
         self.assertFalse(self.link.calls)
         self.assertFalse(self.s.queue.failed)
+
+    async def test_pause_on_speaker_ends_a_play_that_waits_for_firefox(self):
+        import shelf
+        await self.edit()
+        await self.finish()
+        play, played = shelf.play_if_current, []
+
+        async def late(page, *args):
+            await self.busy(1, page=page)
+            asyncio.get_running_loop().call_later(.3, self.s.capture_speaker, dict(
+                player=NEST, before="playing", state="paused", at=time.time()))
+            try:
+                await play(page, *args)
+            finally:
+                played.append(await self.played(page))
+        with patch("shelf.play_if_current", late):
+            await self.s.check_timer()
+        self.assertEqual(played, [[]])
+        self.assertTrue(self.s.resting)
+        self.assertFalse(self.s.queue.failed)
+
+    async def test_a_pause_that_is_over_cannot_stop_the_next_book(self):
+        for over in (True, False):
+            with self.subTest(over=over):
+                await self.start()
+                await self.edit()
+                await self.finish()
+                # It had to wait for a busy Firefox, behind the tick that starts the next book.
+                pause = dict(player=NEST, before="playing", state="paused", at=time.time() - 12)
+                self.s.link.last = pause["at"] - 1
+                self.assertTrue(self.s.capture_speaker(pause))
+                begin = self.s.begin
+
+                def meanwhile(*args):
+                    if over:
+                        self.s.capture_speaker(dict(pause, before="snapshot", state="playing", at=time.time()))
+                    return begin(*args)
+                with patch.object(self.s, "begin", meanwhile):
+                    await self.s.check_timer()
+                self.assertEqual(self.s.current["id"], OTHER["id"])
+                await self.s.speaker_event(pause)
+                self.assertEqual(await self.playing(), over)
 
     async def cancelled_after_mount(self, cancel):
         await self.edit()

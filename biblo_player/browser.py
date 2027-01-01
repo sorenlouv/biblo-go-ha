@@ -22,6 +22,7 @@ from playback_health import report
 from policy import HEIGHT, HOME, WALL, WIDTH
 
 RUNTIME = Path("/tmp/biblo")
+PROC = Path("/proc")
 # GO!'s own page for opening a loan. Without a real loan it stays empty while
 # its player signs in, so that the next loan opens at once.
 WAITING = HOME + "work/biblo/read?loanId=-"
@@ -33,6 +34,7 @@ HYDRATION_MS = 12000
 PLAYER_MS = 15000
 SLOW = 3600  # Seconds to leave GO!'s quick way alone after it has failed.
 SILENT = 10  # Seconds without an answer, after which a Firefox is as good as closed.
+STARTING = 40  # Seconds for GO!'s page to be there once Firefox runs. Loading it has shorter limits.
 CLOSING = 8  # Seconds for Firefox to close. The Supervisor allows 20 to stop every profile.
 GIVEN_UP = 2  # The same for one that has crashed or hangs. A tap can already be waiting for the next one.
 _GUEST = 'button[data-cy="profile-button"][aria-label="Login"]'
@@ -246,7 +248,10 @@ def forget_login(profile):
 def _kill(folder):
     """End a Firefox that does not close, with all its processes. It has noted its number in its folder."""
     with suppress(OSError, ValueError):
-        os.killpg(int(os.readlink(folder / "lock").rpartition("+")[2]), signal.SIGKILL)
+        number = int(os.readlink(folder / "lock").rpartition("+")[2])
+        # Another program can have that number by now. Only this Firefox was started with this folder.
+        if os.fsencode(folder) in (PROC / str(number) / "cmdline").read_bytes().split(b"\0"):
+            os.killpg(number, signal.SIGKILL)
 
 
 class Browser:
@@ -316,7 +321,8 @@ class Browser:
                     forget_login(self.profile)  # Somebody has signed out.
                 context = await self.launch(stack)
                 stack.push_async_callback(self.shut, context)
-                await self.show(context)
+                async with asyncio.timeout(STARTING):
+                    await self.show(context)
                 self.resources = stack.pop_all()
         except Exception as error:
             print(f"GO! player could not start ({type(error).__name__}).")

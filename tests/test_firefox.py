@@ -510,6 +510,10 @@ class Processes(FirefoxFixture):
         folder = self.profile.home / "profile"
         folder.mkdir()
         (folder / "lock").symlink_to("127.0.0.1:+4321")
+        programs = self.enterContext(patch("browser.PROC", self.profile.home / "proc"))
+        self.program = programs / "4321" / "cmdline"
+        self.program.parent.mkdir(parents=True, exist_ok=True)
+        self.program.write_text(f"firefox\0-headless\0-profile\0{folder}\0-juggler-pipe\0")
         self.enterContext(patch.object(self.context, "close", Mock(side_effect=[
             self.gone.wait(), *(asyncio.sleep(0) for _ in range(3))])))
         self.addCleanup(self.gone.set)
@@ -528,6 +532,26 @@ class Processes(FirefoxFixture):
                 self.kill.assert_called_once_with(4321, signal.SIGKILL)
                 self.assertTrue(all(process.returncode for process in self.processes))
                 shutil.rmtree(self.profile.home / "profile")
+
+    async def test_only_its_own_firefox_is_killed(self):
+        player, kill = await self.hangs(), browser._kill
+        # Firefox has just ended after all, and another profile's has got its number.
+        self.program.write_text(f"firefox\0-profile\0{self.profile.home}2/profile\0")
+
+        def late(folder):
+            kill(folder)
+            self.gone.set()
+        with patch("browser.CLOSING", .1), patch("browser._kill", late):
+            await asyncio.wait_for(player.close(), 5)
+        self.kill.assert_not_called()
+
+    async def test_a_firefox_that_hangs_as_it_starts_is_given_up(self):
+        with patch("browser.STARTING", .2), patch("playwright.async_api.Page.close", lambda *_: asyncio.Event().wait()):
+            player = self.open()
+            with self.assertRaises(BrowserError):
+                await asyncio.wait_for(player.ready(), 5)
+        self.assertTrue(player.broken())
+        self.assertEqual(self.order, ["firefox", "driver", "python3", "pulseaudio"])
 
     async def test_the_next_firefox_waits_for_the_end_of_one_that_does_not_answer(self):
         player = await self.hangs()

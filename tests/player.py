@@ -229,9 +229,9 @@ class PlayerFixture(Shared):
     async def move(self, position, page=None):
         await (page or self.page).evaluate('p => slider.setAttribute("aria-valuenow", p)', str(position))
 
-    async def busy(self, *spells, press=False):
+    async def busy(self, *spells, press=False, page=None):
         """GO!'s page has no time for these seconds, from now or the next press. It answers once in between."""
-        await self.page.evaluate("""([spells, press]) => {
+        await (page or self.page).evaluate("""([spells, press]) => {
             const {port1, port2} = new MessageChannel(), next = () => port2.postMessage(0);
             port1.onmessage = () => {
                 for (const end = performance.now() + spells.shift() * 1000; performance.now() < end;);

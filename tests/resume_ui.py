@@ -79,7 +79,10 @@ def slow_resume(browser, *, plays):
     page.route("**/remote/1/status", asked.append)
     frame.locator("#toggle").tap()
     page.wait_for_function("calls.length > 0")
+    asked.clear()
     page.evaluate("Object.values(hass.states).forEach(s => s.state = 'playing')")
+    while not asked:
+        page.wait_for_timeout(20)
     page.wait_for_timeout(3200)
     assert not frame.locator("#notice").is_visible()
     page.unroute("**/remote/1/status")

@@ -9,32 +9,46 @@ from playback_health import Playout, Progress, fresh, report
 import timeline
 
 VERIFY_AUDIO = 6
+# Seconds a press on Play may be under way, and how long to go on asking a busy Firefox for it.
+PERMISSION, PATIENCE = .8, 10
 # The page and time of a click that may have reached GO! with no Pause control seen yet.
 unconfirmed = None
 
 
-async def play_if_current(page, deadline, patience=.8):
-    """Check time and GO!'s questions in the same browser turn as the click. No delayed auto-wait click."""
+async def play_if_current(page, deadline, check=None):
+    """Check time and GO!'s questions in the same browser turn as the click. No delayed auto-wait click.
+
+    A busy browser can get to the click too late. By then the listener may want something else, so
+    it does not click. With a check, which raises if Play is no longer wanted, ask it again.
+    """
     global unconfirmed
-    # Also expire permission if the browser was stalled after HA's last check.
-    # A start that is checked again after the press can wait longer.
-    limit = min(time.time() + patience, deadline or float("inf"))
-    # A Stop can cancel this call while the click is on its way. A busy
-    # browser may still dispatch it as late as the limit.
-    unconfirmed = page, time.monotonic() + limit - time.time()
-    done = await page.locator(timeline.PLAY).evaluate_all("""(buttons, limit) => {
-        if ([...document.querySelectorAll("[role=dialog],[role=alertdialog],dialog[open]")]
-            .some(d => d.getClientRects().length)) return "asked";
-        const [button] = buttons;
-        if (buttons.length !== 1 || !button.isConnected || Date.now() >= limit
-                || !button.matches('[aria-label="Afspil"]:enabled:not([aria-disabled="true"])')) return "";
-        delete window.bibloPause;  // See press_pause. The next Pause is a new one.
-        button.click();
-        return "pressed";
-    }""", limit * 1000)
-    if done != "pressed":
+    until = time.monotonic() + PATIENCE
+    while True:
+        if check:
+            await check()
+        # Also expire permission if the browser was stalled after HA's last check.
+        limit = min(time.time() + PERMISSION, deadline or float("inf"))
+        # A Stop can cancel this call while the click is on its way. A busy
+        # browser may still dispatch it as late as the limit.
+        unconfirmed = page, time.monotonic() + limit - time.time()
+        done = await page.locator(timeline.PLAY).evaluate_all("""(buttons, limit) => {
+            if ([...document.querySelectorAll("[role=dialog],[role=alertdialog],dialog[open]")]
+                .some(d => d.getClientRects().length)) return "asked";
+            if (Date.now() >= limit) return "late";
+            const [button] = buttons;
+            if (buttons.length !== 1 || !button.isConnected
+                    || !button.matches('[aria-label="Afspil"]:enabled:not([aria-disabled="true"])')) return "";
+            button.click();
+            return "pressed";
+        }""", limit * 1000)
+        if done == "pressed":
+            break
         unconfirmed = None
-        raise ShelfError("session") if done else InterruptedError
+        if done == "asked":
+            raise ShelfError("session")
+        if (not (done and check) or time.monotonic() >= until
+                or deadline and time.time() >= deadline):
+            raise InterruptedError
     unconfirmed = page, time.monotonic()
     await timeline.wait_until(page.locator(timeline.PAUSE).count, timeline.ALLOWANCE)
     unconfirmed = None

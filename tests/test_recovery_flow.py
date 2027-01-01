@@ -235,6 +235,26 @@ class Flow(PlayerFixture):
         self.assertTrue(await self.playing())
         self.assertEqual(await self.played(), [0, 610.25])
 
+    async def test_only_the_press_of_native_play_has_to_be_in_time(self):
+        for press in (True, False):
+            with self.subTest(press=press):
+                await self.fresh()
+                await self.setup_player()
+                await self.hold_speaker()
+                self.assertTrue((await self.prepare_resume())["native"])
+                self.s.native = self.s.serial, time.monotonic() + .6
+                self.link.state("playing")
+                self.link.cast_state("playing")
+                confirm = self.r.confirm
+
+                async def busy(*args, **kwargs):
+                    await self.busy(1, press=press)
+                    return await confirm(*args, **kwargs)
+                with patch.object(self.r, "confirm", busy):
+                    await self.event("paused", "playing", MINI)
+                self.assertEqual(len(await self.played()), 1 + press)
+                self.assertEqual(await self.playing(), press)
+
     async def test_native_ignores_replacement_after_prepare(self):
         await self.setup_player()
         await self.hold_speaker()
