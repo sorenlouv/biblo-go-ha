@@ -374,6 +374,8 @@ async def finish(remote):
         async with asyncio.timeout(5):
             await remote.shelf.checkpoint()
     await remote.sleep()
+    # A look at the loans can still be under way. Somebody may have signed out by the time it ends.
+    remote.shelf.invalidate_library()
 
 
 class Player:

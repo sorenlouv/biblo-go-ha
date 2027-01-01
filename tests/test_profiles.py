@@ -334,22 +334,32 @@ class Lifecycle(PlayerFixture):
         self.assertEqual((await self.start()).status, 200)
         self.assertEqual(await self.played(), [895])
 
-    async def test_a_renewal_that_outlives_its_player_cannot_undo_a_sign_out(self):
-        await self.sign_in()
-        await self.open()
-        self.s.go.credentials.save(dict(user=USER, pin=PIN, agency="700000", worked=1, refused=0))
-        self.hold("identityProviderCallback")
-        renewing = self.s.later(self.s.stay())
-        await self.asked(1, "identityProviderCallback")
-        await self.player.close()
-        await self.open()
-        self.assertEqual((await self.remote.signin.logout("ingress:demo"))["state"], "signed-out")
-        self.release("identityProviderCallback")
-        await renewing
-        await self.player.close()
-        self.assertEqual(self.player.login(), dict(signedIn=False, account=None))
-        self.assertFalse({"library.json", "credentials.json"} & {path.name for path in self.profile.home.iterdir()})
-        self.assertEqual((self.go.logins, self.go.patrons), (1, set()))
+    async def test_nothing_that_outlives_its_player_undoes_a_sign_out(self):
+        """The app closes a profile that nobody uses. Somebody opens it again at once, and signs out."""
+        for part, number in (("identityProviderCallback", 0), ("/ap-service/fbi", 91)):
+            with self.subTest(part=part):
+                await self.sign_in()
+                await self.open()
+                self.s.go.credentials.save(dict(user=USER, pin=PIN, agency="700000", worked=1, refused=0))
+                before, gate = self.go.count(part), asyncio.Event()
+                self.go.gates[part] = gate
+                work = [self.s.stay(), self.s.library(force=True)]
+                if number:  # A loan that the catalogue has to look up first. The renewal waits behind that.
+                    self.go.lend(dict(BOOK, id=f"work-of:870970-basis:{number}"))
+                    work.reverse()
+                work = [self.s.later(task) for task in work]
+                await self.asked(before + 1, part)
+                del self.go.gates[part]
+                await self.player.close()
+                await self.open()
+                self.assertEqual((await self.remote.signin.logout("ingress:demo"))["state"], "signed-out")
+                gate.set()
+                await asyncio.gather(*work, return_exceptions=True)
+                await self.player.close()
+                self.assertEqual(self.player.login(), dict(signedIn=False, account=None))
+                self.assertFalse({"library.json", "credentials.json", "account.json"}
+                                 & {path.name for path in self.profile.home.iterdir()})
+                self.assertEqual(self.go.patrons, set())
 
     async def test_a_guest_opens_and_closes_without_a_login(self):
         await self.open()

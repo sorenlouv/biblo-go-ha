@@ -223,8 +223,10 @@ class SigningIn(LibraryFixture):
 
     async def test_a_refused_or_lost_login_is_no_login(self):
         # Unknown, wrong, moved to another town, or something new. The page with the reason need not open.
+        # After too many of them, the library's login answers 429 instead.
         for change in (*(dict(reject=reason) for reason in ("bonfd", "bonui", "bonim", "erreq", "another")),
-                       dict(reject="bonfd", answers={"error=bonfd": 503}), dict(reject="bonfd", down=("error=bonfd",))):
+                       dict(reject="bonfd", answers={"error=bonfd": 503}), dict(reject="bonfd", down=("error=bonfd",)),
+                       dict(answers={"identityProviderCallback": 429})):
             with self.subTest(change=change):
                 login, _ = await self.login()
                 with patch.multiple(self.go, **change):
@@ -233,7 +235,8 @@ class SigningIn(LibraryFixture):
         # Every other answer leaves it open whether the ID and the PIN are right.
         for change, error in ((dict(lost=True), ClientError), (dict(down=("/openid-connect",)), ClientError),
                               (dict(reject="sevua"), ShelfError),
-                              (dict(answers={"identityProviderCallback": 429}), ShelfError),
+                              (dict(answers={"identityProviderCallback": 502}), ShelfError),
+                              (dict(answers={"/openid-connect": 429}), ShelfError),
                               (dict(answers={"/openid-connect": 503}), ShelfError)):
             with self.subTest(change=change):
                 login, _ = await self.login()
@@ -413,7 +416,7 @@ class StayingSignedIn(LibraryFixture):
     def troubles():
         """Everything short of a refusal, before or after the login has been sent."""
         return (dict(down=(LIBRARY,)), dict(down=("login.bib.dk",)), dict(answers={"login.bib.dk": 503}),
-                dict(form="Vent lidt"), dict(lost=True), dict(answers={"identityProviderCallback": 429}),
+                dict(form="Vent lidt"), dict(lost=True), dict(answers={"login.bib.dk/login?": 429}),
                 dict(answers={"identityProviderCallback": 502}), dict(reject="sevua"),
                 dict(down=("/openid-connect",)), dict(answers={"/openid-connect": 500}))
 
@@ -505,12 +508,24 @@ class StayingSignedIn(LibraryFixture):
                 self.assertEqual((list(self.home.iterdir()), self.go.patrons), ([], set()))
                 await self.library.adopt(await self.by_hand())
 
-    async def test_a_sign_out_also_finds_what_an_interrupted_write_has_left(self):
+    async def test_nothing_is_left_of_a_write_that_has_failed_or_was_interrupted(self):
         with patch.object(Path, "replace", side_effect=OSError):
             await self.library.adopt(await self.by_hand())
-        self.assertTrue((self.home / "credentials.tmp").exists())
-        await self.library.end(self.library.part())
-        self.assertFalse([path for path in self.home.iterdir() if path.name.startswith("credentials")])
+        self.assertFalse([path for path in self.home.iterdir() if PIN in path.read_text()])
+        for close in (lambda: self.library.part(), lambda: (self.home / "library.json").unlink()):
+            await self.library.adopt(await self.by_hand())
+            self.file.with_suffix(".tmp").write_text(self.file.read_text())
+            close()
+            self.library = self.fresh()
+            self.assertFalse([path for path in self.home.iterdir() if PIN in path.read_text()])
+
+    async def test_a_sign_out_in_an_earlier_version_counts_too(self):
+        """Before version 2.2, signing out left only what it did not know."""
+        (self.home / "library.json").unlink()
+        self.library.account.clear()
+        self.library = self.fresh()
+        self.assertEqual(await self.code(self.library.loans()), "login")
+        self.assertEqual((self.go.logins, self.file.exists()), (1, False))
 
     async def test_a_sign_out_right_after_a_renewal_finds_it(self):
         gate, previous = asyncio.Event(), self.library.browser

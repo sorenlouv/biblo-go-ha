@@ -343,6 +343,18 @@ class StayingSignedIn(SignInFixture):
         self.assertEqual((await self.login.logout(OWNER))["state"], "signed-out")
         self.assertEqual((self.account, self.remembered()), (GUEST, False))
 
+    async def test_the_helper_does_not_go_on_where_the_app_has_given_up(self):
+        await self.by_hand()
+        await self.refused()
+        self.assertFalse(self.login.incomplete.exists())
+        with patch.object(self.go, "reject", "bonfd"), patch("library.PATIENCE", 0):
+            self.assertEqual(await self.login.account(fresh=True), "guest")
+        self.assertEqual((self.account, self.remembered()), (GUEST, False))
+        self.assertEqual(await self.login.prepare("local"), {"state": "manual"})
+        self.assertEqual(self.go.logins, 3)
+        self.assertEqual(await self.login.submit(OWNER, await self.ready(), fields()), "signed-in")
+        self.assertFalse(self.login.incomplete.exists())
+
     async def test_a_page_that_promises_not_to_keep_the_login_is_taken_at_its_word(self):
         """One that was opened before version 2.2 can stay open during the update."""
         for more in ({}, dict(remember="true"), dict(remember=True)):

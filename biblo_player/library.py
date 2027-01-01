@@ -148,8 +148,10 @@ class Login:
         if url.with_query(None) == URL(HOME).with_path(SIGNED_IN):
             self.credentials = dict(user=user, pin=pin, agency=self.branch["agency"], worked=time.time(), refused=0)
             return True
-        # The login page is back. Every reason it gives, or none, can mean a refusal, except this one.
-        if url.with_query(None) == PROVIDER and status in (0, 200) and url.query.get("error") != AWAY:
+        # A failed login brings the login page back, or 429 after too many of them. Every reason that
+        # the page gives, or none, can mean a refusal, except this one.
+        if (url == self.action and status == 429
+                or url.with_query(None) == PROVIDER and status in (0, 200) and url.query.get("error") != AWAY):
             return False
         raise ShelfError()
 
@@ -180,6 +182,7 @@ def moment(text):
 class Library:
     def __init__(self, home, catalogue):
         self.file = home / "library.json"
+        self.incomplete = home / "login-incomplete"  # See SignIn.
         self.account = Account(home)
         self.credentials = Credentials(home)
         self.catalogue = catalogue
@@ -191,6 +194,8 @@ class Library:
         """Continue the login of an earlier run. Without a readable file the listener is a guest."""
         try:
             self.browser.jar.load(self.file)
+        except FileNotFoundError:
+            self.credentials.clear()  # Somebody has signed out, in a version before 2.2 too.
         except Exception:
             self.browser.jar.clear()
 
@@ -293,6 +298,7 @@ class Library:
                 print("GO! login renewed.")
             elif saved["refused"]:
                 self.credentials.clear()
+                self.incomplete.touch()  # The development helper may have the same one.
                 print("The library refused the remembered login again. Sign in on the shelf.")
             else:
                 # The library's check of a login can fail for a while.

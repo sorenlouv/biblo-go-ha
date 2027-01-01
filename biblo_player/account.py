@@ -6,9 +6,12 @@ import time
 def _replace(path, data):
     """Never leave half a file, nor one that another user can read."""
     fresh = path.with_suffix(".tmp")
-    fresh.touch(mode=0o600)
-    fresh.write_text(json.dumps(data))
-    fresh.replace(path)
+    try:
+        fresh.touch(mode=0o600)
+        fresh.write_text(json.dumps(data))
+        fresh.replace(path)
+    finally:
+        fresh.unlink(missing_ok=True)
 
 
 class Account:

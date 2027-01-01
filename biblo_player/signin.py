@@ -24,12 +24,12 @@ class Attempt:
 
 
 class SignIn:
-    def __init__(self, remote, incomplete=None):
+    def __init__(self, remote):
         self.remote = remote
         self.shelf = remote.shelf
-        # A lost response after sending a PIN stops the development helper
+        # A refusal or a lost response after sending a PIN stops the development helper
         # until somebody has signed in on the shelf, also while an earlier login lasts.
-        self.incomplete = incomplete or remote.profile.home / "login-incomplete"
+        self.incomplete = self.shelf.go.incomplete
         self.lock = asyncio.Lock()
         self.pending = None
         self.generation = 0
