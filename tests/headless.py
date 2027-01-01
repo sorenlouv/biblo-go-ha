@@ -49,13 +49,15 @@ def note(kind, number, text):
 
 
 async def knock(context, visits, port):
-    """Let a page try this machine in every way it could. Return how many of the attempts got there."""
-    page = await context.new_page()
+    """Let pages try this machine in every way they could. Return how many of the attempts got there."""
     before = len(visits)
     for address in (f"http://127.0.0.1:{port}/", f"https://127.0.0.1:{port}/", f"http://localhost:{port}/"):
+        # Firefox can try an address again after its error, which would interrupt the next one on the same page.
+        page = await context.new_page()
         with suppress(Exception):
             await page.goto(address, timeout=5000)
-    await page.goto("about:blank")
+        await page.close()
+    page = await context.new_page()
     await page.evaluate("""port => new Promise(done => {
         const socket = new WebSocket(`ws://127.0.0.1:${port}/`);
         socket.onerror = socket.onclose = () => done();
