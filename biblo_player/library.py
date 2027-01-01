@@ -19,7 +19,6 @@ from yarl import URL
 from account import Account, Credentials
 from catalogue import CatalogueError, ISBN, unlisted
 from errors import ShelfError
-import migrate
 from policy import HOME, allowed
 
 PROVIDER = URL("https://login.bib.dk/login")
@@ -379,7 +378,6 @@ class Library:
         self.renewals += 1
         self.file.unlink(missing_ok=True)
         self.credentials.clear()
-        migrate.forget(self.file.parent)
         return session
 
     async def end(self, session):

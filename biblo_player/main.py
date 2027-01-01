@@ -22,7 +22,6 @@ from catalogue import Catalogue
 from channel import Channel, PACING
 from library import Library
 import local_login
-import migrate
 import onboarding
 from policy import authorized
 from settings import HOMES, NATIVE, PROFILES, TARGETS, USERS
@@ -515,8 +514,6 @@ async def run():
         return fds[0]
 
     arrange(HOMES, {profile.id for profile in PROFILES})
-    for profile in PROFILES:
-        migrate.run(profile.home)
     async with ClientSession(timeout=ClientTimeout(total=7)) as visitor:
         catalogue, driver = Catalogue(visitor), Driver()
         players = [Player(profile, catalogue, driver, monitor) for profile in PROFILES]
