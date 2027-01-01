@@ -290,6 +290,9 @@ class Browser:
                     return
             await asyncio.sleep(1)
         self.lost = True
+        if self.tab:
+            # This also ends whatever still waits for an answer, and with it the hold on the shelf.
+            await _shut(self.tab.context)
 
     async def start(self):
         try:

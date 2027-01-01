@@ -229,6 +229,17 @@ class PlayerFixture(Shared):
     async def move(self, position, page=None):
         await (page or self.page).evaluate('p => slider.setAttribute("aria-valuenow", p)', str(position))
 
+    async def busy(self, *spells, press=False):
+        """GO!'s page has no time for these seconds, from now or the next press. It answers once in between."""
+        await self.page.evaluate("""([spells, press]) => {
+            const {port1, port2} = new MessageChannel(), next = () => port2.postMessage(0);
+            port1.onmessage = () => {
+                for (const end = performance.now() + spells.shift() * 1000; performance.now() < end;);
+                if (spells.length) next();
+            };
+            if (press) addEventListener("click", next, {once: true}); else next();
+        }""", [spells, press])
+
     async def playing(self, shelf=None):
         return (await player_state((shelf or self.s).page))["playing"]
 

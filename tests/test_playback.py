@@ -321,22 +321,50 @@ class Playback(PlayerFixture):
 
     async def test_a_firefox_that_is_busy_as_the_story_begins_only_delays_the_answer(self):
         await self.remote.wake().ready()
-        # From the press on Play, GO!'s page is busy for .9 s at a time, and answers once in between.
-        await self.page.evaluate("""() => {
-            const open = mount, {port1, port2} = new MessageChannel();
-            let left = 5;
-            port1.onmessage = () => {
-                for (const end = performance.now() + 900; performance.now() < end;);
-                if (--left) port2.postMessage(0);
-            };
-            mount = book => {
-                open(book);
-                const press = toggle.onclick;
-                toggle.onclick = () => { press(); port2.postMessage(0); };
-            };
-        }""")
+        await self.busy(2.7, 1.2, 1.2, press=True)
         self.assertEqual((await self.start()).status, 200)
         self.assertTrue(await self.playing())
+
+    async def test_a_press_on_play_waits_for_a_busy_firefox(self):
+        import shelf
+        play = shelf.play_if_current
+
+        async def late(*args):
+            await self.busy(1)
+            await play(*args)
+        with patch("shelf.play_if_current", late):
+            self.assertEqual((await self.start()).status, 200)
+            self.assertTrue(await self.playing())
+            self.assertEqual((await self.seek(300)).status, 200)
+        self.assertTrue(await self.playing())
+        await self.s.pause(self.page)
+        await self.busy(3.2)
+        await self.s.ensure_playing(self.page, None)
+        self.assertEqual(await self.played(), [0, 300, 300])
+
+    async def test_a_late_press_on_play_is_taken_back_after_a_stop(self):
+        import shelf
+        play = shelf.play_if_current
+
+        async def late(*args):
+            await self.busy(1)
+            stopping.append(asyncio.create_task(self.play("stop", output=NEST)))
+            await play(*args)
+        stopping = []
+        with patch("shelf.play_if_current", late):
+            ticket = (await self.play("prepare", intent="loan", id=BOOK["id"], output=NEST))[1]["ticket"]
+            await self.refuse(dict(action="loan", id=BOOK["id"], output=NEST, ticket=ticket), 409, "changed")
+        self.assertEqual((await stopping[0])[0], 200)
+        self.assertFalse(await self.playing())
+        self.assertIsNone(self.s.link.player)
+
+    async def test_a_press_on_pause_waits_for_a_busy_firefox(self):
+        await self.start()
+        await self.move(300)
+        await self.busy(.2, 2.7)
+        self.assertEqual((await self.play("pause", output=NEST))[0], 200)
+        self.assertFalse(await self.playing())
+        self.assertEqual(self.saved(), 300)
 
     async def test_early_reading_of_a_player_that_has_gone_decides_nothing(self):
         # Another book takes over meanwhile. Alone, this reading would refuse a sleep timer.

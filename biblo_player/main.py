@@ -50,6 +50,8 @@ READY = 2
 UNUSED = 600
 AWAY = 60
 RETRY = 30
+# A shelf that is busy for this long may be waiting for a Firefox that never answers.
+STUCK = 30
 
 
 def rendered(known):
@@ -82,6 +84,7 @@ class Remote:
         self.driver, self.turn = driver, asyncio.Lock()
         self.browser = None
         self.wanted, self.failed = 0, float("-inf")
+        self.free = 0  # When the lock was last seen free, or no Firefox could hold it.
         self.shelf = Shelf(self, send, library, profile=self.profile)
         self.signin = SignIn(self)
 
@@ -112,6 +115,11 @@ class Remote:
     async def tend(self):
         """End a Firefox that has failed, or that nobody needs any more."""
         browser = self.browser
+        if not (browser and browser.tab and self.lock.locked()):
+            self.free = time.monotonic()
+        elif time.monotonic() - self.free > STUCK:
+            self.free = time.monotonic()
+            self.shelf.later(browser.prove())
         if not browser:
             return
         if browser.broken():

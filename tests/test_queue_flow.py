@@ -701,8 +701,8 @@ class QueueFlow(GuardedFixture):
         await self.finish()
         play = shelf.play_if_current
 
-        async def change(page, deadline):
-            await play(page, deadline)
+        async def change(*args):
+            await play(*args)
             self.g.report(NEST, "playing", self.link.url, (1, 99))
         with patch("shelf.play_if_current", side_effect=change):
             await self.s.check_timer()

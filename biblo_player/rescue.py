@@ -9,22 +9,20 @@ from playback_health import Playout, Progress, fresh, report
 import timeline
 
 VERIFY_AUDIO = 6
-# GO! may take this long to show its Pause control after a click.
-PLAY_ALLOWANCE = 2.5
 # The page and time of a click that may have reached GO! with no Pause control seen yet.
 unconfirmed = None
 
 
-async def play_if_current(page, deadline):
+async def play_if_current(page, deadline, patience=.8):
     """Check time and GO!'s questions in the same browser turn as the click. No delayed auto-wait click."""
-    from shelf import PLAY, PAUSE
     global unconfirmed
     # Also expire permission if the browser was stalled after HA's last check.
-    limit = min(time.time()+.8, deadline or float("inf"))
+    # A start that is checked again after the press can wait longer.
+    limit = min(time.time() + patience, deadline or float("inf"))
     # A Stop can cancel this call while the click is on its way. A busy
     # browser may still dispatch it as late as the limit.
     unconfirmed = page, time.monotonic() + limit - time.time()
-    done = await page.locator(PLAY).evaluate_all("""(buttons, limit) => {
+    done = await page.locator(timeline.PLAY).evaluate_all("""(buttons, limit) => {
         if ([...document.querySelectorAll("[role=dialog],[role=alertdialog],dialog[open]")]
             .some(d => d.getClientRects().length)) return "asked";
         if (buttons.length !== 1 || buttons[0].matches(':disabled, [aria-disabled="true"]')
@@ -36,7 +34,7 @@ async def play_if_current(page, deadline):
         unconfirmed = None
         raise ShelfError("session") if done else InterruptedError
     unconfirmed = page, time.monotonic()
-    await page.locator(PAUSE).first.wait_for(timeout=PLAY_ALLOWANCE * 1000)
+    await timeline.shows(page.locator(timeline.PAUSE))
     unconfirmed = None
 
 
@@ -44,21 +42,20 @@ async def undo_play(page):
     # A click can reach GO! before the Pause control appears. Retain the
     # browser lock through one bounded cleanup so a user click cannot be
     # mistaken for the delayed transition we are trying to undo.
-    from shelf import PAUSE, press_pause
     from playwright.async_api import TimeoutError as BrowserTimeout
     global unconfirmed
     # An unconfirmed click keeps the rest of its allowance. Otherwise a Stop
     # finds nothing to pause, and GO! starts the book after it.
     wait = .7
     if unconfirmed and unconfirmed[0] is page:
-        wait = max(wait, unconfirmed[1] + PLAY_ALLOWANCE - time.monotonic())
+        wait = max(wait, unconfirmed[1] + timeline.ALLOWANCE - time.monotonic())
     try:
         async with asyncio.timeout(wait + 1.3):
             try:
-                await page.locator(PAUSE).first.wait_for(timeout=wait * 1000)
+                await page.locator(timeline.PAUSE).first.wait_for(timeout=wait * 1000)
             except BrowserTimeout:
                 pass
-            await press_pause(page)
+            await timeline.press_pause(page)
             unconfirmed = None
     except Exception:
         # The independent timer tick will check again. Preserve cancellation.

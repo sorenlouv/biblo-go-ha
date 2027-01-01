@@ -219,6 +219,22 @@ class Flow(PlayerFixture):
         self.assertEqual(self.saved(), 610.25)
         self.assertFalse(self.link.calls)
 
+    async def test_native_play_waits_for_a_busy_firefox(self):
+        import shelf
+        await self.setup_player()
+        await self.hold_speaker()
+        self.assertTrue((await self.prepare_resume())["native"])
+        self.link.state("playing")
+        self.link.cast_state("playing")
+        real = shelf.play_if_current
+        async def late(*args):
+            await self.busy(1)
+            await real(*args)
+        with patch.object(shelf, "play_if_current", late):
+            await self.event("paused", "playing", MINI)
+        self.assertTrue(await self.playing())
+        self.assertEqual(await self.played(), [0, 610.25])
+
     async def test_native_ignores_replacement_after_prepare(self):
         await self.setup_player()
         await self.hold_speaker()
@@ -1088,6 +1104,11 @@ class Flow(PlayerFixture):
         await self.page.evaluate("toggle.click()")
         with self.assertRaises(InterruptedError):
             await play_if_current(self.page, time.time()-.1)
+        self.assertFalse(await self.playing())
+        # Only a start that is checked again may wait for a busy Firefox.
+        await self.busy(1)
+        with self.assertRaises(InterruptedError):
+            await play_if_current(self.page, None)
         self.assertFalse(await self.playing())
         self.assertEqual(await self.played(), [0])
 

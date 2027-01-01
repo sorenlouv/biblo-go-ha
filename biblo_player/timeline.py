@@ -10,6 +10,8 @@ import sys
 PLAY = 'button[aria-label="Afspil"]:visible'
 PAUSE = 'button[aria-label="Pause"]:visible'
 _SLIDER = 'input[type="range"][aria-label="Tidsskyder"]:visible'
+# GO! may take this long to change its button after a press.
+ALLOWANCE = 2.5
 
 
 class Rest:
@@ -57,6 +59,28 @@ async def read(page):
     if isinstance(page, Rest):
         return {"position": page.position, "duration": page.duration}
     return (await look(page))[1]
+
+
+async def shows(control, wanted=True, seconds=ALLOWANCE):
+    """Wait for GO! to show or hide a control.
+
+    Count the looks and not the time. GO! then keeps its full allowance when Firefox is busy.
+    """
+    for _ in range(round(seconds / .025)):
+        if bool(await control.count()) is wanted:
+            return
+        await asyncio.sleep(.025)
+    from playwright.async_api import TimeoutError as BrowserTimeout
+    raise BrowserTimeout("GO! did not react")
+
+
+async def press_pause(page):
+    if page is None or isinstance(page, Rest):
+        return
+    pause = page.locator(PAUSE)
+    # A late Pause does no harm, so let it wait until Firefox has time for it.
+    if await pause.evaluate_all("([button]) => { button?.click(); return Boolean(button); }"):
+        await shows(pause, False)
 
 
 async def wait_ready(page):
@@ -114,18 +138,15 @@ async def seek(page, saved, rewind=5):
         # A freshly mounted player can show its transport before the time bar.
         async with asyncio.timeout(12):
             await wait_ready(page)
-            pause = page.locator('button[aria-label="Pause"]:visible')
-            if await pause.count():
-                await pause.first.click(timeout=2000)
-                await pause.first.wait_for(state="hidden", timeout=2500)
+            await press_pause(page)
             if not await page.locator(_SLIDER).evaluate_all(
                     _SEEK, {"duration": duration, "target": target}):
                 return False
             while True:
                 await asyncio.sleep(.15)
-                observed = await read(page)
-                if (observed["duration"] and same_duration(observed["duration"], duration)
-                        and abs(observed["position"] - target) < 1 and not await pause.count()):
+                label, observed = await look(page)
+                if (label != "Pause" and observed["duration"] and same_duration(observed["duration"], duration)
+                        and abs(observed["position"] - target) < 1):
                     return True
     except (BrowserError, TimeoutError):
         return False

@@ -1,8 +1,12 @@
 """Reading and moving the time bar of GO!'s player, in a real Firefox."""
+import asyncio
 import unittest
+from unittest.mock import Mock
+
+from playwright.async_api import Error as BrowserError
 
 from player import Shared
-from timeline import Rest, read, seek
+from timeline import Rest, read, seek, shows
 
 # The loan UI seeks to whole-book offsets, including when a chapter is selected.
 # This two-hour timeline intentionally rounds the HTML value every 7.2 seconds.
@@ -54,6 +58,18 @@ class Timeline(Shared):
         self.assertTrue(await seek(self.page, {"duration":36000, "position":17394.75}))
         self.assertEqual(await self.page.evaluate("commits"), [17389.75])
         self.assertEqual(await self.page.evaluate("slider.step"), "36")
+
+    async def test_a_busy_firefox_does_not_use_up_the_time_go_has_to_react(self):
+        async def count():
+            await asyncio.sleep(.1)
+            looks.append(0)
+            return len(looks) > 3
+        looks = []
+        await shows(Mock(count=count), seconds=.1)
+        self.assertEqual(len(looks), 4)
+        looks.clear()
+        with self.assertRaises(BrowserError):
+            await shows(Mock(count=count), seconds=.05)
 
     async def test_invalid_or_different_timeline_is_not_moved(self):
         for point in (None, {}, {"duration": 7200, "position": 8000},

@@ -264,6 +264,41 @@ class Trouble(FirefoxFixture):
         self.assertTrue(running.broken())
         self.assertFalse(answers)
 
+    async def test_a_firefox_that_never_answers_again_frees_the_shelf(self):
+        await self.start()
+        await self.move(610)
+        await self.s.check_timer()
+        hung, page = self.remote.browser, self.page
+        await self.remote.tend()
+        await self.busy(4)
+        ticking = asyncio.create_task(self.s.check_timer())
+        await until(self.remote.lock.locked)
+        real, sleep = asyncio.timeout, asyncio.sleep
+        with (patch("browser.asyncio.timeout", lambda seconds: real(seconds / 100)),
+              patch("browser.asyncio.sleep", lambda seconds: sleep(0))):
+            await self.unused(seconds=main.STUCK - 1)
+            self.assertFalse(self.s.chores)
+            await self.unused(seconds=2)
+            await asyncio.wait_for(ticking, 1)
+        self.assertTrue(hung.broken())
+        await self.remote.tend()
+        self.assertIsNone(self.s.link.player)
+        await self.at_rest(610)
+        self.assertEqual((await self.start()).status, 200)
+        self.assertIsNot(self.page, page)
+
+    async def test_a_shelf_that_is_only_busy_keeps_its_firefox(self):
+        self.remote.expect()
+        async with self.remote.lock:
+            for started in (False, True):
+                if started:
+                    await self.remote.browser.ready()
+                self.assertEqual(bool(self.remote.browser.tab), started)
+                for _ in range(2):
+                    await self.unused(seconds=main.STUCK + 1)
+                    await asyncio.gather(*self.s.chores)
+                    self.assertFalse(self.remote.browser.broken())
+
     async def test_a_failed_reading_has_firefox_checked(self):
         await self.start()
         prove = self.remote.browser.prove = AsyncMock()

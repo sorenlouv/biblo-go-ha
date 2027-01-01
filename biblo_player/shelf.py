@@ -16,7 +16,7 @@ import catalogue
 from errors import ShelfError
 from settings import FAST, PROFILES, ORIGIN
 import timeline
-from timeline import PAUSE, PLAY, Rest
+from timeline import PAUSE, PLAY, Rest, press_pause, shows
 from bookmarks import Bookmarks
 from book_queue import BookQueue
 from speaker_sync import SpeakerLink
@@ -29,6 +29,8 @@ OUTAGE_REWIND = 25
 QUICK_PAUSE = 60
 FAST_REUSE = 300
 STAGE_TIMEOUT = 10
+# How long a tap on Play waits for a busy Firefox. Every start is checked again after the press.
+PATIENCE = 10
 # How long the speaker may take, and how much longer while Firefox starts.
 TICKET, COLD = 20, 15
 CACHE_SECONDS = 180
@@ -121,15 +123,6 @@ async def asking(page):
 def finished(state):
     return bool(state.get("loaded") and not state["playing"] and state.get("duration")
                 and state["position"] >= state["duration"] - .5)
-
-
-async def press_pause(page):
-    if page is None or isinstance(page, Rest):
-        return
-    pause = page.locator(PAUSE)
-    if await pause.count():
-        await pause.first.click(timeout=2000)
-        await pause.first.wait_for(state="hidden", timeout=2500)
 
 
 class Shelf:
@@ -661,7 +654,7 @@ class Shelf:
         state = await player_state(page)
         verify()
         try:
-            await play_if_current(page, self.sleep_until)
+            await play_if_current(page, self.sleep_until, until - time.monotonic())
             if not await monitor.confirm("playing"):
                 raise InterruptedError
             verify()
@@ -724,7 +717,7 @@ class Shelf:
         if not play or interrupted():
             return
         try:
-            await play_if_current(page, self.sleep_until)
+            await play_if_current(page, self.sleep_until, PATIENCE)
             if check:
                 await check()
             if interrupted():
@@ -738,11 +731,11 @@ class Shelf:
         self.was_playing = True
 
     async def ensure_playing(self, page, check):
-        await page.locator(f'{PAUSE}, {PLAY}:enabled:not([aria-disabled="true"])').first.wait_for(timeout=3000)
+        await shows(page.locator(f'{PAUSE}, {PLAY}:enabled:not([aria-disabled="true"])'), seconds=3)
         if check:
             await check()
         if not await page.locator(PAUSE).count():
-            await play_if_current(page, self.sleep_until)
+            await play_if_current(page, self.sleep_until, PATIENCE)
         if self.sleep_until and time.time() >= self.sleep_until:
             raise InterruptedError
         if check:

@@ -1,6 +1,7 @@
 ## 2.1.3
 
-- Havde Home Assistant travlt, netop som en bog begyndte, kunne boghylden tro, at starten var mislykket, og stoppe højttaleren igen. Det sker ikke længere.
+- Har Home Assistant travlt, netop som du trykker Afspil eller Pause, venter boghylden nu på svaret. Før kunne den melde fejl og stoppe en bog, der lige var begyndt.
+- Holder den skjulte browser helt op med at svare, skifter appen den nu selv ud. Før skulle du genstarte appen.
 
 ## 2.1.2
 
