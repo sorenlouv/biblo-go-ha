@@ -28,11 +28,18 @@ FORM = """<form method="post" id="borchk-login-form" action="/login/identityProv
 <button id="borchk-submit" type="submit">Log ind</button></form>"""
 
 # GO!'s page keeps one player. An address with a loan opens that loan in it, and
-# the page returns to the address it came from. The player starts paused.
+# the page returns to the address it came from. The player starts paused. When its
+# bar closes or is replaced, GO! empties the player, also of the book it has just got.
 PAGE = """<!doctype html><html lang="da"><meta charset="utf-8"><title>GO!</title><body>
 <script>
 const listener = LISTENER, silent = SILENT, follows = FOLLOWS, eager = EAGER, state = {loan: null};
 var slider, toggle, played = [], clicks = 0;
+customElements.define("wdb-player-bar", class extends HTMLElement {
+    close() { this.remove(); }
+    disconnectedCallback() {
+        queueMicrotask(() => { state.loan = null; document.querySelector("wdb-player-bar")?.remove(); });
+    }
+});
 // The container test listens to the sound of a book.
 let sound;
 function hum(tone) {

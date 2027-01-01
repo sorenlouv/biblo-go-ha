@@ -25,6 +25,8 @@ RUNTIME = Path("/tmp/biblo")
 # its player signs in, so that the next loan opens at once.
 WAITING = HOME + "work/biblo/read?loanId=-"
 FRESH = 1500  # Seconds. An older page can hold a login that has ended.
+# For the player to be ready. A player that has not come after two thirds of it is
+# given up, because GO!'s own button takes 8 s more and a start has 20 s.
 QUICK_MS = 12000
 HYDRATION_MS = 12000
 PLAYER_MS = 15000
@@ -36,22 +38,26 @@ DIALOG = '[role="dialog"]:visible, [role="alertdialog"]:visible, dialog[open]:vi
 _PLAYER = 'button[aria-label="Afspil"]:visible, button[aria-label="Pause"]:visible'
 # Give GO!'s page the address of a loan, as a link in it does. Its player then
 # opens the loan at the bottom, and the page returns to the empty address.
-_OPEN = """({address, limit}) => new Promise(resolve => {
-    const before = document.querySelector("wdb-player-bar"), end = performance.now() + limit;
-    const look = () => {
+# First close the player of another loan. GO! would otherwise empty it only once it
+# has got the new loan, and lose that too.
+_OPEN = """async ({address, limit}) => {
+    const wait = ms => new Promise(done => setTimeout(done, ms));
+    const before = document.querySelector("wdb-player-bar");
+    before?.close?.();
+    await wait(0);  // GO! hears of it a moment later.
+    history.pushState(null, "", address);
+    for (const began = performance.now(); ; await wait(25)) {
         if ([...document.querySelectorAll("[role=dialog],[role=alertdialog],dialog[open]")]
-            .some(d => d.getClientRects().length)) return resolve("dialog");
+            .some(d => d.getClientRects().length)) return "dialog";
         const root = [...document.querySelectorAll("wdb-player-bar")].find(bar => bar !== before)?.shadowRoot;
         const button = root?.querySelector('button[aria-label="Afspil"], button[aria-label="Pause"]');
         const slider = root?.querySelector('input[type="range"][aria-label="Tidsskyder"]');
         if (button && !button.matches(':disabled, [aria-disabled="true"]') && Number(slider?.max) > 0
-            && location.search === "?loanId=-") return resolve("ready");
-        if (performance.now() > end) return resolve("");
-        setTimeout(look, 25);
-    };
-    history.pushState(null, "", address);
-    look();
-})"""
+            && location.search === "?loanId=-") return "ready";
+        if (performance.now() - began > (root ? limit : limit * 2 / 3))
+            return root ? "its player is not ready" : "no player came";
+    }
+}"""
 # A Playwright auto-waiting click can hit another button after a navigation.
 # Check and press exactly once in the same browser turn.
 _PRESS = """(buttons, url) => {
@@ -124,7 +130,7 @@ class Tab:
             return
         loan = book["loan"]
         if time.monotonic() >= Tab.slow:
-            # GO! would not start its player again for the loan it already has.
+            # The same loan opens again after trouble with its player. A fresh page helps most.
             if (not clean or self.loan == loan or self.page.url != WAITING or self.login != self.library.stamp
                     or time.monotonic() - self.loaded > FRESH):
                 await self.load()
@@ -132,11 +138,11 @@ class Tab:
             self.loan = loan
             found = await self.page.evaluate(_OPEN, {"address": "?loanId=" + quote(loan, safe=""), "limit": QUICK_MS})
             self.stop(found == "dialog", ready=found == "ready")
-            if found:
+            if found == "ready":
                 # Playwright can hear of the address a moment after the page itself.
                 await self.page.wait_for_url(WAITING, wait_until="commit")
                 return
-            print("GO! opens loans from the page of each book for now.")
+            print(f"GO! opens loans from the page of each book for now ({found}).")
             Tab.slow = time.monotonic() + SLOW
         self.loan = loan
         await self.sign_in()

@@ -1,3 +1,7 @@
+## 2.1.2
+
+- Når du skifter til en anden bog, starter den nu lige så hurtigt som den første. Det gælder også den næste bog i køen. I 2.1.0 og 2.1.1 kunne det tage tyve sekunder eller helt mislykkes.
+
 ## 2.1.1
 
 - En bog starter nu også hurtigt, når højttaleren står på pause. Det gælder den højttaler, der er sat til hurtig start.

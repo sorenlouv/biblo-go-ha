@@ -9,7 +9,7 @@ from playwright.async_api import Error as BrowserError
 
 from go import SDK
 from player import BOOK, LOAN, OTHER, OTHER_LOAN, PlayerFixture, until
-from browser import FRESH, SLOW, WAITING, Tab
+from browser import _OPEN, FRESH, SLOW, WAITING, Tab
 from catalogue import work_url
 from errors import ShelfError
 import timeline
@@ -56,7 +56,7 @@ class Opening(TabFixture):
         self.assertEqual(await self.page.locator("wdb-player-bar").count(), 1)
 
     async def test_a_page_that_cannot_open_the_loan_loads_first(self):
-        # GO! keeps the player of the loan that it already has.
+        # There was trouble with the player of this loan.
         await self.open()
         await self.open()
         self.assertEqual((self.go.opened, self.loads), ([LOAN, LOAN], (2, 0)))
@@ -79,6 +79,42 @@ class Opening(TabFixture):
         await self.open()
         self.assertGreater(time.monotonic() - began, .55)
         self.assertEqual(await self.place(), 77)
+
+    async def test_a_player_that_is_never_ready_makes_way_for_the_button(self):
+        self.go.recordings[LOAN]["wait"] = 1000
+        with patch("browser.QUICK_MS", 300):
+            await self.open()
+        self.assertEqual(self.loads, (1, 1))
+        self.assertIn("GO! opens loans from the page of each book for now (its player is not ready).", self.log)
+
+    async def test_a_player_that_has_come_gets_more_time_than_one_that_has_not(self):
+        self.go.recordings[LOAN]["wait"] = 1200
+        with patch("browser.QUICK_MS", 1500):
+            await self.open()
+        self.assertEqual(self.loads, (1, 0))
+        await self.page.evaluate("() => { open_loan = async () => {}; }")
+        began = time.monotonic()
+        found = await self.page.evaluate(_OPEN, {"address": "?loanId=" + OTHER_LOAN, "limit": 3000})
+        self.assertEqual(found, "no player came")
+        self.assertAlmostEqual(time.monotonic() - began, 2, delta=.7)
+
+    async def test_an_error_on_the_page_ends_the_attempt_at_once(self):
+        await self.page.evaluate("() => { history.pushState = () => { throw Error('not now'); }; }")
+        with self.assertRaises(BrowserError):
+            async with asyncio.timeout(2):
+                await self.open()
+        self.assertEqual((self.tab.clean, self.loads, Tab.slow), (False, (1, 0), 0))
+
+    async def test_an_old_player_that_stays_is_never_taken_for_the_new_one(self):
+        await self.open()
+        await self.page.evaluate("""() => {
+            customElements.get("wdb-player-bar").prototype.close = undefined;
+            open_loan = async () => {};
+        }""")
+        self.go.recordings[OTHER_LOAN]["start"] = 42
+        with patch("browser.QUICK_MS", 300):
+            await self.open(OTHER)
+        self.assertEqual((self.go.opened, self.loads, await self.place()), ([LOAN, OTHER_LOAN], (1, 1), 42))
 
     async def test_a_refusal_ends_the_attempt_without_trying_another_way(self):
         for silent in (False, True):  # GO! does not always say anything about it.
@@ -181,6 +217,7 @@ class Button(TabFixture):
         self.assertEqual((self.go.opened, self.loads, await self.page.evaluate("clicks")), ([LOAN], (0, 1), 1))
         self.assertEqual(self.page.url, work_url(BOOK["id"]) + "&edition=" + BOOK["edition"].replace(":", "%3A"))
         self.assertAlmostEqual(Tab.slow, time.monotonic() + SLOW, delta=5)
+        self.assertIn("GO! opens loans from the page of each book for now (no player came).", self.log)
         with patch("browser._OPEN", "() => { throw Error('not now'); }"):
             await self.open(OTHER)
         self.assertEqual((self.go.opened, self.loads), ([LOAN, OTHER_LOAN], (0, 2)))
