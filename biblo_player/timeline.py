@@ -7,6 +7,8 @@ Neither Cast elapsed time nor a chapter number is needed for restore.
 import asyncio
 import sys
 
+PLAY = 'button[aria-label="Afspil"]:visible'
+PAUSE = 'button[aria-label="Pause"]:visible'
 _SLIDER = 'input[type="range"][aria-label="Tidsskyder"]:visible'
 
 
@@ -27,25 +29,34 @@ def same_duration(a, b):
     return abs(a - b) <= min(5, max(1, b * .001))
 
 
-async def read(page):
-    if isinstance(page, Rest):
-        return {"position": page.position, "duration": page.duration}
+async def look(page):
+    """What GO!'s visible Danish controls show: the label of the Play or Pause button, and the place.
+
+    They are under the player's open shadow root. Take both in one step: Firefox can be busy
+    for a second in between, most of all as a story begins. Then it only answers later.
+    """
     # The browser rounds .value to 1/1000 of the duration on this slider.
     # aria-valuenow reports the actual playback time, even on a long book.
     # A loan can already have a duration before GO! loads its own position.
     # Wait until the player enables its transport before accepting that time.
-    values = await page.locator(_SLIDER).evaluate_all("""sliders => {
-        if (sliders.length !== 1) return null;
-        const el = sliders[0];
-        const transport = el.getRootNode().querySelector(
+    label, point = await page.locator(f"{PLAY}, {PAUSE}, {_SLIDER}").evaluate_all("""controls => {
+        const button = controls.find(el => el.localName === "button");
+        const sliders = controls.filter(el => el.localName === "input"), el = sliders[0];
+        const transport = el?.getRootNode().querySelector(
             'button[aria-label="Afspil"], button[aria-label="Pause"]');
-        if (transport?.matches(':disabled, [aria-disabled="true"]')) return null;
-        const now = Number(el.getAttribute("aria-valuenow")?.trim() || NaN);
-        const duration = Number(el.max);
-        return Number.isFinite(duration) && duration > 0 && now >= 0 && now <= duration
-            ? {position: now, duration} : null;
+        const now = Number(el?.getAttribute("aria-valuenow")?.trim() || NaN);
+        const duration = Number(el?.max);
+        const known = sliders.length === 1 && !transport?.matches(':disabled, [aria-disabled="true"]')
+            && Number.isFinite(duration) && duration > 0 && now >= 0 && now <= duration;
+        return [button?.getAttribute("aria-label") ?? null, known ? {position: now, duration} : null];
     }""")
-    return values or {"position": 0.0, "duration": 0.0}
+    return label, point or {"position": 0.0, "duration": 0.0}
+
+
+async def read(page):
+    if isinstance(page, Rest):
+        return {"position": page.position, "duration": page.duration}
+    return (await look(page))[1]
 
 
 async def wait_ready(page):

@@ -16,14 +16,12 @@ import catalogue
 from errors import ShelfError
 from settings import FAST, PROFILES, ORIGIN
 import timeline
-from timeline import Rest
+from timeline import PAUSE, PLAY, Rest
 from bookmarks import Bookmarks
 from book_queue import BookQueue
 from speaker_sync import SpeakerLink
 from rescue import Rescue, play_if_current, undo_play
 
-PLAY = 'button[aria-label="Afspil"]:visible'
-PAUSE = 'button[aria-label="Pause"]:visible'
 REWIND = 5
 END_WINDOW = 6
 # HA noticed a speaker that left the Wi-Fi 13 and 17 s after its audio stopped.
@@ -111,12 +109,8 @@ class Opened:
 async def player_state(page):
     if page is None or isinstance(page, Rest):
         return {"loaded": bool(page and page.duration), "playing": False, **(await timeline.read(page) if page else {})}
-    # The visible Danish controls are under the player's open shadow root.
-    button = page.locator(f"{PLAY}, {PAUSE}").first
-    if not await button.count():
-        return {"loaded": False, "playing": False}
-    playing = await button.get_attribute("aria-label", timeout=800) == "Pause"
-    return {"loaded": True, "playing": playing, **await timeline.read(page)}
+    label, point = await timeline.look(page)
+    return {"loaded": True, "playing": label == "Pause", **point} if label else {"loaded": False, "playing": False}
 
 
 async def asking(page):

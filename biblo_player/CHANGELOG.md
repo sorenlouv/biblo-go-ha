@@ -1,3 +1,7 @@
+## 2.1.3
+
+- Havde Home Assistant travlt, netop som en bog begyndte, kunne boghylden tro, at starten var mislykket, og stoppe højttaleren igen. Det sker ikke længere.
+
 ## 2.1.2
 
 - Når du skifter til en anden bog, starter den nu lige så hurtigt som den første. Det gælder også den næste bog i køen. I 2.1.0 og 2.1.1 kunne det tage tyve sekunder eller helt mislykkes.

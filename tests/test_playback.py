@@ -319,6 +319,25 @@ class Playback(PlayerFixture):
         self.assertEqual(self.saved(), 300)
         self.assertNotIn(self.s.rescue.key, (None, key))
 
+    async def test_a_firefox_that_is_busy_as_the_story_begins_only_delays_the_answer(self):
+        await self.remote.wake().ready()
+        # From the press on Play, GO!'s page is busy for .9 s at a time, and answers once in between.
+        await self.page.evaluate("""() => {
+            const open = mount, {port1, port2} = new MessageChannel();
+            let left = 5;
+            port1.onmessage = () => {
+                for (const end = performance.now() + 900; performance.now() < end;);
+                if (--left) port2.postMessage(0);
+            };
+            mount = book => {
+                open(book);
+                const press = toggle.onclick;
+                toggle.onclick = () => { press(); port2.postMessage(0); };
+            };
+        }""")
+        self.assertEqual((await self.start()).status, 200)
+        self.assertTrue(await self.playing())
+
     async def test_early_reading_of_a_player_that_has_gone_decides_nothing(self):
         # Another book takes over meanwhile. Alone, this reading would refuse a sleep timer.
         async def reading(page):
