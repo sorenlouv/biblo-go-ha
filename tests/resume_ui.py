@@ -72,6 +72,31 @@ def resume(browser, button, *, native=True):
     page.close()
 
 
+def slow_resume(browser, *, plays):
+    """Firefox is busy just as the speaker goes on. The phone waits for it, but not for ever."""
+    page, frame, errors, requests, playback = paused(browser)
+    asked = []
+    page.route("**/remote/1/status", asked.append)
+    frame.locator("#toggle").tap()
+    page.wait_for_function("calls.length > 0")
+    page.evaluate("Object.values(hass.states).forEach(s => s.state = 'playing')")
+    page.wait_for_timeout(3200)
+    assert not frame.locator("#notice").is_visible()
+    page.unroute("**/remote/1/status")
+    asked[-1].fulfill(json=dict(playback))  # It has not pressed Play yet.
+    if plays:
+        page.wait_for_timeout(300)
+        playback["playing"] = True
+        frame.locator("#toggle[aria-label=Pause]:enabled").wait_for()
+        assert not frame.locator("#notice").is_visible()
+    else:
+        frame.get_by_text("Kunne ikke bekræfte afspilningen.").wait_for(timeout=6000)
+        frame.locator("#toggle[aria-label=Afspil]:enabled").wait_for()
+    assert [r["action"] for r in requests] == ["prepare"] and page.evaluate("calls") == [PLAY]
+    assert not errors
+    page.close()
+
+
 def warm_start(browser, switch):
     page, frame, errors, requests, playback = paused(browser, reuse=True)
     if switch:
@@ -307,6 +332,8 @@ if __name__ == "__main__":
         resume(browser, "#toggle")
         resume(browser, ".current .listen")
         resume(browser, "#toggle", native=False)
+        slow_resume(browser, plays=True)
+        slow_resume(browser, plays=False)
         warm_start(browser, switch=False)
         warm_start(browser, switch=True)
         waiting_for_audio(browser, 320, "light")

@@ -25,16 +25,18 @@ async def play_if_current(page, deadline, patience=.8):
     done = await page.locator(timeline.PLAY).evaluate_all("""(buttons, limit) => {
         if ([...document.querySelectorAll("[role=dialog],[role=alertdialog],dialog[open]")]
             .some(d => d.getClientRects().length)) return "asked";
-        if (buttons.length !== 1 || buttons[0].matches(':disabled, [aria-disabled="true"]')
-                || Date.now() >= limit) return "";
-        buttons[0].click();
+        const [button] = buttons;
+        if (buttons.length !== 1 || !button.isConnected || Date.now() >= limit
+                || !button.matches('[aria-label="Afspil"]:enabled:not([aria-disabled="true"])')) return "";
+        delete window.bibloPause;  // See press_pause. The next Pause is a new one.
+        button.click();
         return "pressed";
     }""", limit * 1000)
     if done != "pressed":
         unconfirmed = None
         raise ShelfError("session") if done else InterruptedError
     unconfirmed = page, time.monotonic()
-    await timeline.shows(page.locator(timeline.PAUSE))
+    await timeline.wait_until(page.locator(timeline.PAUSE).count, timeline.ALLOWANCE)
     unconfirmed = None
 
 

@@ -2,6 +2,8 @@
 import asyncio
 import json
 from pathlib import Path
+import shutil
+import signal
 import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -251,41 +253,63 @@ class Trouble(FirefoxFixture):
         running = self.remote.browser
         await running.prove()
         self.assertFalse(running.broken())
-        # One slow answer is not enough.
-        real, sleep = asyncio.timeout, asyncio.sleep
-        answers = [asyncio.Event().wait, AsyncMock()]
-        with (patch.object(running.tab, "page", Mock(evaluate=lambda _: answers.pop(0)())),
-              patch("browser.asyncio.timeout", lambda seconds: real(seconds / 100)),
-              patch("browser.asyncio.sleep", lambda seconds: sleep(0))):
-            await running.prove()
-            self.assertFalse(running.broken() or answers)
-            answers[:] = [asyncio.Event().wait] * 3
-            await running.prove()
-        self.assertTrue(running.broken())
-        self.assertFalse(answers)
+        # One question stands until it has an answer, so a late one counts. A page that is loading needs another.
+        asked, answer = [], asyncio.Event()
 
-    async def test_a_firefox_that_never_answers_again_frees_the_shelf(self):
+        async def evaluate(question):
+            asked.append(question)
+            if len(asked) == 1:
+                raise BrowserError("loading")
+            await answer.wait()
+        with patch.object(running.tab, "page", Mock(evaluate=evaluate)):
+            proving = asyncio.create_task(running.prove())
+            await until(lambda: len(asked) == 2)
+            self.assertFalse(running.broken() or proving.done())
+            answer.set()
+            await proving
+            self.assertFalse(running.broken())
+            answer.clear()
+            with patch("browser.SILENT", .8):
+                await running.prove()
+        self.assertEqual(len(asked), 3)
+        self.assertTrue(running.broken())
+
+    async def hang(self):
+        """Firefox never answers again, and the clock that looks after the story waits for it with the lock."""
         await self.start()
         await self.move(610)
         await self.s.check_timer()
-        hung, page = self.remote.browser, self.page
+        self.enterContext(patch.multiple("browser", SILENT=.2, GIVEN_UP=.2))
         await self.remote.tend()
-        await self.busy(4)
+        await self.busy(9)
         ticking = asyncio.create_task(self.s.check_timer())
         await until(self.remote.lock.locked)
-        real, sleep = asyncio.timeout, asyncio.sleep
-        with (patch("browser.asyncio.timeout", lambda seconds: real(seconds / 100)),
-              patch("browser.asyncio.sleep", lambda seconds: sleep(0))):
-            await self.unused(seconds=main.STUCK - 1)
-            self.assertFalse(self.s.chores)
-            await self.unused(seconds=2)
-            await asyncio.wait_for(ticking, 1)
+        return ticking
+
+    async def test_a_firefox_that_never_answers_again_frees_the_shelf(self):
+        ticking = await self.hang()
+        hung, page = self.remote.browser, self.page
+        await self.unused(seconds=main.STUCK - 1)
+        self.assertFalse(self.s.chores)
+        await self.unused(seconds=2)
+        await asyncio.wait_for(ticking, 4)
         self.assertTrue(hung.broken())
         await self.remote.tend()
         self.assertIsNone(self.s.link.player)
         await self.at_rest(610)
         self.assertEqual((await self.start()).status, 200)
         self.assertIsNot(self.page, page)
+
+    async def test_a_hung_firefox_without_its_sound_cannot_hold_up_the_app(self):
+        ticking = await self.hang()
+        self.remote.browser.processes.append(Mock(returncode=1))
+        # The app has other profiles to look after. It comes back to this one.
+        await asyncio.wait_for(self.remote.tend(), 5)
+        self.assertTrue(self.remote.browser and not ticking.done())
+        await self.unused(seconds=main.STUCK + 1)
+        await ticking
+        await self.at_rest(610)
+        self.assertEqual(self.log.count("GO! player stopped unexpectedly. It starts again when somebody needs it."), 1)
 
     async def test_a_shelf_that_is_only_busy_keeps_its_firefox(self):
         self.remote.expect()
@@ -298,6 +322,13 @@ class Trouble(FirefoxFixture):
                     await self.unused(seconds=main.STUCK + 1)
                     await asyncio.gather(*self.s.chores)
                     self.assertFalse(self.remote.browser.broken())
+
+    async def test_the_first_look_at_a_busy_shelf_finds_nothing_wrong(self):
+        await self.awake()
+        prove = self.remote.browser.prove = Mock()
+        async with self.remote.lock:
+            await self.remote.tend()
+        prove.assert_not_called()
 
     async def test_a_failed_reading_has_firefox_checked(self):
         await self.start()
@@ -472,15 +503,45 @@ class Processes(FirefoxFixture):
                 await player.close()
                 self.assertEqual(self.order, ["firefox", "driver", others])
 
-    async def test_a_firefox_that_hangs_cannot_hold_up_the_app(self):
-        player = self.open()
+    async def hangs(self):
+        """A player whose Firefox does not close. Playwright only waits for that in the first of several calls."""
+        player, self.gone = self.open(), asyncio.Event()
         await player.ready()
-        real = asyncio.timeout
-        with (patch.object(self.context, "close", asyncio.Event().wait),
-              patch("browser.asyncio.timeout", lambda seconds: real(seconds / 100))):
-            async with real(5):
-                await player.close()
-        self.assertTrue(all(process.returncode for process in self.processes))
+        folder = self.profile.home / "profile"
+        folder.mkdir()
+        (folder / "lock").symlink_to("127.0.0.1:+4321")
+        self.enterContext(patch.object(self.context, "close", Mock(side_effect=[
+            self.gone.wait(), *(asyncio.sleep(0) for _ in range(3))])))
+        self.addCleanup(self.gone.set)
+        self.kill = self.enterContext(patch("browser.os.killpg"))
+        return player
+
+    async def test_a_firefox_that_hangs_is_killed_and_cannot_hold_up_the_app(self):
+        for dies, lost, limit in ((True, False, "CLOSING"), (False, True, "GIVEN_UP")):
+            with self.subTest(dies=dies):
+                player = await self.hangs()
+                player.lost = lost
+                self.kill.side_effect = lambda *_: dies and self.gone.set()
+                with patch("browser." + limit, .1):
+                    async with asyncio.timeout(5):
+                        await player.close()
+                self.kill.assert_called_once_with(4321, signal.SIGKILL)
+                self.assertTrue(all(process.returncode for process in self.processes))
+                shutil.rmtree(self.profile.home / "profile")
+
+    async def test_the_next_firefox_waits_for_the_end_of_one_that_does_not_answer(self):
+        player = await self.hangs()
+        silent = Mock(evaluate=lambda _: asyncio.Event().wait())
+        with patch.object(player.tab, "page", silent), patch("browser.SILENT", .1):
+            proving = asyncio.create_task(player.prove())
+            await until(player.broken)
+            closing = asyncio.create_task(player.close())
+            await asyncio.sleep(.1)
+            self.assertFalse(self.order or closing.done())
+            self.gone.set()
+            await asyncio.gather(proving, closing)
+        self.assertEqual(self.order, ["driver", "python3", "pulseaudio"])
+        self.kill.assert_not_called()
 
     async def test_a_program_that_does_not_end_is_killed(self):
         player = self.open()

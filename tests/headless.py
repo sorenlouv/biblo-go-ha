@@ -25,6 +25,8 @@ from go import NAME, SITE, Go
 
 TONES = {1: 440, 2: 880, 3: 1320}
 UNUSED = 4  # Seconds, instead of ten minutes.
+STUCK = 2  # Seconds, instead of half a minute.
+HANG = Path("/tmp/hang")
 
 
 def book(number):
@@ -83,6 +85,15 @@ async def wall(context, playwright):
     note("wall", 3, f"walled:{walled} free:{min(free, 4)}")
 
 
+async def hang(context):
+    """Keep GO!'s page busy for ever, once the test asks for it."""
+    while not HANG.exists():
+        await asyncio.sleep(.1)
+    note("hung", 2, "yes")
+    with suppress(Exception):
+        await context.pages[0].evaluate("for (;;);")
+
+
 async def player():
     import browser
     import library
@@ -111,6 +122,8 @@ async def player():
         await context.route("**/*", answer)
         if number == 3:
             tasks.append(asyncio.create_task(wall(context, self.driver.running)))
+        if number == 2 and not notes("hung", 2):
+            tasks.append(asyncio.create_task(hang(context)))
         return context
 
     async with Go() as go:
@@ -123,7 +136,7 @@ async def player():
                 jar = library.CookieJar(quote_cookie=False)
                 go.sign_in(jar, f"listener-{number}")
                 jar.save(home / "library.json")
-        with (patch.object(browser.Browser, "launch", offline), patch.object(main, "UNUSED", UNUSED),
+        with (patch.object(browser.Browser, "launch", offline), patch.multiple(main, UNUSED=UNUSED, STUCK=STUCK),
               patch.object(main, "ClientSession", go.session), patch.object(library, "ClientSession", go.session),
               patch.object(main, "authorized", lambda *_: True),
               patch.object(main.web, "TCPSite", lambda runner, *_: bind(runner, "127.0.0.1", 8973))):
@@ -165,6 +178,18 @@ def programs(*words):
                 if any(word in line for word in words or ("firefox", "pulseaudio", "parec", "sender.py", "/driver/")):
                     found.append(line[:200])
     return found
+
+
+async def replaced(number):
+    """Wait until the app has given up a Firefox that hangs, and start the book again at once."""
+    began = time.monotonic()
+    while True:
+        with suppress(AssertionError):  # No answer comes from its page until then.
+            if not (await ask(f"{number}/status"))["playing"]:
+                break
+        await asyncio.sleep(.1)
+    print(f"Firefox was given up after {time.monotonic() - began:.1f} s.")
+    await start(number)
 
 
 async def ended(*words):
@@ -316,16 +341,21 @@ async def test():
         assert len(set.union(*devices.values())) == 3 and all(devices.values()), devices
         app = await opened()
         try:
-            async with asyncio.timeout(100):
+            async with asyncio.timeout(160):
                 await start(1)
                 await start(2)
+                await expect(440, 880)
+                # The next Firefox needs the folder of the one that hangs. Nobody else notices.
+                HANG.touch()
+                await replaced(2)
                 await expect(440, 880)
         finally:
             await stop(app)
     # Each Firefox only ever had its own profile's login, and GO! still knows it as the same device.
     assert [notes("login", number) for number in TONES] == [{f"listener-{number}"} for number in TONES]
     assert devices == {number: notes("device", number) for number in TONES}
-    print("Three isolated Firefoxes on demand, sound, pause, stop, network wall and logins kept across a restart passed.")
+    print("Three isolated Firefoxes on demand, sound, pause, stop, network wall, a Firefox that hangs "
+          "and logins kept across a restart passed.")
 
 
 if __name__ == "__main__":

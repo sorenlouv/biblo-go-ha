@@ -84,7 +84,7 @@ class Remote:
         self.driver, self.turn = driver, asyncio.Lock()
         self.browser = None
         self.wanted, self.failed = 0, float("-inf")
-        self.free = 0  # When the lock was last seen free, or no Firefox could hold it.
+        self.free = time.monotonic()  # When the lock was last seen free, or there was no Firefox.
         self.shelf = Shelf(self, send, library, profile=self.profile)
         self.signin = SignIn(self)
 
@@ -115,7 +115,7 @@ class Remote:
     async def tend(self):
         """End a Firefox that has failed, or that nobody needs any more."""
         browser = self.browser
-        if not (browser and browser.tab and self.lock.locked()):
+        if not (browser and self.lock.locked()):
             self.free = time.monotonic()
         elif time.monotonic() - self.free > STUCK:
             self.free = time.monotonic()
@@ -123,13 +123,17 @@ class Remote:
         if not browser:
             return
         if browser.broken():
+            try:
+                # Whoever has the lock can be waiting for this very Firefox. Look again later.
+                async with asyncio.timeout(3), self.lock:
+                    if self.browser is browser:
+                        await self.shelf.lost()
+            except TimeoutError:
+                return
             if browser.tab:
                 print("GO! player stopped unexpectedly. It starts again when somebody needs it.")
             else:
                 self.failed = time.monotonic()
-            async with self.lock:
-                if self.browser is browser:
-                    await self.shelf.lost()
         elif not await self.unneeded():
             return
         # A sign-out can have ended it meanwhile, and somebody can have started the next one.

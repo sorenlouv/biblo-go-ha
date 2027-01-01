@@ -12,6 +12,21 @@ PAUSE = 'button[aria-label="Pause"]:visible'
 _SLIDER = 'input[type="range"][aria-label="Tidsskyder"]:visible'
 # GO! may take this long to change its button after a press.
 ALLOWANCE = 2.5
+LOOK = .025  # Seconds between two looks at its page.
+# GO! has one button for both, and it shows the new label a few milliseconds after a press.
+# Playwright first finds the button and then uses it, so check the label again at the press.
+# Two presses cancel out. Wait for the label before another one, whoever asked for the first.
+_PAUSE = """([button], looks) => {
+    if (!button) delete window.bibloPause;
+    else if (button.isConnected && button.matches('[aria-label="Pause"]:enabled:not([aria-disabled="true"])')) {
+        if (!(window.bibloPause < looks)) {
+            window.bibloPause = 0;
+            button.click();
+        }
+        window.bibloPause++;
+    }
+    return !button;
+}"""
 
 
 class Rest:
@@ -61,26 +76,25 @@ async def read(page):
     return (await look(page))[1]
 
 
-async def shows(control, wanted=True, seconds=ALLOWANCE):
-    """Wait for GO! to show or hide a control.
+async def wait_until(look, seconds):
+    """Look at GO!'s page until it is as wanted.
 
     Count the looks and not the time. GO! then keeps its full allowance when Firefox is busy.
     """
-    for _ in range(round(seconds / .025)):
-        if bool(await control.count()) is wanted:
+    for _ in range(round(seconds / LOOK)):
+        if await look():
             return
-        await asyncio.sleep(.025)
+        await asyncio.sleep(LOOK)
     from playwright.async_api import TimeoutError as BrowserTimeout
     raise BrowserTimeout("GO! did not react")
 
 
 async def press_pause(page):
+    """Have the story paused, also if GO!'s button cannot be pressed yet. A late Pause does no harm."""
     if page is None or isinstance(page, Rest):
         return
-    pause = page.locator(PAUSE)
-    # A late Pause does no harm, so let it wait until Firefox has time for it.
-    if await pause.evaluate_all("([button]) => { button?.click(); return Boolean(button); }"):
-        await shows(pause, False)
+    button = page.locator(PAUSE)
+    await wait_until(lambda: button.evaluate_all(_PAUSE, round(ALLOWANCE / LOOK)), ALLOWANCE)
 
 
 async def wait_ready(page):

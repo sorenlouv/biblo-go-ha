@@ -8,6 +8,7 @@ from contextlib import AsyncExitStack, suppress
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import time
 from urllib.parse import quote, urlsplit
@@ -31,6 +32,9 @@ QUICK_MS = 12000
 HYDRATION_MS = 12000
 PLAYER_MS = 15000
 SLOW = 3600  # Seconds to leave GO!'s quick way alone after it has failed.
+SILENT = 10  # Seconds without an answer, after which a Firefox is as good as closed.
+CLOSING = 8  # Seconds for Firefox to close. The Supervisor allows 20 to stop every profile.
+GIVEN_UP = 2  # The same for one that has crashed or hangs. A tap can already be waiting for the next one.
 _GUEST = 'button[data-cy="profile-button"][aria-label="Login"]'
 _LISTEN = ('button[data-cy="work-page-button-logged-in"][aria-label="Lyt til lydbog"]:visible'
            ':enabled:not([aria-disabled="true"])')
@@ -239,12 +243,10 @@ def forget_login(profile):
         file.unlink(missing_ok=True)
 
 
-async def _shut(context):
-    # The Supervisor allows 20 s to stop every profile. A Firefox that hangs
-    # must not hold up the app.
-    with suppress(BrowserError, TimeoutError):
-        async with asyncio.timeout(8):
-            await context.close()
+def _kill(folder):
+    """End a Firefox that does not close, with all its processes. It has noted its number in its folder."""
+    with suppress(OSError, ValueError):
+        os.killpg(int(os.readlink(folder / "lock").rpartition("+")[2]), signal.SIGKILL)
 
 
 class Browser:
@@ -256,6 +258,7 @@ class Browser:
     def __init__(self, profile, driver, turn, library):
         self.profile, self.driver, self.turn, self.library = profile, driver, turn, library
         self.processes, self.lost = [], False
+        self.ending = asyncio.Lock()
         self.pacing = self.tab = self.resources = None
         self.starting = asyncio.create_task(self.start())
         self.starting.add_done_callback(lambda task: task.cancelled() or task.exception())
@@ -282,17 +285,27 @@ class Browser:
                 or starting.done() and (starting.cancelled() or starting.exception() is not None))
 
     async def prove(self):
-        """A Firefox that no longer answers is as good as closed."""
-        for _ in range(3 if self.tab else 0):
-            with suppress(BrowserError, TimeoutError):
-                async with asyncio.timeout(3):
-                    await self.tab.page.evaluate("1")
-                    return
-            await asyncio.sleep(1)
+        """Close a Firefox that no longer answers. That also ends whatever waits for it, and so frees the shelf."""
+        if not self.tab:
+            return  # Its start has limits of its own.
+        with suppress(TimeoutError):
+            async with asyncio.timeout(SILENT):
+                while not self.lost:
+                    with suppress(BrowserError):  # It cannot answer while it loads another page.
+                        await self.tab.page.evaluate("1")
+                        return
+                    await asyncio.sleep(.5)
         self.lost = True
-        if self.tab:
-            # This also ends whatever still waits for an answer, and with it the hold on the shelf.
-            await _shut(self.tab.context)
+        await self.shut(self.tab.context)
+
+    async def shut(self, context):
+        """End Firefox. One that hangs must not hold up the app, or keep its folder from the next one."""
+        async with self.ending:
+            closing = asyncio.gather(context.close(), return_exceptions=True)
+            await asyncio.wait({closing}, timeout=GIVEN_UP if self.lost else CLOSING)
+            if not closing.done():
+                _kill(self.profile.home / "profile")
+                await asyncio.wait({closing}, timeout=3)
 
     async def start(self):
         try:
@@ -302,7 +315,7 @@ class Browser:
                 if self.library.stamp is None:
                     forget_login(self.profile)  # Somebody has signed out.
                 context = await self.launch(stack)
-                stack.push_async_callback(_shut, context)
+                stack.push_async_callback(self.shut, context)
                 await self.show(context)
                 self.resources = stack.pop_all()
         except Exception as error:

@@ -958,15 +958,17 @@ async function run(action, book, options = {}, {next, handoff, agreed} = {}) {
       if (handoff && !ticket) throw new Error("changed");
       if (result === "native") {
         // The player resumes GO! on the speaker report, even if the phone leaves.
-        const until = Date.now() + 3000;
-        while (current() && Date.now() < until) {
-          const state = await api("status", null, AbortSignal.timeout(2000));
+        // With a busy Firefox it may take 4 s to press Play, and GO! 2.5 s to react.
+        const limit = new AbortController();
+        setTimeout(() => limit.abort(new Error("resume")), 7000);
+        while (current()) {
+          const state = await api("status", null, limit.signal);
           if (!current()) return;
           if (state.timelineId !== timeline) throw new Error("changed");
           if (state.playing) return update(state);
           await new Promise(resolve => setTimeout(resolve, 100));
         }
-        throw new Error("resume");
+        return;
       }
       connected = result;
     }

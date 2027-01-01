@@ -16,7 +16,7 @@ import catalogue
 from errors import ShelfError
 from settings import FAST, PROFILES, ORIGIN
 import timeline
-from timeline import PAUSE, PLAY, Rest, press_pause, shows
+from timeline import PAUSE, PLAY, Rest, press_pause, wait_until
 from bookmarks import Bookmarks
 from book_queue import BookQueue
 from speaker_sync import SpeakerLink
@@ -731,7 +731,7 @@ class Shelf:
         self.was_playing = True
 
     async def ensure_playing(self, page, check):
-        await shows(page.locator(f'{PAUSE}, {PLAY}:enabled:not([aria-disabled="true"])'), seconds=3)
+        await wait_until(page.locator(f'{PAUSE}, {PLAY}:enabled:not([aria-disabled="true"])').count, 3)
         if check:
             await check()
         if not await page.locator(PAUSE).count():
@@ -1148,20 +1148,16 @@ class Shelf:
                     self.cancelled = False
                     self.pending = SpeakerLink()
                     self.pending.bind(output)
-                    if action == "resume" and (self.loan or p and p.binding or self.resting):
+                    if action == "resume":
                         # Require a current loan and re-open stale playback sessions.
                         if not self.current or not self.matches(page):
                             return fail("refresh")
                         action = "preview" if self.current["sample"] else "loan"
                         data = {"id": self.current["id"]}
-                    if action == "resume":
-                        await self.resume(page)
-                    else:
-                        sample = action == "preview" or (action == "restart" and data["sample"])
-                        error = await self.start(page, data.get("id"), sample, restart=action == "restart",
-                                                 prepared=p)
-                        if error is not None:
-                            return error
+                    sample = action == "preview" or (action == "restart" and data["sample"])
+                    error = await self.start(page, data.get("id"), sample, restart=action == "restart", prepared=p)
+                    if error is not None:
+                        return error
                     self.need_pause = self.cleanup_pause = False
                     self.sync_error = False
                     self.link = self.pending
@@ -1256,7 +1252,7 @@ class Shelf:
             if self.advancing and event in ("pause", "detach"):
                 self.cancel_wait()
             return False
-        return self.link.player == message["player"]
+        return self.link.hear(message)
 
     async def speaker_event(self, message):
         # Only the already-open book on the selected speaker can respond.

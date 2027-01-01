@@ -68,6 +68,7 @@ class SpeakerLink:
 
     def bind(self, player):
         self.player = player
+        self.latest = None
         self.last = time.time()
         self.confirmed = time.monotonic()
         self.held = False
@@ -77,11 +78,23 @@ class SpeakerLink:
         # The observer requests a fresh state every 20 s during playback.
         return self.player and not self.held and time.monotonic() - self.confirmed > 50
 
+    def hear(self, data):
+        """Note a report on arrival. Return whether it is about this speaker, and worth waiting for the browser."""
+        if data["player"] != self.player:
+            return False
+        self.latest = data
+        return True
+
     def accept(self, data):
         if not self.player or data["player"] != self.player:
             return None
         stamp, state, before = data["at"], data["state"], data["before"]
-        if stamp <= self.last or not -2 <= time.time() - stamp <= 10:
+        age = time.time() - stamp
+        if stamp <= self.last or age < -2:
+            return None
+        # A late report must never start audio. But GO! must not play on while the
+        # last thing known of the speaker is that it has paused or gone.
+        if age > 10 and not (data is self.latest and state in ("paused", "away")):
             return None
         # A queued snapshot uses its render time and may be slightly newer
         # than a real transition waiting behind it. Never mask that transition.
